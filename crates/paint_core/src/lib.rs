@@ -1,0 +1,284 @@
+//! Core canvas data model: tiled pixel storage and coordinate math.
+//!
+//! The canvas is partitioned into fixed-size square tiles of [`TILE_SIZE`]
+//! pixels. Tiles are addressed by signed [`TileCoord`]s so canvases can grow
+//! in any direction (useful for infinite-canvas workflows). This CPU-side
+//! model is the source of truth that GPU compute shaders will synchronize
+//! with in Phase 1.
+
+use std::collections::HashMap;
+
+/// Edge length of a canvas tile, in pixels.
+pub const TILE_SIZE: u32 = 256;
+
+/// Signed tile coordinate. `(0, 0)` is the tile containing canvas pixel
+/// `(0, 0)`; negative coordinates address tiles above/left of the origin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TileCoord {
+    /// Tile column (may be negative).
+    pub x: i32,
+    /// Tile row (may be negative).
+    pub y: i32,
+}
+
+/// Errors returned by [`CanvasTile`] pixel accessors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("local pixel ({local_x}, {local_y}) is outside the {TILE_SIZE}x{TILE_SIZE} tile")]
+pub struct TileError {
+    /// Requested local x coordinate.
+    pub local_x: u32,
+    /// Requested local y coordinate.
+    pub local_y: u32,
+}
+
+/// A single [`TILE_SIZE`] x [`TILE_SIZE`] tile of linear-RGBA32F pixels.
+#[derive(Debug, Clone)]
+pub struct CanvasTile {
+    pixels: Vec<[f32; 4]>,
+    dirty: bool,
+    version: u64,
+}
+
+impl Default for CanvasTile {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CanvasTile {
+    /// Creates a tile filled with transparent black `[0.0, 0.0, 0.0, 0.0]`.
+    ///
+    /// A freshly created tile starts dirty so the renderer will upload it.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            pixels: vec![[0.0; 4]; (TILE_SIZE * TILE_SIZE) as usize],
+            dirty: true,
+            version: 0,
+        }
+    }
+
+    /// Returns `true` if the tile has not been flushed to the GPU yet.
+    #[must_use]
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Monotonic mutation counter, incremented on every successful
+    /// [`Self::set_pixel`] that actually changes a pixel.
+    #[must_use]
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// Reads the pixel at local coordinates `(local_x, local_y)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TileError`] if either coordinate is `>= TILE_SIZE`.
+    pub fn get_pixel(&self, local_x: u32, local_y: u32) -> Result<[f32; 4], TileError> {
+        let index = self.index(local_x, local_y)?;
+        Ok(self.pixels[index])
+    }
+
+    /// Writes a linear-RGBA pixel at local coordinates `(local_x, local_y)`.
+    ///
+    /// Marks the tile dirty and bumps its version counter.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TileError`] if either coordinate is `>= TILE_SIZE`.
+    pub fn set_pixel(
+        &mut self,
+        local_x: u32,
+        local_y: u32,
+        rgba: [f32; 4],
+    ) -> Result<(), TileError> {
+        let index = self.index(local_x, local_y)?;
+        self.pixels[index] = rgba;
+        self.dirty = true;
+        self.version += 1;
+        Ok(())
+    }
+
+    fn index(&self, local_x: u32, local_y: u32) -> Result<usize, TileError> {
+        if local_x >= TILE_SIZE || local_y >= TILE_SIZE {
+            return Err(TileError { local_x, local_y });
+        }
+        Ok((local_y * TILE_SIZE + local_x) as usize)
+    }
+}
+
+/// A sparse grid of [`CanvasTile`]s covering the canvas plane.
+#[derive(Debug, Default)]
+pub struct TileGrid {
+    tiles: HashMap<TileCoord, CanvasTile>,
+}
+
+impl TileGrid {
+    /// Creates an empty grid. Tiles are created lazily on demand.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Maps canvas pixel `(px, py)` to its tile plus the local pixel offset
+    /// inside that tile.
+    ///
+    /// Uses Euclidean division so negative canvas coordinates map correctly:
+    /// e.g. `(-1, -1)` -> tile `(-1, -1)`, local `(255, 255)`, and
+    /// `(-256, -256)` -> tile `(-1, -1)`, local `(0, 0)`.
+    #[must_use]
+    pub fn canvas_to_tile(px: i32, py: i32) -> (TileCoord, u32, u32) {
+        let tile = TILE_SIZE as i32;
+        let coord = TileCoord {
+            x: px.div_euclid(tile),
+            y: py.div_euclid(tile),
+        };
+        let local_x = px.rem_euclid(tile) as u32;
+        let local_y = py.rem_euclid(tile) as u32;
+        (coord, local_x, local_y)
+    }
+
+    /// Returns a reference to the tile at `coord`, if it exists.
+    #[must_use]
+    pub fn get_tile(&self, coord: TileCoord) -> Option<&CanvasTile> {
+        self.tiles.get(&coord)
+    }
+
+    /// Returns a mutable reference to the tile at `coord`, creating a fresh
+    /// transparent-black tile if it does not exist yet.
+    pub fn get_or_create_tile(&mut self, coord: TileCoord) -> &mut CanvasTile {
+        self.tiles.entry(coord).or_default()
+    }
+
+    /// Writes a linear-RGBA pixel at canvas coordinates `(px, py)`, creating
+    /// the containing tile on demand.
+    pub fn set_pixel(&mut self, px: i32, py: i32, rgba: [f32; 4]) {
+        let (coord, local_x, local_y) = Self::canvas_to_tile(px, py);
+        let tile = self.get_or_create_tile(coord);
+        // `local_x`/`local_y` are always < TILE_SIZE by construction of
+        // `canvas_to_tile` (Euclidean remainder), so this cannot fail.
+        let _ = tile.set_pixel(local_x, local_y, rgba);
+    }
+
+    /// Returns the coordinates of all tiles currently flagged dirty.
+    #[must_use]
+    pub fn dirty_tiles(&self) -> Vec<TileCoord> {
+        self.tiles
+            .iter()
+            .filter(|(_, tile)| tile.is_dirty())
+            .map(|(coord, _)| *coord)
+            .collect()
+    }
+
+    /// Clears the dirty flag on every tile.
+    pub fn clear_dirty_flags(&mut self) {
+        for tile in self.tiles.values_mut() {
+            tile.dirty = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tile_new_is_transparent_black_and_dirty() {
+        let tile = CanvasTile::new();
+        assert!(tile.is_dirty());
+        assert_eq!(tile.version(), 0);
+        assert_eq!(tile.get_pixel(0, 0).unwrap(), [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(
+            tile.get_pixel(TILE_SIZE - 1, TILE_SIZE - 1).unwrap(),
+            [0.0, 0.0, 0.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn canvas_to_tile_positive_coordinates() {
+        assert_eq!(
+            TileGrid::canvas_to_tile(0, 0),
+            (TileCoord { x: 0, y: 0 }, 0, 0)
+        );
+        assert_eq!(
+            TileGrid::canvas_to_tile(255, 255),
+            (TileCoord { x: 0, y: 0 }, 255, 255)
+        );
+        assert_eq!(
+            TileGrid::canvas_to_tile(256, 0),
+            (TileCoord { x: 1, y: 0 }, 0, 0)
+        );
+    }
+
+    #[test]
+    fn canvas_to_tile_negative_coordinates() {
+        assert_eq!(
+            TileGrid::canvas_to_tile(-1, -1),
+            (TileCoord { x: -1, y: -1 }, 255, 255)
+        );
+        assert_eq!(
+            TileGrid::canvas_to_tile(-256, -256),
+            (TileCoord { x: -1, y: -1 }, 0, 0)
+        );
+        // Mixed-sign coordinates stay consistent across axes.
+        assert_eq!(
+            TileGrid::canvas_to_tile(-257, 300),
+            (TileCoord { x: -2, y: 1 }, 255, 44)
+        );
+    }
+
+    #[test]
+    fn set_pixel_creates_tile_and_tracks_version() {
+        let mut grid = TileGrid::new();
+        assert!(grid.get_tile(TileCoord { x: 0, y: 0 }).is_none());
+
+        grid.set_pixel(10, 20, [1.0, 0.5, 0.25, 1.0]);
+        let tile = grid.get_tile(TileCoord { x: 0, y: 0 }).unwrap();
+        assert_eq!(tile.get_pixel(10, 20).unwrap(), [1.0, 0.5, 0.25, 1.0]);
+        assert_eq!(tile.version(), 1);
+        assert!(tile.is_dirty());
+    }
+
+    #[test]
+    fn dirty_tracking_and_clear() {
+        let mut grid = TileGrid::new();
+        grid.get_or_create_tile(TileCoord { x: 0, y: 0 });
+        grid.get_or_create_tile(TileCoord { x: 1, y: -1 });
+
+        let mut dirty = grid.dirty_tiles();
+        dirty.sort_by_key(|c| (c.x, c.y));
+        assert_eq!(
+            dirty,
+            vec![TileCoord { x: 0, y: 0 }, TileCoord { x: 1, y: -1 }]
+        );
+
+        grid.clear_dirty_flags();
+        assert!(grid.dirty_tiles().is_empty());
+        assert!(!grid.get_tile(TileCoord { x: 0, y: 0 }).unwrap().is_dirty());
+
+        // Mutating a tile re-dirties it and bumps its version.
+        grid.set_pixel(300, 5, [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(grid.dirty_tiles(), vec![TileCoord { x: 1, y: 0 }]);
+        assert_eq!(
+            grid.get_tile(TileCoord { x: 1, y: 0 }).unwrap().version(),
+            1
+        );
+    }
+
+    #[test]
+    fn tile_out_of_bounds_errors() {
+        let mut tile = CanvasTile::new();
+        let err = tile.get_pixel(TILE_SIZE, 0).unwrap_err();
+        assert_eq!(err.local_x, TILE_SIZE);
+        assert_eq!(err.local_y, 0);
+
+        let err = tile.set_pixel(0, TILE_SIZE, [1.0; 4]).unwrap_err();
+        assert_eq!(err.local_x, 0);
+        assert_eq!(err.local_y, TILE_SIZE);
+        // Failed writes must not mutate version or pixels.
+        assert_eq!(tile.version(), 0);
+        assert!(tile.is_dirty()); // still dirty from creation
+    }
+}
