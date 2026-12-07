@@ -256,14 +256,7 @@ impl ApplicationHandler for App {
                 })
         );
         let active_canvas_drag = self.painting || self.panning || self.gesture.is_dragging();
-        let never_swallow = matches!(
-            event,
-            WindowEvent::RedrawRequested
-                | WindowEvent::Resized(_)
-                | WindowEvent::DroppedFile(_)
-                | WindowEvent::HoveredFile(_)
-                | WindowEvent::HoveredFileCancelled
-        );
+        let never_swallow = is_never_swallowed_window_event(&event);
         let modal_open = self.renderer.as_ref().is_some_and(Renderer::is_modal_open);
         let is_modal_blocked_input = modal_open
             && matches!(
@@ -366,8 +359,34 @@ impl ApplicationHandler for App {
                 }
             }
 
-            WindowEvent::Focused(true) => {
-                if !self.suspended
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                if !self.suspended {
+                    if let Some(egui_state) = &self.egui_state {
+                        egui_state
+                            .egui_ctx()
+                            .set_pixels_per_point((scale_factor as f32).max(0.5));
+                    }
+                    if let Some(window) = &self.window {
+                        let size = window.inner_size();
+                        renderer.resize(size.width, size.height);
+                        window.request_redraw();
+                    }
+                }
+            }
+
+            WindowEvent::Focused(focused) => {
+                if !focused {
+                    let was_painting = self.painting;
+                    self.space_held = false;
+                    self.panning = false;
+                    self.painting = false;
+                    self.modifiers = winit::keyboard::ModifiersState::empty();
+                    self.gesture.reset();
+                    self.ui_touch_ids.clear();
+                    if was_painting {
+                        renderer.end_stroke();
+                    }
+                } else if !self.suspended
                     && let Some(window) = &self.window
                 {
                     window.request_redraw();
@@ -434,11 +453,28 @@ impl ApplicationHandler for App {
                             renderer.clear_selection();
                         }
                         Key::Character(s)
+                            if ctrl && self.modifiers.shift_key() && s.eq_ignore_ascii_case("s") =>
+                        {
+                            renderer.trigger_save_as_slop_dialog();
+                        }
+                        Key::Character(s) if ctrl && s.eq_ignore_ascii_case("s") => {
+                            renderer.quick_save_slop();
+                        }
+                        Key::Character(s) if ctrl && s.eq_ignore_ascii_case("o") => {
+                            renderer.trigger_open_slop_dialog();
+                        }
+                        Key::Character(s)
                             if ctrl
                                 && self.modifiers.shift_key()
                                 && s.eq_ignore_ascii_case("i") =>
                         {
                             renderer.invert_selection();
+                        }
+                        Key::Character(s) if s.as_str() == "[" => {
+                            renderer.adjust_brush_size(1.0 / 1.15);
+                        }
+                        Key::Character(s) if s.as_str() == "]" => {
+                            renderer.adjust_brush_size(1.15);
                         }
                         Key::Character(s) if !ctrl && s.eq_ignore_ascii_case("b") => {
                             renderer.set_active_tool(tools_engine::ToolKind::Brush);
@@ -655,6 +691,20 @@ pub fn force_to_pressure(force: Force) -> f32 {
     normalize_touch_force(force)
 }
 
+fn is_never_swallowed_window_event(event: &WindowEvent) -> bool {
+    matches!(
+        event,
+        WindowEvent::RedrawRequested
+            | WindowEvent::Resized(_)
+            | WindowEvent::ScaleFactorChanged { .. }
+            | WindowEvent::Focused(_)
+            | WindowEvent::ModifiersChanged(_)
+            | WindowEvent::DroppedFile(_)
+            | WindowEvent::HoveredFile(_)
+            | WindowEvent::HoveredFileCancelled
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -673,5 +723,13 @@ mod tests {
         assert!(should_swallow_for_ui(false, false, true, true, false));
         assert!(!should_swallow_for_ui(false, false, true, false, false));
         assert!(!should_swallow_for_ui(false, true, true, true, true));
+    }
+
+    #[test]
+    fn lifecycle_events_are_never_swallowed_by_ui() {
+        assert!(is_never_swallowed_window_event(&WindowEvent::Focused(false)));
+        assert!(is_never_swallowed_window_event(&WindowEvent::Focused(true)));
+        assert!(is_never_swallowed_window_event(&WindowEvent::RedrawRequested));
+        assert!(is_never_swallowed_window_event(&WindowEvent::HoveredFileCancelled));
     }
 }

@@ -7,9 +7,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anim_timeline::{
-    OnionSlice, SlopProject, Timeline, build_sprite_sheet, compute_onion_slices, encode_rgba8_png,
-    export_layers_zip, export_png_sequence, load_slop_project, render_per_frame_animation_frames,
-    save_slop_project,
+    OnionSlice, SlopProject, Timeline, build_per_layer_sprite_sheets, build_sprite_sheet,
+    compute_onion_slices, encode_rgba8_png, export_layers_zip, export_png_sequence,
+    load_aseprite_file, load_slop_project, render_per_frame_animation_frames, save_slop_project,
 };
 use glam::{Vec2, Vec3};
 use layer_psd::{Document, LayerId, LayerKind, apply_correction_to_grid, export_psd, import_psd};
@@ -29,7 +29,7 @@ use crate::paint_gpu::{Camera2D, DabRenderOptions, DabShapeGpu, PaintGpuPipeline
 use crate::profiling::FrameProfiler;
 use crate::ref_3d_gpu::Ref3dGpuPipeline;
 use crate::ui::{
-    CanvasOverlay, ColorPalette, ReferenceImageData, StudioState, UiActions,
+    CanvasOverlay, ColorPalette, MAX_PALETTE_COLORS, ReferenceImageData, StudioState, UiActions,
     apply_workspace_layout, decode_palettes_file, draw_studio_ui, encode_palettes_file,
     encode_workspace_layout,
 };
@@ -573,6 +573,28 @@ pub struct Renderer {
     height: u32,
 }
 
+fn request_compatible_adapter(
+    instance: &wgpu::Instance,
+    surface: &wgpu::Surface<'_>,
+) -> Result<wgpu::Adapter, AppError> {
+    let attempts = [
+        (wgpu::PowerPreference::HighPerformance, false),
+        (wgpu::PowerPreference::LowPower, false),
+        (wgpu::PowerPreference::LowPower, true),
+    ];
+    for (power_preference, force_fallback_adapter) in attempts {
+        if let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference,
+            force_fallback_adapter,
+            compatible_surface: Some(surface),
+            apply_limit_buckets: false,
+        })) {
+            return Ok(adapter);
+        }
+    }
+    Err(AppError::NoAdapter)
+}
+
 impl Renderer {
     /// Creates the GPU instance, surface, device, paint pipeline, and egui renderer.
     ///
@@ -584,13 +606,7 @@ impl Renderer {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let surface = instance.create_surface(Arc::clone(&window))?;
 
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            force_fallback_adapter: false,
-            compatible_surface: Some(&surface),
-            apply_limit_buckets: false,
-        }))
-        .map_err(|_| AppError::NoAdapter)?;
+        let adapter = request_compatible_adapter(&instance, &surface)?;
 
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
@@ -755,13 +771,7 @@ impl Renderer {
         self.suspend_surface();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let surface = instance.create_surface(Arc::clone(&window))?;
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            force_fallback_adapter: false,
-            compatible_surface: Some(&surface),
-            apply_limit_buckets: false,
-        }))
-        .map_err(|_| AppError::NoAdapter)?;
+        let adapter = request_compatible_adapter(&instance, &surface)?;
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
 
@@ -1650,8 +1660,78 @@ impl Renderer {
         }
     }
 
-    /// Returns `true` if a transform or selection was active and cleared on Escape.
+    /// Scales the active brush or pixel-tool radius by `factor` (`[` / `]` shortcuts).
+    pub fn adjust_brush_size(&mut self, factor: f32) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        match self.studio.active_tool {
+            ToolKind::Brush => {
+                let next = (self.studio.brush.radius_px * factor).clamp(1.0, 128.0);
+                self.studio.brush.radius_px = next;
+            }
+            _ => {
+                let next = (self.studio.tool_params.radius_px * factor).clamp(2.0, 160.0);
+                self.studio.tool_params.radius_px = next;
+            }
+        }
+    }
+
+    /// Saves immediately to the active `.slop` path if set, or opens the Save `.slop` dialog.
+    pub fn quick_save_slop(&mut self) {
+        if self.pending_dialog.is_some() {
+            return;
+        }
+        let path_str = self.studio.slop_path.trim().to_string();
+        if path_str.is_empty() {
+            self.open_file_dialog_or_browser(DialogKind::SaveSlop, "project.slop");
+        } else {
+            self.save_slop_path(std::path::Path::new(&path_str));
+        }
+    }
+
+    /// Opens the native / in-app Save As `.slop` dialog.
+    pub fn trigger_save_as_slop_dialog(&mut self) {
+        if self.pending_dialog.is_none() {
+            let p = self.studio.slop_path.clone();
+            self.open_file_dialog_or_browser(DialogKind::SaveSlop, &p);
+        }
+    }
+
+    /// Opens the native / in-app Open `.slop` dialog.
+    pub fn trigger_open_slop_dialog(&mut self) {
+        if self.pending_dialog.is_none() {
+            let p = self.studio.slop_path.clone();
+            self.open_file_dialog_or_browser(DialogKind::OpenSlop, &p);
+        }
+    }
+
+    /// Returns `true` if a popup, transform, or selection was active and dismissed on Escape.
     pub fn handle_escape(&mut self) -> bool {
+        if self.studio.file_browser.take().is_some() {
+            return true;
+        }
+        if self.studio.layer_context_menu.take().is_some()
+            || self.studio.layer_rename_target.take().is_some()
+        {
+            return true;
+        }
+        if self.studio.show_export_menu {
+            self.studio.show_export_menu = false;
+            return true;
+        }
+        if self.studio.show_shortcuts_help {
+            self.studio.show_shortcuts_help = false;
+            return true;
+        }
+        if self.studio.show_adjustments_window {
+            self.studio.show_adjustments_window = false;
+            return true;
+        }
+        if self.studio.show_brush_editor {
+            self.studio.show_brush_editor = false;
+            return true;
+        }
         if self.floating_transform.is_some() {
             self.cancel_transform_session();
             return true;
@@ -1998,6 +2078,10 @@ impl Renderer {
             self.load_psd_path(std::path::Path::new(&path));
             need_recomposite = true;
         }
+        if let Some(path) = actions.load_aseprite {
+            self.load_aseprite_path(std::path::Path::new(&path));
+            need_recomposite = true;
+        }
         if let Some(path) = actions.save_slop {
             self.save_slop_path(std::path::Path::new(&path));
         }
@@ -2038,9 +2122,19 @@ impl Renderer {
             let p = self.studio.psd_path.clone();
             self.open_file_dialog_or_browser(DialogKind::OpenPsd, &p);
         }
+        if actions.open_aseprite_dialog && self.pending_dialog.is_none() {
+            self.open_file_dialog_or_browser(DialogKind::OpenAseprite, "sprite.aseprite");
+        }
         if actions.save_psd_dialog && self.pending_dialog.is_none() {
             let p = self.studio.psd_path.clone();
             self.open_file_dialog_or_browser(DialogKind::SavePsd, &p);
+        }
+        if actions.save_png_dialog && self.pending_dialog.is_none() {
+            let p = self.studio.png_path.clone();
+            self.open_file_dialog_or_browser(DialogKind::SavePng, &p);
+        }
+        if let Some(ref path_str) = actions.save_png {
+            self.save_png_path(std::path::Path::new(path_str));
         }
         if let Some([w, h]) = actions.new_canvas {
             self.reset_new_canvas(w, h);
@@ -2378,8 +2472,15 @@ impl Renderer {
                     self.load_psd_path(&path);
                     self.recomposite_tiles(None);
                 }
+                DialogKind::OpenAseprite => {
+                    self.load_aseprite_path(&path);
+                    self.recomposite_tiles(None);
+                }
                 DialogKind::SavePsd => {
                     self.save_psd_path(&path);
+                }
+                DialogKind::SavePng => {
+                    self.save_png_path(&path);
                 }
                 DialogKind::OpenSlop => {
                     self.load_slop_path(&path);
@@ -2654,6 +2755,69 @@ impl Renderer {
         let stem = self.studio.anim_export_stem.trim();
         let stem = if stem.is_empty() { "sprite_sheet" } else { stem };
         let docs = self.snapshot_frame_docs();
+        if self.studio.anim_sheet_per_layer {
+            let res = build_per_layer_sprite_sheets(
+                &self.timeline,
+                &docs,
+                &self.doc,
+                &self.studio.anim_sheet_cfg,
+            )
+            .and_then(|layers| {
+                std::fs::create_dir_all(&dir)?;
+                let mut written = Vec::with_capacity(layers.len() * 2);
+                let mut dims = (0u32, 0u32);
+                let mut frame_cnt = 0usize;
+                for l in layers {
+                    dims = (l.sheet.width, l.sheet.height);
+                    frame_cnt = l.sheet.manifest.frames.len();
+                    let png_p = dir.join(format!("{stem}_{}.png", l.file_stem));
+                    let json_p = dir.join(format!("{stem}_{}.json", l.file_stem));
+                    let png_bytes = encode_rgba8_png(l.sheet.width, l.sheet.height, &l.sheet.rgba8)?;
+                    std::fs::write(&png_p, png_bytes)?;
+                    std::fs::write(&json_p, l.sheet.manifest.to_json())?;
+                    written.push((png_p, json_p));
+                }
+                Ok((written, dims, frame_cnt))
+            });
+            match res {
+                Ok((written, (sw, sh), fcnt)) => {
+                    let mut sync_err: Option<String> = None;
+                    let mut synced = 0usize;
+                    for (png_p, json_p) in &written {
+                        for (p, mime) in [(png_p, "image/png"), (json_p, "application/json")] {
+                            match crate::mobile_stubs::sync_android_anim_file(p, mime) {
+                                Ok(true) => synced += 1,
+                                Ok(false) => {}
+                                Err(e) if sync_err.is_none() => sync_err = Some(e),
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                    self.studio.status_message = Some(if let Some(err) = sync_err {
+                        format!(
+                            "Exported {} layer sheets ({sw}x{sh}), Android sync error: {err}",
+                            written.len()
+                        )
+                    } else if synced > 0 {
+                        format!(
+                            "Exported {} uniform {sw}x{sh} layer sheets ({fcnt} frames) to Android folder",
+                            written.len()
+                        )
+                    } else {
+                        format!(
+                            "Exported {} uniform {sw}x{sh} layer sheets ({fcnt} frames) to {}",
+                            written.len(),
+                            dir.display()
+                        )
+                    });
+                }
+                Err(err) => {
+                    self.studio.status_message = Some(format!("Sprite sheet export error: {err}"));
+                }
+            }
+            return;
+        }
+
         let res = render_per_frame_animation_frames(
             &self.timeline,
             &docs,
@@ -2834,6 +2998,10 @@ impl Renderer {
             Some("abr" | "sut" | "brush" | "brushset") => self.import_brush_path(path),
             Some("psd") => {
                 self.load_psd_path(path);
+                self.recomposite_tiles(None);
+            }
+            Some("aseprite" | "ase" | "aesprite") => {
+                self.load_aseprite_path(path);
                 self.recomposite_tiles(None);
             }
             Some("slop") => {
@@ -3041,52 +3209,93 @@ impl Renderer {
         self.studio.status_message = Some(format!("Created {cw}x{ch} canvas"));
     }
 
+    fn install_loaded_project(&mut self, mut project: SlopProject) {
+        let target_frame = project
+            .timeline
+            .playback
+            .current_frame
+            .min(project.timeline.total_frames.saturating_sub(1));
+        let active_doc = project.frame_docs.remove(&target_frame).unwrap_or_else(|| {
+            Document::new(project.width.max(1), project.height.max(1))
+                .unwrap_or_else(|_| Document::new(1, 1).unwrap_or_else(|_| unreachable!()))
+        });
+        self.studio.document_size = [project.width.max(1), project.height.max(1)];
+        self.timeline = project.timeline;
+        self.timeline.playback.current_frame = target_frame;
+        self.frame_docs = project.frame_docs;
+        self.frame_histories.clear();
+        self.doc = active_doc;
+        self.active_anim_frame = target_frame;
+        self.studio.export_excluded = project.export_excluded;
+        self.studio.show_home_screen = false;
+        self.active_brush = None;
+        self.active_tool_session = None;
+        self.floating_transform = None;
+        self.transform_drag = None;
+        self.transform_preview_dirty = false;
+        self.select_drag = None;
+        self.selection.clear();
+        self.history = HistoryStack::default();
+        self.paint_gpu.clear_gpu_tiles();
+        self.autosave_dirty = false;
+        self.last_autosave_at = Instant::now();
+        self.camera = Camera2D::fit_document(
+            self.width,
+            self.height,
+            self.doc.width,
+            self.doc.height,
+        );
+    }
+
     fn load_slop_path(&mut self, path: &std::path::Path) {
         match load_slop_project(path) {
-            Ok(mut project) => {
-                let target_frame = project
-                    .timeline
-                    .playback
-                    .current_frame
-                    .min(project.timeline.total_frames.saturating_sub(1));
-                let active_doc = project.frame_docs.remove(&target_frame).unwrap_or_else(|| {
-                    Document::new(project.width.max(1), project.height.max(1))
-                        .unwrap_or_else(|_| Document::new(1, 1).unwrap_or_else(|_| unreachable!()))
-                });
-                self.studio.document_size = [project.width.max(1), project.height.max(1)];
-                self.timeline = project.timeline;
-                self.timeline.playback.current_frame = target_frame;
-                self.frame_docs = project.frame_docs;
-                self.frame_histories.clear();
-                self.doc = active_doc;
-                self.active_anim_frame = target_frame;
-                self.studio.export_excluded = project.export_excluded;
+            Ok(project) => {
                 let s = path.display().to_string();
                 self.studio.slop_path = s.clone();
                 self.studio.record_recent_slop(&s);
                 save_recent_slop_files(&self.studio.recent_slop_files);
-                self.studio.show_home_screen = false;
-                self.active_brush = None;
-                self.active_tool_session = None;
-                self.floating_transform = None;
-                self.transform_drag = None;
-                self.transform_preview_dirty = false;
-                self.select_drag = None;
-                self.selection.clear();
-                self.history = HistoryStack::default();
-                self.paint_gpu.clear_gpu_tiles();
-                self.autosave_dirty = false;
-                self.last_autosave_at = Instant::now();
-                self.camera = Camera2D::fit_document(
-                    self.width,
-                    self.height,
-                    self.doc.width,
-                    self.doc.height,
-                );
+                self.install_loaded_project(project);
                 self.studio.status_message = Some(format!("Loaded project {}", path.display()));
             }
             Err(err) => {
                 self.studio.status_message = Some(format!("Project load error: {err}"));
+            }
+        }
+    }
+
+    fn load_aseprite_path(&mut self, path: &std::path::Path) {
+        match load_aseprite_file(path) {
+            Ok(imported) => {
+                let frames = imported.project.timeline.total_frames;
+                let layers = imported.layer_count;
+                let w = imported.project.width;
+                let h = imported.project.height;
+                self.install_loaded_project(imported.project);
+                if frames > 1 {
+                    self.studio.show_timeline_bar = true;
+                }
+                if !imported.palette.is_empty() {
+                    let pal_name = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Aseprite")
+                        .to_string();
+                    let colors: Vec<[u8; 4]> =
+                        imported.palette.into_iter().take(MAX_PALETTE_COLORS).collect();
+                    self.studio.palettes.push(ColorPalette {
+                        name: pal_name,
+                        colors,
+                    });
+                    self.studio.active_palette = self.studio.palettes.len() - 1;
+                    save_palettes_to_disk(&self.studio.palettes);
+                }
+                self.studio.status_message = Some(format!(
+                    "Imported Aseprite ({w}x{h}, {layers} layers, {frames} frames)"
+                ));
+            }
+            Err(err) => {
+                self.studio.status_message = Some(format!("Aseprite import error: {err}"));
             }
         }
     }
@@ -3109,6 +3318,50 @@ impl Renderer {
             }
             Err(err) => {
                 self.studio.status_message = Some(format!("3D import error: {err}"));
+            }
+        }
+    }
+
+    fn save_png_path(&mut self, path: &std::path::Path) {
+        let target = if path.extension().is_none() {
+            path.with_extension("png")
+        } else {
+            path.to_path_buf()
+        };
+        if let Some(parent) = target.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let rgba8 = self.doc.flatten_srgb_u8();
+        match encode_rgba8_png(self.doc.width, self.doc.height, &rgba8)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| std::fs::write(&target, bytes).map_err(|e| e.to_string()))
+        {
+            Ok(()) => {
+                let s = target.display().to_string();
+                self.studio.png_path = s;
+                match crate::mobile_stubs::sync_android_saved_file(&target) {
+                    Ok(true) => {
+                        let name = target
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("artwork.png");
+                        self.studio.status_message =
+                            Some(format!("Exported {name} to Android storage"));
+                    }
+                    Ok(false) => {
+                        self.studio.status_message =
+                            Some(format!("Exported PNG {}", target.display()));
+                    }
+                    Err(err) => {
+                        self.studio.status_message =
+                            Some(format!("PNG saved locally, Android write error: {err}"));
+                    }
+                }
+            }
+            Err(err) => {
+                self.studio.status_message = Some(format!("PNG export error: {err}"));
             }
         }
     }
@@ -3404,10 +3657,14 @@ impl Renderer {
         self.queue.submit(cmds);
         self.queue.present(frame);
 
-        self.profiler.commit_frame(
+        self.profiler.commit_frame_with_mem(
             frame_t0.elapsed().as_secs_f32() * 1000.0,
             ui_ms,
             self.paint_gpu.gpu_tile_count(),
+            self.paint_gpu.gpu_vram_bytes(),
+            self.paint_gpu.evicted_tile_count(),
+            self.history.undo_len(),
+            self.history.total_bytes(),
         );
 
         for id in &full_output.textures_delta.free {
@@ -3757,5 +4014,84 @@ mod tests {
         let prev_tr = ft.params.translate;
         update_transform_drag(&mut move_drag, &mut ft, center_c + Vec2::new(15.0, -5.0));
         assert!((ft.params.translate - (prev_tr + Vec2::new(15.0, -5.0))).length() < 1e-3);
+    }
+
+    #[test]
+    fn soak_heavy_stroke_timeline_3d_and_psd_slop_round_trips() {
+        let dir = std::env::temp_dir().join(format!(
+            "sloppaint_phase10_soak_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // 1. Multi-frame animation + high-volume stroke soak + bounded history check
+        let mut history = HistoryStack::with_limits(64, 64 * 1024 * 1024);
+        let timeline = Timeline::new(8, 24.0).unwrap();
+        let mut docs: BTreeMap<u32, Document> = BTreeMap::new();
+        for f in 0..8u32 {
+            docs.insert(f, Document::new(512, 512).unwrap());
+        }
+
+        let mut engine = StrokeEngine::default();
+        for f in 0..8u32 {
+            let doc = docs.get_mut(&f).unwrap();
+            let lid = doc.active_layer;
+            if let Some(LayerKind::Raster(grid)) = doc.find_layer_mut(lid).map(|l| &mut l.kind) {
+                let mut builder = HistoryBuilder::new(format!("SoakStroke {f}"), lid.0);
+                engine.clear();
+                for s in 0..64 {
+                    let pos = Vec2::new(32.0 + s as f32 * 6.0, 64.0 + (s as f32 * 0.3).sin() * 40.0);
+                    let pt = StylusPoint::new(pos, 0.7, s as u64);
+                    engine.push_point(pt);
+                    let coord = TileGrid::canvas_to_tile(pt.pos.x as i32, pt.pos.y as i32).0;
+                    builder.snapshot_before(grid, coord);
+                    grid.set_pixel(pt.pos.x as i32, pt.pos.y as i32, [0.9, 0.4, 0.2, 1.0]);
+                }
+                history.push(builder.finish(grid));
+            }
+        }
+        assert!(history.total_bytes() <= 64 * 1024 * 1024);
+
+        // 2. Repeated 3D mannequin FK/IK posing soak (no NaNs or panics across 50 poses)
+        let mut mesh = builtin_mannequin();
+        for i in 0..50usize {
+            let a = (i as f32) * 0.15;
+            if mesh.skeleton.joints.len() >= 15 {
+                let _ = mesh.skeleton.solve_two_bone_ik(
+                    6,
+                    7,
+                    8,
+                    Vec3::new(0.35 + a.sin() * 0.2, 1.25 + a.cos() * 0.1, 0.25),
+                    Vec3::new(0.0, -0.3, -1.0),
+                );
+            }
+        }
+        for p in &mesh.bind_positions {
+            assert!(p.iter().all(|c| c.is_finite()));
+        }
+
+        // 3. Repeated .slop and .psd export/re-import round trips
+        let slop_path = dir.join("soak.slop");
+        let psd_path = dir.join("soak.psd");
+        let base_doc = docs.get(&0).unwrap().clone();
+        for _ in 0..5 {
+            let proj = SlopProject {
+                width: 512,
+                height: 512,
+                timeline: timeline.clone(),
+                frame_docs: docs.clone(),
+                export_excluded: HashSet::new(),
+            };
+            save_slop_project(&proj, &slop_path).unwrap();
+            let loaded_proj = load_slop_project(&slop_path).unwrap();
+            assert_eq!(loaded_proj.timeline.total_frames, 8);
+
+            let psd_bytes = export_psd(&base_doc).unwrap();
+            std::fs::write(&psd_path, &psd_bytes).unwrap();
+            let imported = import_psd(&std::fs::read(&psd_path).unwrap()).unwrap();
+            assert_eq!(imported.width, 512);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

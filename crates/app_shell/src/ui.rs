@@ -143,6 +143,7 @@ pub struct StudioState {
     pub document_size: [u32; 2],
     pub total_strokes: u64,
     pub psd_path: String,
+    pub png_path: String,
     pub slop_path: String,
     pub export_zip_path: String,
     pub export_excluded: HashSet<LayerId>,
@@ -157,10 +158,12 @@ pub struct StudioState {
     pub edit_secondary_swatch: bool,
     pub show_timeline_bar: bool,
     pub show_onion_settings: bool,
-    pub show_export_settings: bool,
+    pub show_export_menu: bool,
+    pub export_menu_anim_open: bool,
     pub anim_export_dir: String,
     pub anim_export_stem: String,
     pub anim_sheet_cfg: SpriteSheetConfig,
+    pub anim_sheet_per_layer: bool,
     pub ruler: PerspectiveRuler,
     pub camera_3d: Camera3D,
     pub show_rulers_3d_window: bool,
@@ -628,6 +631,7 @@ impl Default for StudioState {
             document_size: [1920, 1080],
             total_strokes: 0,
             psd_path: "artwork.psd".to_string(),
+            png_path: "artwork.png".to_string(),
             slop_path: "project.slop".to_string(),
             export_zip_path: "layers.zip".to_string(),
             export_excluded: HashSet::new(),
@@ -642,10 +646,12 @@ impl Default for StudioState {
             edit_secondary_swatch: false,
             show_timeline_bar: false,
             show_onion_settings: false,
-            show_export_settings: false,
+            show_export_menu: false,
+            export_menu_anim_open: false,
             anim_export_dir: "anim_export".to_string(),
             anim_export_stem: "sprite_sheet".to_string(),
             anim_sheet_cfg: SpriteSheetConfig::default(),
+            anim_sheet_per_layer: false,
             ruler: PerspectiveRuler::for_canvas(1920.0, 1080.0),
             camera_3d: Camera3D::default(),
             show_rulers_3d_window: false,
@@ -693,6 +699,9 @@ pub struct UiActions {
     pub apply_correction: Option<ValueCorrection>,
     pub save_psd: Option<String>,
     pub load_psd: Option<String>,
+    pub load_aseprite: Option<String>,
+    pub save_png: Option<String>,
+    pub save_png_dialog: bool,
     pub save_slop: Option<String>,
     pub load_slop: Option<String>,
     pub export_layers_zip: Option<String>,
@@ -706,6 +715,7 @@ pub struct UiActions {
     pub open_brush_dialog: bool,
     pub open_brush_dir_dialog: bool,
     pub open_psd_dialog: bool,
+    pub open_aseprite_dialog: bool,
     pub save_psd_dialog: bool,
     pub open_slop_dialog: bool,
     pub save_slop_dialog: bool,
@@ -811,6 +821,7 @@ impl StudioState {
             let fallback_name = match kind {
                 DialogKind::SaveSlop => "project.slop",
                 DialogKind::SavePsd => "artwork.psd",
+                DialogKind::SavePng => "artwork.png",
                 DialogKind::ExportLayersZip => "layers.zip",
                 _ => p
                     .file_name()
@@ -1153,6 +1164,9 @@ pub fn draw_studio_ui(
     }
     if state.layer_context_menu.is_some() {
         draw_layer_context_menu(&ctx, state, doc, &mut actions);
+    }
+    if state.show_export_menu {
+        draw_export_menu_popup(&ctx, state, &mut actions);
     }
     if state.file_browser.is_some() {
         draw_file_browser_modal(&ctx, state, &mut actions);
@@ -1500,6 +1514,19 @@ fn draw_top_bar(
                             actions.open_slop_dialog = true;
                             ui.close();
                         }
+                        if ui.button("Export PNG...").clicked() {
+                            actions.save_png_dialog = true;
+                            ui.close();
+                        }
+                        if ui.button("Export PSD...").clicked() {
+                            actions.save_psd_dialog = true;
+                            ui.close();
+                        }
+                        if ui.button("Export Animation...").clicked() {
+                            state.show_export_menu = true;
+                            state.export_menu_anim_open = true;
+                            ui.close();
+                        }
                         if ui.button("Export Layers (.zip)...").clicked() {
                             actions.export_layers_zip_dialog = true;
                             ui.close();
@@ -1509,8 +1536,8 @@ fn draw_top_bar(
                             actions.open_psd_dialog = true;
                             ui.close();
                         }
-                        if ui.button("Save PSD...").clicked() {
-                            actions.save_psd_dialog = true;
+                        if ui.button("Open Aseprite (.aseprite/.ase)...").clicked() {
+                            actions.open_aseprite_dialog = true;
                             ui.close();
                         }
                         ui.separator();
@@ -1667,7 +1694,11 @@ fn draw_top_bar(
                             actions.sync_anim_frame = true;
                         }
                         ui.checkbox(&mut state.show_onion_settings, "Onion Settings");
-                        ui.checkbox(&mut state.show_export_settings, "Animation Export");
+                        if ui.button("Export Animation...").clicked() {
+                            state.show_export_menu = true;
+                            state.export_menu_anim_open = true;
+                            ui.close();
+                        }
                     });
 
                     if !compact_ui {
@@ -1707,6 +1738,12 @@ fn draw_top_bar(
                         if ui.small_button("Fit").clicked() {
                             actions.reset_view = true;
                         }
+                        if draw_gradient_button(ui, "Export", egui::vec2(54.0, 22.0), 6)
+                            .on_hover_text("Export PNG, PSD, or Animation")
+                            .clicked()
+                        {
+                            state.show_export_menu = !state.show_export_menu;
+                        }
                         if !selection.is_empty() {
                             if ui.small_button("Del").clicked() {
                                 actions.delete_selected = true;
@@ -1729,11 +1766,11 @@ fn draw_top_bar(
                                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                                 .show(ui, |ui| {
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if draw_gradient_button(ui, "Save", egui::vec2(52.0, 24.0), 8)
-                                            .on_hover_text("Save / Export PSD")
+                                        if draw_gradient_button(ui, "Export", egui::vec2(62.0, 24.0), 8)
+                                            .on_hover_text("Export PNG, PSD, or Animation")
                                             .clicked()
                                         {
-                                            actions.save_psd_dialog = true;
+                                            state.show_export_menu = !state.show_export_menu;
                                         }
                                         if ui
                                             .selectable_label(state.palm_rejection, "Pen")
@@ -1794,11 +1831,11 @@ fn draw_top_bar(
                         });
                     } else {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if draw_gradient_button(ui, "Export PSD", egui::vec2(88.0, 26.0), 8)
-                                .on_hover_text("Save layered .psd file via native explorer")
+                            if draw_gradient_button(ui, "Export", egui::vec2(76.0, 26.0), 8)
+                                .on_hover_text("Export PNG, PSD, or Animation")
                                 .clicked()
                             {
-                                actions.save_psd_dialog = true;
+                                state.show_export_menu = !state.show_export_menu;
                             }
                             if ui
                                 .selectable_label(state.palm_rejection, "Palm Rej")
@@ -2949,7 +2986,6 @@ fn draw_layers_card(
         });
 
         // Active Blend Mode + Opacity row matching mockup header above layer rows.
-        let mut active_opacity = None;
         if let Some(layer) = doc.find_layer_mut(doc.active_layer) {
             let before = layer.blend_mode;
             egui::ComboBox::from_id_salt("sloppaint_layer_blend")
@@ -2976,7 +3012,6 @@ fn draw_layers_card(
                 layer.opacity = op;
                 actions.recomposite_all = true;
             }
-            active_opacity = Some((layer.clipping_mask, layer.alpha_lock));
         }
 
         ui.add_space(2.0);
@@ -3103,34 +3138,7 @@ fn draw_layers_card(
                 );
                 actions.recomposite_all = true;
             }
-            if let Some((clip, lock)) = active_opacity {
-                if ui
-                    .selectable_label(clip, "Clip")
-                    .on_hover_text("Clip to layer below")
-                    .clicked()
-                    && let Some(l) = doc.find_layer_mut(doc.active_layer)
-                {
-                    l.clipping_mask = !l.clipping_mask;
-                    actions.recomposite_all = true;
-                }
-                if ui
-                    .selectable_label(lock, "Lock")
-                    .on_hover_text("Toggle Alpha Lock")
-                    .clicked()
-                    && let Some(l) = doc.find_layer_mut(doc.active_layer)
-                {
-                    l.alpha_lock = !l.alpha_lock;
-                }
-            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .small_button("Del")
-                    .on_hover_text("Delete active layer")
-                    .clicked()
-                    && doc.remove_layer(doc.active_layer).is_ok()
-                {
-                    actions.recomposite_all = true;
-                }
                 if ui.small_button("v").on_hover_text("Move layer down").clicked()
                     && doc.move_layer_down(doc.active_layer)
                 {
@@ -3507,16 +3515,6 @@ fn draw_layer_context_menu(
                     {
                         state.layer_rename_target = Some((target_id, layer_name.clone()));
                     }
-                    let lock_label = if is_locked { "Unlock Alpha" } else { "Lock Alpha" };
-                    if ui
-                        .add_sized([ui.available_width(), 24.0], egui::Button::new(lock_label))
-                        .clicked()
-                    {
-                        if let Some(l) = doc.find_layer_mut(target_id) {
-                            l.alpha_lock = !l.alpha_lock;
-                        }
-                        close_menu = true;
-                    }
                     let clip_label = if is_clipped {
                         "Release Clipping Mask"
                     } else {
@@ -3530,6 +3528,16 @@ fn draw_layer_context_menu(
                             l.clipping_mask = !l.clipping_mask;
                         }
                         actions.recomposite_all = true;
+                        close_menu = true;
+                    }
+                    let lock_label = if is_locked { "Unlock Alpha" } else { "Lock Alpha" };
+                    if ui
+                        .add_sized([ui.available_width(), 24.0], egui::Button::new(lock_label))
+                        .clicked()
+                    {
+                        if let Some(l) = doc.find_layer_mut(target_id) {
+                            l.alpha_lock = !l.alpha_lock;
+                        }
                         close_menu = true;
                     }
                     if ui
@@ -3568,6 +3576,165 @@ fn draw_layer_context_menu(
     if close_menu {
         state.layer_context_menu = None;
         state.layer_rename_target = None;
+    }
+}
+
+fn draw_export_menu_popup(
+    ctx: &egui::Context,
+    state: &mut StudioState,
+    actions: &mut UiActions,
+) {
+    let screen = ctx.content_rect();
+    let popup_w = (screen.width() - 16.0).clamp(220.0, 292.0);
+    let x = (screen.right() - popup_w - 10.0).max(screen.left() + 8.0);
+    let y = (screen.top() + 42.0).min((screen.bottom() - 260.0).max(screen.top() + 8.0));
+
+    let mut close_menu = false;
+    let resp = egui::Area::new(egui::Id::unique("sloppaint_export_menu_popup"))
+        .fixed_pos(egui::pos2(x, y))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            glass_card_frame().show(ui, |ui| {
+                ui.set_width(popup_w - 16.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Export").strong().size(13.5));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("x").clicked() {
+                            close_menu = true;
+                        }
+                    });
+                });
+                ui.separator();
+
+                if ui
+                    .add_sized([ui.available_width(), 26.0], egui::Button::new("PNG (Flattened)..."))
+                    .on_hover_text("Export flattened canvas as a .png image")
+                    .clicked()
+                {
+                    actions.save_png_dialog = true;
+                    close_menu = true;
+                }
+                if ui
+                    .add_sized([ui.available_width(), 26.0], egui::Button::new("PSD (Layered)..."))
+                    .on_hover_text("Export layered Adobe Photoshop .psd file")
+                    .clicked()
+                {
+                    actions.save_psd_dialog = true;
+                    close_menu = true;
+                }
+
+                let anim_label = if state.export_menu_anim_open {
+                    "Animation v"
+                } else {
+                    "Animation >"
+                };
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 26.0],
+                        egui::Button::selectable(state.export_menu_anim_open, anim_label),
+                    )
+                    .clicked()
+                {
+                    state.export_menu_anim_open = !state.export_menu_anim_open;
+                }
+
+                if state.export_menu_anim_open {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label("Folder:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.anim_export_dir)
+                                .desired_width((ui.available_width() - 36.0).max(80.0)),
+                        );
+                        if ui.small_button("...").clicked() {
+                            actions.pick_anim_dir_dialog = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Name:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.anim_export_stem)
+                                .desired_width((ui.available_width() - 10.0).max(80.0)),
+                        );
+                    });
+
+                    ui.horizontal_wrapped(|ui| {
+                        for (layout, label) in [
+                            (SpriteSheetLayout::Grid { columns: None }, "Grid"),
+                            (SpriteSheetLayout::HorizontalStrip, "H-Strip"),
+                            (SpriteSheetLayout::VerticalStrip, "V-Strip"),
+                            (SpriteSheetLayout::PackedShelf, "Packed"),
+                        ] {
+                            if ui
+                                .selectable_label(state.anim_sheet_cfg.layout == layout, label)
+                                .clicked()
+                            {
+                                state.anim_sheet_cfg.layout = layout;
+                            }
+                        }
+                    });
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Pad");
+                        ui.add(egui::DragValue::new(&mut state.anim_sheet_cfg.padding_px).range(0..=32));
+                        ui.checkbox(&mut state.anim_sheet_cfg.power_of_two, "POT");
+                        ui.checkbox(&mut state.anim_sheet_cfg.trim_transparent, "Trim");
+                    });
+
+                    ui.label(egui::RichText::new("Sprite Sheet Layers").small().color(TEXT_MUTED));
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .selectable_label(!state.anim_sheet_per_layer, "Compressed (Single Sheet)")
+                            .on_hover_text("Flatten all visible layers per frame into one sprite sheet")
+                            .clicked()
+                        {
+                            state.anim_sheet_per_layer = false;
+                        }
+                        if ui
+                            .selectable_label(state.anim_sheet_per_layer, "Per Layer (Same Size)")
+                            .on_hover_text("Export every layer as its own sprite sheet with matching dimensions")
+                            .clicked()
+                        {
+                            state.anim_sheet_per_layer = true;
+                        }
+                    });
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if draw_gradient_button(
+                            ui,
+                            "Export Sprite Sheet",
+                            egui::vec2((ui.available_width() * 0.56).max(115.0), 26.0),
+                            6,
+                        )
+                        .clicked()
+                        {
+                            actions.export_sprite_sheet = true;
+                            close_menu = true;
+                        }
+                        if ui
+                            .add_sized([ui.available_width(), 26.0], egui::Button::new("PNG Sequence"))
+                            .clicked()
+                        {
+                            actions.export_png_sequence = true;
+                            close_menu = true;
+                        }
+                    });
+                }
+            });
+        });
+
+    let clicked_outside = ctx.input(|i| {
+        i.pointer.any_pressed()
+            && i.pointer
+                .interact_pos()
+                .is_some_and(|p| !resp.response.rect.contains(p) && p.y > screen.top() + 34.0)
+    });
+    if clicked_outside {
+        close_menu = true;
+    }
+    if close_menu {
+        state.show_export_menu = false;
     }
 }
 
@@ -4909,6 +5076,8 @@ fn draw_shortcuts_window(ctx: &egui::Context, state: &mut StudioState) {
         .frame(glass_card_frame())
         .show(ctx, |ui| {
             ui.monospace("Ctrl+Z / Ctrl+Y       Undo / Redo");
+            ui.monospace("Ctrl+S / Ctrl+Shift+S Save / Save As (.slop)");
+            ui.monospace("Ctrl+O                Open (.slop)");
             ui.monospace("Ctrl+C / Ctrl+X       Copy / Cut");
             ui.monospace("Ctrl+V / Ctrl+Shift+V Paste / Paste in Place");
             ui.monospace("Ctrl+A / Ctrl+D       Select All / Deselect");
@@ -4994,7 +5163,6 @@ fn draw_timeline_bar(
                     actions.sync_anim_frame = true;
                 }
                 ui.toggle_value(&mut state.show_onion_settings, "Onion Settings");
-                ui.toggle_value(&mut state.show_export_settings, "Export");
             });
 
             if state.show_onion_settings {
@@ -5027,39 +5195,6 @@ fn draw_timeline_bar(
                     }
                     if ui.checkbox(&mut timeline.onion_skin.behind_current, "Behind").changed() {
                         actions.sync_anim_frame = true;
-                    }
-                });
-            }
-
-            if state.show_export_settings {
-                ui.separator();
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Dir:");
-                    ui.add(egui::TextEdit::singleline(&mut state.anim_export_dir).desired_width(110.0));
-                    if ui.small_button("...").clicked() {
-                        actions.pick_anim_dir_dialog = true;
-                    }
-                    ui.label("Name:");
-                    ui.add(egui::TextEdit::singleline(&mut state.anim_export_stem).desired_width(90.0));
-                    for (layout, label) in [
-                        (SpriteSheetLayout::Grid { columns: None }, "Grid"),
-                        (SpriteSheetLayout::HorizontalStrip, "H-Strip"),
-                        (SpriteSheetLayout::VerticalStrip, "V-Strip"),
-                        (SpriteSheetLayout::PackedShelf, "Packed"),
-                    ] {
-                        if ui.selectable_label(state.anim_sheet_cfg.layout == layout, label).clicked() {
-                            state.anim_sheet_cfg.layout = layout;
-                        }
-                    }
-                    ui.label("Pad");
-                    ui.add(egui::DragValue::new(&mut state.anim_sheet_cfg.padding_px).range(0..=32));
-                    ui.checkbox(&mut state.anim_sheet_cfg.power_of_two, "POT");
-                    ui.checkbox(&mut state.anim_sheet_cfg.trim_transparent, "Trim");
-                    if ui.button("Export PNG Seq").clicked() {
-                        actions.export_png_sequence = true;
-                    }
-                    if ui.button("Export Sprite Sheet").clicked() {
-                        actions.export_sprite_sheet = true;
                     }
                 });
             }
@@ -5995,6 +6130,8 @@ fn draw_file_browser_modal(
         DialogKind::PickBrushDir => "Select Procreate Brush Folder",
         DialogKind::OpenPsd => "Open PSD",
         DialogKind::SavePsd => "Save PSD",
+        DialogKind::OpenAseprite => "Import Aseprite (.aseprite/.ase)",
+        DialogKind::SavePng => "Export PNG",
         DialogKind::OpenSlop => "Open .slop Project",
         DialogKind::SaveSlop => "Save .slop Project",
         DialogKind::ExportLayersZip => "Export Layers (.zip)",
@@ -6005,7 +6142,7 @@ fn draw_file_browser_modal(
     };
     let is_save = matches!(
         modal.kind,
-        DialogKind::SavePsd | DialogKind::SaveSlop | DialogKind::ExportLayersZip
+        DialogKind::SavePsd | DialogKind::SavePng | DialogKind::SaveSlop | DialogKind::ExportLayersZip
     );
     let is_dir_pick = matches!(
         modal.kind,
@@ -6146,6 +6283,8 @@ fn draw_file_browser_modal(
             }
             DialogKind::OpenPsd => actions.load_psd = Some(p_str),
             DialogKind::SavePsd => actions.save_psd = Some(p_str),
+            DialogKind::OpenAseprite => actions.load_aseprite = Some(p_str),
+            DialogKind::SavePng => actions.save_png = Some(p_str),
             DialogKind::OpenSlop => actions.load_slop = Some(p_str),
             DialogKind::SaveSlop => actions.save_slop = Some(p_str),
             DialogKind::ExportLayersZip => actions.export_layers_zip = Some(p_str),
@@ -6175,6 +6314,8 @@ fn file_matches_dialog_kind(kind: DialogKind, path: &std::path::Path) -> bool {
             Some("abr" | "sut" | "brush" | "brushset")
         ),
         DialogKind::OpenPsd | DialogKind::SavePsd => matches!(ext.as_deref(), Some("psd")),
+        DialogKind::OpenAseprite => matches!(ext.as_deref(), Some("aseprite" | "ase" | "aesprite")),
+        DialogKind::SavePng => matches!(ext.as_deref(), Some("png")),
         DialogKind::OpenSlop | DialogKind::SaveSlop => matches!(ext.as_deref(), Some("slop")),
         DialogKind::ExportLayersZip => matches!(ext.as_deref(), Some("zip")),
         DialogKind::OpenModel3d => matches!(ext.as_deref(), Some("obj" | "fbx")),
@@ -6201,16 +6342,23 @@ fn draw_profiler_hud(
         .resizable(false)
         .frame(glass_card_frame())
         .show(ctx, |ui| {
+            let fps_col = if prof.p95_frame_ms > 16.67 {
+                egui::Color32::from_rgb(245, 110, 110)
+            } else if prof.p95_frame_ms <= 8.33 && prof.p95_frame_ms > 0.0 {
+                egui::Color32::from_rgb(100, 220, 155)
+            } else {
+                ACCENT_VIOLET
+            };
             ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new(format!("{:.0} FPS", prof.fps))
                         .strong()
                         .size(15.0)
-                        .color(ACCENT_VIOLET),
+                        .color(fps_col),
                 );
                 ui.small(format!(
-                    "avg {:.2} ms  peak {:.2} ms",
-                    prof.avg_frame_ms, prof.peak_frame_ms
+                    "avg {:.2} | p95 {:.2} | pk {:.2} ms",
+                    prof.avg_frame_ms, prof.p95_frame_ms, prof.peak_frame_ms
                 ));
             });
             ui.small(format!(
@@ -6218,8 +6366,12 @@ fn draw_profiler_hud(
                 prof.frame_ms, prof.ui_ms, prof.compose_ms, prof.dab_ms
             ));
             ui.small(format!(
-                "GPU Tiles: {} (~{:.1} MB VRAM)",
-                prof.gpu_tile_count, prof.approx_vram_mb
+                "GPU Tiles: {} (evict {}) ~{:.1} MB VRAM",
+                prof.gpu_tile_count, prof.gpu_evicted_tiles, prof.approx_vram_mb
+            ));
+            ui.small(format!(
+                "Undo: {} steps (~{:.1} MB RAM)",
+                prof.undo_steps, prof.undo_bytes_mb
             ));
 
             let (rect, _) = ui.allocate_exact_size(egui::vec2(194.0, 34.0), egui::Sense::hover());
@@ -6356,6 +6508,9 @@ fn draw_home_launcher(
                     }
                     if ui.button("Open .psd File...").clicked() {
                         actions.open_psd_dialog = true;
+                    }
+                    if ui.button("Import .aseprite...").clicked() {
+                        actions.open_aseprite_dialog = true;
                     }
                     if ui.button("Import Image...").clicked() {
                         actions.open_canvas_image_dialog = true;

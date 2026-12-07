@@ -73,16 +73,18 @@ with zipfile.ZipFile("../unaligned.apk", "a", compression=zipfile.ZIP_DEFLATED) 
 echo "==> Aligning and signing APK..."
 "$ZIPALIGN" -f 4 "$STAGE/unaligned.apk" "$STAGE/aligned.apk"
 
-KEYSTORE="$ROOT_DIR/target/android/debug.keystore"
+KEYSTORE="${ANDROID_KEYSTORE:-$ROOT_DIR/target/android/debug.keystore}"
+KEY_PASS="${ANDROID_KEY_PASS:-android}"
+KEY_ALIAS="${ANDROID_KEY_ALIAS:-}"
 if [[ ! -f "$KEYSTORE" ]]; then
-    mkdir -p "$ROOT_DIR/target/android"
+    mkdir -p "$(dirname "$KEYSTORE")"
     keytool -genkey -v -keystore "$KEYSTORE" -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
 fi
 
-"$APKSIGNER" sign \
-    --ks "$KEYSTORE" \
-    --ks-pass pass:android \
-    --out "$OUT_APK" \
-    "$STAGE/aligned.apk"
+SIGN_ARGS=(sign --ks "$KEYSTORE" --ks-pass "pass:$KEY_PASS" --out "$OUT_APK")
+if [[ -n "$KEY_ALIAS" ]]; then
+    SIGN_ARGS+=(--ks-key-alias "$KEY_ALIAS")
+fi
+"$APKSIGNER" "${SIGN_ARGS[@]}" "$STAGE/aligned.apk"
 
 echo "Built APK: $OUT_APK"

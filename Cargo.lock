@@ -98,8 +98,9 @@ dependencies = [
 
 [[package]]
 name = "anim_timeline"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
+ "flate2",
  "layer_psd",
  "paint_core",
  "paint_pigment",
@@ -159,7 +160,7 @@ dependencies = [
 
 [[package]]
 name = "app_shell"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anim_timeline",
  "brush_io",
@@ -290,7 +291,7 @@ dependencies = [
 
 [[package]]
 name = "brush_io"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "flate2",
  "paint_core",
@@ -1346,7 +1347,7 @@ dependencies = [
 
 [[package]]
 name = "layer_psd"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "bytemuck",
  "glam",
@@ -1955,7 +1956,7 @@ dependencies = [
 
 [[package]]
 name = "paint_core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "bytemuck",
  "glam",
@@ -1965,7 +1966,7 @@ dependencies = [
 
 [[package]]
 name = "paint_pigment"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "bytemuck",
 ]
@@ -2295,7 +2296,7 @@ checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
 name = "rulers_3d"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "bytemuck",
  "flate2",
@@ -2766,7 +2767,7 @@ dependencies = [
 
 [[package]]
 name = "tools_engine"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "glam",
  "paint_core",

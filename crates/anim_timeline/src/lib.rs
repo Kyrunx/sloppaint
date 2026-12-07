@@ -4,16 +4,19 @@
 //! Kept pure Rust without GPU or windowing dependencies so timeline behavior and
 //! exporters run headlessly across all platforms.
 
+pub mod aseprite;
 pub mod export;
 pub mod onion_skin;
 pub mod project;
 pub mod timeline;
 
+pub use aseprite::{ImportedAseprite, import_aseprite, load_aseprite_file};
+
 pub use export::{
-    RenderedFrame, SpriteFrameRect, SpriteSheetConfig, SpriteSheetLayout, SpriteSheetManifest,
-    SpriteSheetOutput, build_sprite_sheet, build_zip_archive, encode_rgba8_png, export_layers_zip,
-    export_png_sequence, export_sprite_sheet_files, render_animation_frames,
-    render_per_frame_animation_frames,
+    LayerSpriteSheetOutput, RenderedFrame, SpriteFrameRect, SpriteSheetConfig, SpriteSheetLayout,
+    SpriteSheetManifest, SpriteSheetOutput, build_per_layer_sprite_sheets, build_sprite_sheet,
+    build_zip_archive, encode_rgba8_png, export_layers_zip, export_png_sequence,
+    export_sprite_sheet_files, render_animation_frames, render_per_frame_animation_frames,
 };
 pub use onion_skin::{
     OnionSkinConfig, OnionSlice, OnionStepMode, compute_onion_slices, render_clean_frame_rgba,
@@ -263,5 +266,48 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_file(&tmp2);
+    }
+
+    #[test]
+    fn per_layer_sprite_sheets_share_identical_dimensions_even_when_trimmed() {
+        let mut tl = Timeline::new(2, 12.0).unwrap();
+        let tid = tl.tracks[0].id;
+        tl.add_cel(tid, 0, 1, None).unwrap();
+        tl.add_cel(tid, 1, 1, None).unwrap();
+
+        let mut frame0 = Document::new(32, 32).unwrap();
+        let bg0 = frame0.active_layer;
+        frame0.find_layer_mut(bg0).unwrap().name = "Body".to_string();
+        if let LayerKind::Raster(g) = &mut frame0.find_layer_mut(bg0).unwrap().kind {
+            g.set_pixel(2, 2, [1.0, 0.0, 0.0, 1.0]);
+        }
+        let fx0 = frame0.add_raster_layer("Glow");
+        if let LayerKind::Raster(g) = &mut frame0.find_layer_mut(fx0).unwrap().kind {
+            g.set_pixel(20, 22, [0.0, 1.0, 0.0, 1.0]);
+        }
+
+        let mut frame1 = Document::new(32, 32).unwrap();
+        let bg1 = frame1.active_layer;
+        frame1.find_layer_mut(bg1).unwrap().name = "Body".to_string();
+        if let LayerKind::Raster(g) = &mut frame1.find_layer_mut(bg1).unwrap().kind {
+            g.set_pixel(3, 3, [1.0, 0.0, 0.0, 1.0]);
+        }
+
+        let mut docs = std::collections::BTreeMap::new();
+        docs.insert(0, frame0.clone());
+        docs.insert(1, frame1);
+
+        let cfg = SpriteSheetConfig {
+            layout: SpriteSheetLayout::PackedShelf,
+            padding_px: 2,
+            power_of_two: false,
+            frame_range: None,
+            trim_transparent: true,
+        };
+        let sheets = build_per_layer_sprite_sheets(&tl, &docs, &frame0, &cfg).unwrap();
+        assert_eq!(sheets.len(), 2);
+        assert_eq!(sheets[0].sheet.width, sheets[1].sheet.width);
+        assert_eq!(sheets[0].sheet.height, sheets[1].sheet.height);
+        assert_eq!(sheets[0].sheet.manifest.frames, sheets[1].sheet.manifest.frames);
     }
 }

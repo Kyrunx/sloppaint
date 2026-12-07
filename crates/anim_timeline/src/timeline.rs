@@ -49,6 +49,10 @@ pub enum AnimError {
     /// PNG encoding failure.
     #[error("PNG encoding error: {0}")]
     PngEncode(String),
+
+    /// Aseprite binary import error.
+    #[error("Aseprite import error: {0}")]
+    AsepriteParse(String),
 }
 
 /// Looping behavior for real-time timeline playback.

@@ -262,6 +262,14 @@ struct PreparedSprite<'a> {
     crop_h: u32,
 }
 
+/// One individual layer exported as its own sprite sheet atlas sharing uniform dimensions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayerSpriteSheetOutput {
+    pub layer_name: String,
+    pub file_stem: String,
+    pub sheet: SpriteSheetOutput,
+}
+
 /// Packs rendered frames into a sprite sheet atlas and generates its [`SpriteSheetManifest`].
 pub fn build_sprite_sheet(
     timeline: &Timeline,
@@ -271,28 +279,41 @@ pub fn build_sprite_sheet(
     if frames.is_empty() {
         return Err(AnimError::EmptyTimeline);
     }
-
-    let prepared: Vec<PreparedSprite<'_>> = frames
+    let crops: Vec<(u32, u32, u32, u32)> = frames
         .iter()
         .map(|f| {
             if cfg.trim_transparent {
-                let (ox, oy, cw, ch) = trim_bounds(f);
-                PreparedSprite {
-                    src: f,
-                    off_x: ox,
-                    off_y: oy,
-                    crop_w: cw,
-                    crop_h: ch,
-                }
+                trim_bounds(f)
             } else {
-                PreparedSprite {
-                    src: f,
-                    off_x: 0,
-                    off_y: 0,
-                    crop_w: f.width,
-                    crop_h: f.height,
-                }
+                (0, 0, f.width, f.height)
             }
+        })
+        .collect();
+    build_sprite_sheet_with_crops(timeline, frames, &crops, cfg)
+}
+
+fn build_sprite_sheet_with_crops(
+    timeline: &Timeline,
+    frames: &[RenderedFrame],
+    crops: &[(u32, u32, u32, u32)],
+    cfg: &SpriteSheetConfig,
+) -> Result<SpriteSheetOutput, AnimError> {
+    if frames.is_empty() {
+        return Err(AnimError::EmptyTimeline);
+    }
+    if frames.len() != crops.len() {
+        return Err(AnimError::InvalidConfig("crop table length mismatch"));
+    }
+
+    let prepared: Vec<PreparedSprite<'_>> = frames
+        .iter()
+        .zip(crops.iter())
+        .map(|(f, &(ox, oy, cw, ch))| PreparedSprite {
+            src: f,
+            off_x: ox,
+            off_y: oy,
+            crop_w: cw.max(1),
+            crop_h: ch.max(1),
         })
         .collect();
 
@@ -450,6 +471,185 @@ pub fn export_sprite_sheet_files(
     std::fs::write(&json_path, sheet.manifest.to_json())?;
 
     Ok((png_path, json_path, sheet.manifest))
+}
+
+/// Renders one separate sprite sheet per visible raster layer across animation frames, sharing
+/// identical output sheet dimensions and aligned per-frame rects across all layers.
+pub fn build_per_layer_sprite_sheets(
+    timeline: &Timeline,
+    frame_docs: &std::collections::BTreeMap<u32, Document>,
+    fallback_doc: &Document,
+    cfg: &SpriteSheetConfig,
+) -> Result<Vec<LayerSpriteSheetOutput>, AnimError> {
+    if timeline.total_frames == 0 {
+        return Err(AnimError::EmptyTimeline);
+    }
+    let (start, end) = match cfg.frame_range {
+        Some((s, e)) => {
+            if e >= timeline.total_frames || e < s {
+                return Err(AnimError::FrameOutOfRange {
+                    frame: e.max(s),
+                    total_frames: timeline.total_frames,
+                });
+            }
+            (s, e)
+        }
+        None => (0, timeline.total_frames - 1),
+    };
+
+    // Collect distinct raster layer slots keyed by `(layer.name, duplicate_rank)` in draw order.
+    let mut ordered_keys: Vec<(String, usize)> = Vec::new();
+    let mut seen_keys: std::collections::HashSet<(String, usize)> = std::collections::HashSet::new();
+    for frame in start..=end {
+        let doc = frame_docs.get(&frame).unwrap_or(fallback_doc);
+        let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        collect_raster_slot_keys(&doc.layers, &mut counts, &mut ordered_keys, &mut seen_keys);
+    }
+    if ordered_keys.is_empty() {
+        return Err(AnimError::InvalidConfig("no exportable raster layers"));
+    }
+
+    let frame_count = (end - start + 1) as usize;
+    let mut per_layer_frames: Vec<(String, Vec<RenderedFrame>)> = ordered_keys
+        .iter()
+        .map(|(name, _)| (name.clone(), Vec::with_capacity(frame_count)))
+        .collect();
+
+    for frame in start..=end {
+        let doc = frame_docs.get(&frame).unwrap_or(fallback_doc);
+        let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut by_key: std::collections::HashMap<(String, usize), &layer_psd::Layer> =
+            std::collections::HashMap::new();
+        map_raster_slots_by_key(&doc.layers, &mut counts, &mut by_key);
+
+        let blank_len = (doc.width.max(1) as usize)
+            .checked_mul(doc.height.max(1) as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(AnimError::Overflow("frame RGBA buffer"))?;
+
+        for (slot_idx, key) in ordered_keys.iter().enumerate() {
+            let rgba8 = if let Some(layer) = by_key.get(key) {
+                if layer.visible {
+                    let mut single_doc = Document::new(doc.width.max(1), doc.height.max(1))
+                        .map_err(|_| AnimError::InvalidConfig("invalid export dimensions"))?;
+                    single_doc.layers.clear();
+                    let mut cloned = (*layer).clone();
+                    cloned.visible = true;
+                    cloned.clipping_mask = false;
+                    single_doc.layers.push(cloned);
+                    single_doc.flatten_srgb_u8()
+                } else {
+                    vec![0u8; blank_len]
+                }
+            } else {
+                vec![0u8; blank_len]
+            };
+            per_layer_frames[slot_idx].1.push(RenderedFrame {
+                frame,
+                width: doc.width.max(1),
+                height: doc.height.max(1),
+                rgba8,
+            });
+        }
+    }
+
+    // Drop completely invisible layers only if unused? Keep all layers that had any visible instance,
+    // or all discovered layers so every layer stays consistent across exports.
+    let mut shared_crops: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(frame_count);
+    for fi in 0..frame_count {
+        let base_w = per_layer_frames[0].1[fi].width;
+        let base_h = per_layer_frames[0].1[fi].height;
+        if cfg.trim_transparent {
+            let mut min_x = base_w;
+            let mut min_y = base_h;
+            let mut max_x = 0u32;
+            let mut max_y = 0u32;
+            for (_, frames) in &per_layer_frames {
+                let f = &frames[fi];
+                let (ox, oy, cw, ch) = trim_bounds(f);
+                // Ignore dummy (0,0,1,1) empty sentinel when checking alpha directly:
+                let has_alpha = f.rgba8.as_chunks::<4>().0.iter().any(|px| px[3] > 0);
+                if has_alpha {
+                    min_x = min_x.min(ox);
+                    min_y = min_y.min(oy);
+                    max_x = max_x.max(ox + cw);
+                    max_y = max_y.max(oy + ch);
+                }
+            }
+            if min_x < max_x && min_y < max_y {
+                shared_crops.push((min_x, min_y, max_x - min_x, max_y - min_y));
+            } else {
+                shared_crops.push((0, 0, 1, 1));
+            }
+        } else {
+            shared_crops.push((0, 0, base_w, base_h));
+        }
+    }
+
+    let mut used_stems: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut results = Vec::with_capacity(per_layer_frames.len());
+    for (layer_name, frames) in per_layer_frames {
+        let sheet = build_sprite_sheet_with_crops(timeline, &frames, &shared_crops, cfg)?;
+        let raw_stem = sanitize_zip_stem(&layer_name);
+        let cnt = used_stems.entry(raw_stem.clone()).or_insert(0);
+        *cnt += 1;
+        let file_stem = if *cnt == 1 {
+            raw_stem
+        } else {
+            format!("{raw_stem}_{}", *cnt)
+        };
+        results.push(LayerSpriteSheetOutput {
+            layer_name,
+            file_stem,
+            sheet,
+        });
+    }
+    Ok(results)
+}
+
+fn collect_raster_slot_keys(
+    layers: &[layer_psd::Layer],
+    counts: &mut std::collections::HashMap<String, usize>,
+    ordered: &mut Vec<(String, usize)>,
+    seen: &mut std::collections::HashSet<(String, usize)>,
+) {
+    for layer in layers {
+        match &layer.kind {
+            layer_psd::LayerKind::Group { children } => {
+                collect_raster_slot_keys(children, counts, ordered, seen);
+            }
+            layer_psd::LayerKind::Raster(_) => {
+                let rank = counts.entry(layer.name.clone()).or_insert(0);
+                let key = (layer.name.clone(), *rank);
+                *rank += 1;
+                if seen.insert(key.clone()) {
+                    ordered.push(key);
+                }
+            }
+            layer_psd::LayerKind::Adjustment(_) => {}
+        }
+    }
+}
+
+fn map_raster_slots_by_key<'a>(
+    layers: &'a [layer_psd::Layer],
+    counts: &mut std::collections::HashMap<String, usize>,
+    out: &mut std::collections::HashMap<(String, usize), &'a layer_psd::Layer>,
+) {
+    for layer in layers {
+        match &layer.kind {
+            layer_psd::LayerKind::Group { children } => {
+                map_raster_slots_by_key(children, counts, out);
+            }
+            layer_psd::LayerKind::Raster(_) => {
+                let rank = counts.entry(layer.name.clone()).or_insert(0);
+                let key = (layer.name.clone(), *rank);
+                *rank += 1;
+                out.insert(key, layer);
+            }
+            layer_psd::LayerKind::Adjustment(_) => {}
+        }
+    }
 }
 
 fn trim_bounds(frame: &RenderedFrame) -> (u32, u32, u32, u32) {

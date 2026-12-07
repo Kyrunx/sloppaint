@@ -221,6 +221,7 @@ pub struct PaintGpuPipeline {
     grain_width: u32,
     grain_height: u32,
     is_srgb_surface: bool,
+    evicted_tile_count: u64,
 }
 
 impl PaintGpuPipeline {
@@ -532,6 +533,7 @@ impl PaintGpuPipeline {
             grain_width,
             grain_height,
             is_srgb_surface,
+            evicted_tile_count: 0,
         }
     }
 
@@ -564,6 +566,22 @@ impl PaintGpuPipeline {
     #[must_use]
     pub fn gpu_tile_count(&self) -> usize {
         self.layer_tiles.len() + self.composed_tiles.len()
+    }
+
+    /// Returns exact allocated GPU tile VRAM in bytes across layer and composed caches.
+    #[must_use]
+    pub fn gpu_vram_bytes(&self) -> u64 {
+        // Each LayerTileBuffers owns pixel + medium buffers (2 * TILE_BUFFER_BYTES).
+        // Each ComposedTile owns 2 storage buffers + 2 Rgba32Float textures (4 * TILE_BUFFER_BYTES).
+        let layer_bytes = (self.layer_tiles.len() as u64) * 2 * TILE_BUFFER_BYTES;
+        let composed_bytes = (self.composed_tiles.len() as u64) * 4 * TILE_BUFFER_BYTES;
+        layer_bytes + composed_bytes
+    }
+
+    /// Cumulative GPU tile buffers evicted by undo clears, layer deletions, or frame changes.
+    #[must_use]
+    pub fn evicted_tile_count(&self) -> u64 {
+        self.evicted_tile_count
     }
 
     /// Uploads an imported grayscale brush tip alpha mask (or clears back to procedural circle).
@@ -821,13 +839,18 @@ impl PaintGpuPipeline {
                                 self.ensure_layer_tile(device, queue, layer.id, coord, grid);
                             } else {
                                 // Remove stale GPU tile cleared by undo/delete/cut so compositor wipes it cleanly.
-                                self.layer_tiles.remove(&(layer.id, coord));
+                                if self.layer_tiles.remove(&(layer.id, coord)).is_some() {
+                                    self.evicted_tile_count += 1;
+                                }
                             }
                         }
                     } else {
+                        let before_len = self.layer_tiles.len();
                         self.layer_tiles.retain(|(lid, coord), _| {
                             *lid != layer.id || grid.get_tile(*coord).is_some()
                         });
+                        let dropped = before_len.saturating_sub(self.layer_tiles.len());
+                        self.evicted_tile_count += dropped as u64;
                         let coords: Vec<TileCoord> = grid.tiles().keys().copied().collect();
                         for coord in coords {
                             self.ensure_layer_tile(device, queue, layer.id, coord, grid);
@@ -1115,7 +1138,19 @@ impl PaintGpuPipeline {
 
         if coords.is_none() {
             let keep: HashSet<TileCoord> = target_coords.iter().copied().collect();
+            let before_comp = self.composed_tiles.len();
             self.composed_tiles.retain(|c, _| keep.contains(c));
+            self.evicted_tile_count += before_comp.saturating_sub(self.composed_tiles.len()) as u64;
+
+            // Prune dead deleted layers or expired onion-frame layer buffers so VRAM never leaks.
+            let mut active_ids = HashSet::new();
+            collect_doc_layer_ids(&doc.layers, &mut active_ids);
+            for slice in onion_slices {
+                active_ids.extend(slice.layer_ids.iter().copied());
+            }
+            let before_layers = self.layer_tiles.len();
+            self.layer_tiles.retain(|(lid, _), _| active_ids.contains(lid));
+            self.evicted_tile_count += before_layers.saturating_sub(self.layer_tiles.len()) as u64;
         }
 
         if target_coords.is_empty() {
@@ -1634,6 +1669,15 @@ fn bgl_buffer(
             min_binding_size: None,
         },
         count: None,
+    }
+}
+
+fn collect_doc_layer_ids(layers: &[Layer], out: &mut HashSet<LayerId>) {
+    for layer in layers {
+        out.insert(layer.id);
+        if let LayerKind::Group { children } = &layer.kind {
+            collect_doc_layer_ids(children, out);
+        }
     }
 }
 
@@ -2662,5 +2706,147 @@ pub(crate) mod tests {
         let floats: &[[f32; 4]] = bytemuck::cast_slice(&view);
         let px = floats[(12 * TILE_SIZE + 12) as usize];
         assert!(px[3] <= 1e-5, "expected cleared alpha after undo, got {px:?}");
+    }
+
+    #[test]
+    fn all_five_wgsl_shaders_validate_cleanly() {
+        let Some((_gpu_guard, device, _queue)) = create_headless_gpu() else {
+            return;
+        };
+        let shaders = [
+            ("paint_dab.wgsl", PAINT_DAB_SHADER),
+            ("canvas_compose.wgsl", CANVAS_COMPOSE_SHADER),
+            ("layer_composite.wgsl", LAYER_COMPOSITE_SHADER),
+            ("checkerboard.wgsl", include_str!("../shaders/checkerboard.wgsl")),
+            ("reference_3d.wgsl", include_str!("../shaders/reference_3d.wgsl")),
+        ];
+        for (name, source) in shaders {
+            let _module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(name),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            });
+        }
+    }
+
+    #[test]
+    fn gpu_soak_deleted_layers_and_expired_onion_frames_evict_dead_tiles() {
+        let Some((_gpu_guard, device, queue)) = create_headless_gpu() else {
+            return;
+        };
+        let mut pipe = PaintGpuPipeline::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            512,
+            512,
+            512,
+            512,
+        );
+        let mut doc = Document::new(512, 512).unwrap();
+        if let Some(g) = doc.active_raster_mut() {
+            g.set_pixel(10, 10, [0.8, 0.2, 0.1, 1.0]);
+        }
+        pipe.recomposite_document(&device, &queue, &mut doc, None);
+
+        // Simulate 16 transient layers created + deleted over time, plus 20 expired onion frames.
+        for i in 0..16 {
+            let lid = doc.add_raster_layer(format!("Temp {i}"));
+            if let Some(layer) = doc.find_layer_mut(lid)
+                && let LayerKind::Raster(g) = &mut layer.kind
+            {
+                g.set_pixel(280, 280, [0.1, 0.9, 0.2, 1.0]);
+            }
+            pipe.recomposite_document(&device, &queue, &mut doc, None);
+            let _ = doc.remove_layer(lid);
+        }
+        for frame in 100..120u64 {
+            let mut onion_grid = TileGrid::new();
+            onion_grid.set_pixel(30, 30, [0.2, 0.3, 0.9, 1.0]);
+            let oid = LayerId(frame);
+            pipe.sync_layers_slice(
+                &device,
+                &queue,
+                &mut [Layer {
+                    id: oid,
+                    name: "Onion".to_string(),
+                    visible: true,
+                    opacity: 1.0,
+                    blend_mode: BlendMode::Normal,
+                    alpha_lock: false,
+                    clipping_mask: false,
+                    wetness_locked: false,
+                    kind: LayerKind::Raster(onion_grid),
+                }],
+                None,
+            );
+            let slice = anim_timeline::OnionSlice {
+                frame: frame as u32,
+                offset: -1,
+                opacity: 0.3,
+                tint: paint_pigment::LinearRgba {
+                    r: 0.2,
+                    g: 0.5,
+                    b: 1.0,
+                    a: 1.0,
+                },
+                tint_strength: 1.0,
+                layer_ids: vec![oid],
+            };
+            pipe.recomposite_document_with_onion(
+                &device,
+                &queue,
+                &mut doc,
+                None,
+                std::slice::from_ref(&slice),
+                true,
+            );
+        }
+        pipe.recomposite_document(&device, &queue, &mut doc, None);
+        assert!(pipe.evicted_tile_count() >= 30);
+        // Only the live base layer's single tile + single composed tile should remain!
+        assert_eq!(pipe.gpu_tile_count(), 2);
+    }
+
+    #[test]
+    fn gpu_soak_high_volume_dab_dispatch_stays_bounded() {
+        let Some((_gpu_guard, device, queue)) = create_headless_gpu() else {
+            return;
+        };
+        let mut pipe = PaintGpuPipeline::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            1024,
+            1024,
+            1024,
+            1024,
+        );
+        let mut doc = Document::new(1024, 1024).unwrap();
+        let active_id = doc.active_layer;
+
+        let mut dabs = Vec::with_capacity(2_000);
+        for i in 0..2_000usize {
+            let t = i as f32 / 2_000.0;
+            dabs.push(BrushDabGpu {
+                pos: [64.0 + t * 880.0, 128.0 + (t * 25.0).sin() * 96.0 + t * 700.0],
+                radius: 14.0,
+                hardness: 0.7,
+                color: [0.95, 0.35, 0.2, 0.45],
+                flow: 0.65,
+                wetness: 0.4,
+                impasto: 0.3,
+                pickup_mix: 0.25,
+            });
+        }
+        let coords: Vec<TileCoord> = if let Some(grid) = doc.active_raster_mut() {
+            let touched = tiles_touched_by_dabs(&dabs);
+            pipe.dispatch_dabs_on_layer(&device, &queue, grid, active_id, false, &dabs);
+            touched
+        } else {
+            Vec::new()
+        };
+        pipe.recomposite_document(&device, &queue, &mut doc, Some(&coords));
+        assert!(pipe.gpu_tile_count() <= 32);
+        assert!(pipe.gpu_vram_bytes() > 0);
     }
 }

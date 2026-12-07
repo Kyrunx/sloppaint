@@ -773,7 +773,7 @@ pub fn packbits_encode(input: &[u8]) -> Vec<u8> {
             run += 1;
         }
         if run >= 2 {
-            out.push((-(run as i8 - 1)) as u8);
+            out.push(((1 - run as i16) as i8) as u8);
             out.push(input[i]);
             i += run;
         } else {
@@ -965,5 +965,15 @@ mod tests {
         fake_mask.extend_from_slice(&0u32.to_be_bytes());
         fake_mask.extend_from_slice(&0x7FFF_FFFFu32.to_be_bytes());
         assert!(import_psd(&fake_mask).is_err());
+    }
+
+    #[test]
+    fn packbits_long_constant_runs_do_not_overflow() {
+        for len in [127usize, 128, 129, 256, 512, 1024] {
+            let src = vec![0xAAu8; len];
+            let enc = packbits_encode(&src);
+            let dec = packbits_decode(&enc, len).unwrap();
+            assert_eq!(dec, src);
+        }
     }
 }

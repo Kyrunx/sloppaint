@@ -18,6 +18,10 @@ pub enum DialogKind {
     OpenPsd,
     /// Save a `.psd` document.
     SavePsd,
+    /// Open an `.aseprite`, `.ase`, or `.aesprite` layered sprite/animation file.
+    OpenAseprite,
+    /// Save a flattened `.png` image.
+    SavePng,
     /// Open a `.slop` custom multi-frame project.
     OpenSlop,
     /// Save a `.slop` custom multi-frame project.
@@ -147,6 +151,18 @@ fn zenity_args(kind: DialogKind, default_name: &str) -> Vec<String> {
             args.push(format!("--filename={default_name}"));
             args.push("--file-filter=Photoshop PSD (*.psd) | *.psd *.PSD".to_string());
         }
+        DialogKind::SavePng => {
+            args.push("--save".to_string());
+            args.push("--confirm-overwrite".to_string());
+            args.push("--title=Export Flattened PNG".to_string());
+            args.push(format!("--filename={default_name}"));
+            args.push("--file-filter=PNG Image (*.png) | *.png *.PNG".to_string());
+        }
+        DialogKind::OpenAseprite => {
+            args.push("--title=Import Aseprite (.aseprite, .ase)".to_string());
+            args.push("--file-filter=Aseprite (*.aseprite, *.ase, *.aesprite) | *.aseprite *.ase *.aesprite *.ASEPRITE *.ASE".to_string());
+            args.push("--file-filter=All files | *".to_string());
+        }
         DialogKind::OpenSlop => {
             args.push("--title=Open sloppaint Project (.slop)".to_string());
             args.push("--file-filter=sloppaint Project (*.slop) | *.slop *.SLOP".to_string());
@@ -210,6 +226,16 @@ fn kdialog_args(kind: DialogKind, default_name: &str) -> Vec<String> {
             default_name.into(),
             "*.psd|Photoshop Document".into(),
         ],
+        DialogKind::SavePng => vec![
+            "--getsavefilename".into(),
+            default_name.into(),
+            "*.png|PNG Image".into(),
+        ],
+        DialogKind::OpenAseprite => vec![
+            "--getopenfilename".into(),
+            ".".into(),
+            "*.aseprite *.ase *.aesprite|Aseprite Sprite".into(),
+        ],
         DialogKind::OpenSlop => vec![
             "--getopenfilename".into(),
             ".".into(),
@@ -251,6 +277,12 @@ fn run_windows_dialog(kind: DialogKind, default_name: &str) -> Result<Option<Pat
         DialogKind::SavePsd => format!(
             "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.SaveFileDialog; $d.FileName = '{escaped_default}'; $d.Filter = 'Photoshop PSD (*.psd)|*.psd|All files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') {{ Write-Output $d.FileName }}"
         ),
+        DialogKind::SavePng => format!(
+            "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.SaveFileDialog; $d.FileName = '{escaped_default}'; $d.Filter = 'PNG Image (*.png)|*.png|All files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') {{ Write-Output $d.FileName }}"
+        ),
+        DialogKind::OpenAseprite => {
+            "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'Aseprite (*.aseprite;*.ase;*.aesprite)|*.aseprite;*.ase;*.aesprite|All files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }".to_string()
+        }
         DialogKind::OpenSlop => {
             "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'sloppaint Project (*.slop)|*.slop|All files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }".to_string()
         }
@@ -290,6 +322,13 @@ fn run_macos_dialog(kind: DialogKind, default_name: &str) -> Result<Option<PathB
         DialogKind::SavePsd => format!(
             "POSIX path of (choose file name with prompt \"Export PSD\" default name \"{escaped_default}\")"
         ),
+        DialogKind::SavePng => format!(
+            "POSIX path of (choose file name with prompt \"Export PNG\" default name \"{escaped_default}\")"
+        ),
+        DialogKind::OpenAseprite => {
+            "POSIX path of (choose file with prompt \"Import Aseprite (.aseprite, .ase)\")"
+                .to_string()
+        }
         DialogKind::OpenSlop => {
             "POSIX path of (choose file with prompt \"Open sloppaint Project (.slop)\")"
                 .to_string()

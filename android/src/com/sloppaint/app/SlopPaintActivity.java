@@ -36,6 +36,8 @@ public class SlopPaintActivity extends NativeActivity {
     private static final int KIND_PICK_ANIM_DIR = 8;
     private static final int KIND_IMPORT_CANVAS_IMAGE = 9;
     private static final int KIND_OPEN_REFERENCE_IMAGE = 10;
+    private static final int KIND_SAVE_PNG = 11;
+    private static final int KIND_OPEN_ASEPRITE = 12;
 
     private static volatile SlopPaintActivity currentInstance;
     private static final AtomicInteger importSeq = new AtomicInteger(1);
@@ -129,6 +131,13 @@ public class SlopPaintActivity extends NativeActivity {
                 i.putExtra(Intent.EXTRA_TITLE, title);
                 return i;
             }
+            case KIND_SAVE_PNG: {
+                Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                i.addCategory(Intent.CATEGORY_OPENABLE);
+                i.setType("image/png");
+                i.putExtra(Intent.EXTRA_TITLE, title);
+                return i;
+            }
             case KIND_IMPORT_CANVAS_IMAGE:
             case KIND_OPEN_REFERENCE_IMAGE: {
                 Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
@@ -150,7 +159,7 @@ public class SlopPaintActivity extends NativeActivity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode < REQUEST_BASE || requestCode > REQUEST_BASE + KIND_OPEN_REFERENCE_IMAGE) {
+        if (requestCode < REQUEST_BASE || requestCode > REQUEST_BASE + KIND_OPEN_ASEPRITE) {
             return;
         }
         final int kindId = requestCode - REQUEST_BASE;
@@ -206,7 +215,10 @@ public class SlopPaintActivity extends NativeActivity {
             String displayName = sanitizeFileName(queryDisplayName(uri, defaultFileNameForKind(kindId)));
             displayName = ensureDefaultExtension(kindId, displayName);
 
-            if (kindId == KIND_SAVE_PSD || kindId == KIND_SAVE_SLOP || kindId == KIND_EXPORT_LAYERS_ZIP) {
+            if (kindId == KIND_SAVE_PSD
+                || kindId == KIND_SAVE_SLOP
+                || kindId == KIND_EXPORT_LAYERS_ZIP
+                || kindId == KIND_SAVE_PNG) {
                 int id = importSeq.getAndIncrement();
                 File exportDir = new File(getCacheDir(), "saf_export/" + id);
                 if (!exportDir.mkdirs() && !exportDir.isDirectory()) {
@@ -447,7 +459,10 @@ public class SlopPaintActivity extends NativeActivity {
                 return name + ".zip";
             case KIND_IMPORT_CANVAS_IMAGE:
             case KIND_OPEN_REFERENCE_IMAGE:
+            case KIND_SAVE_PNG:
                 return name + ".png";
+            case KIND_OPEN_ASEPRITE:
+                return name + ".aseprite";
             default:
                 return name;
         }
@@ -465,6 +480,10 @@ public class SlopPaintActivity extends NativeActivity {
                 return "project.slop";
             case KIND_EXPORT_LAYERS_ZIP:
                 return "layers.zip";
+            case KIND_SAVE_PNG:
+                return "artwork.png";
+            case KIND_OPEN_ASEPRITE:
+                return "sprite.aseprite";
             case KIND_OPEN_MODEL_3D:
                 return "model.obj";
             case KIND_IMPORT_CANVAS_IMAGE:

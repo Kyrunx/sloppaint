@@ -44,6 +44,8 @@ pub fn dialog_kind_to_android_id(kind: DialogKind) -> i32 {
         DialogKind::PickAnimDir => 8,
         DialogKind::ImportCanvasImage => 9,
         DialogKind::OpenReferenceImage => 10,
+        DialogKind::SavePng => 11,
+        DialogKind::OpenAseprite => 12,
     }
 }
 
@@ -62,6 +64,8 @@ pub fn android_id_to_dialog_kind(id: i32) -> Option<DialogKind> {
         8 => Some(DialogKind::PickAnimDir),
         9 => Some(DialogKind::ImportCanvasImage),
         10 => Some(DialogKind::OpenReferenceImage),
+        11 => Some(DialogKind::SavePng),
+        12 => Some(DialogKind::OpenAseprite),
         _ => None,
     }
 }
@@ -214,7 +218,10 @@ pub extern "system" fn Java_com_sloppaint_app_SlopPaintActivity_nativeOnFileDial
     if !uri.is_empty() {
         if let Some(kind) = android_id_to_dialog_kind(kind_id) {
             match kind {
-                DialogKind::SavePsd | DialogKind::SaveSlop | DialogKind::ExportLayersZip => {
+                DialogKind::SavePsd
+                | DialogKind::SavePng
+                | DialogKind::SaveSlop
+                | DialogKind::ExportLayersZip => {
                     let mut map_guard = ANDROID_SAVE_URI_MAP
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
@@ -691,6 +698,11 @@ impl TouchGestureRecognizer {
 
         match touch.phase {
             TouchPhase::Started => {
+                // If palm touches down before the stylus under palm rejection, clear the stale
+                // palm touch(es) so stylus touchdown starts drawing instead of a 2-finger gesture.
+                if self.palm_rejection && touch_is_stylus && !self.painting {
+                    self.touches.clear();
+                }
                 if self.touches.is_empty() {
                     self.gesture_start_ms = now_ms;
                     self.max_fingers = 1;
@@ -1021,6 +1033,8 @@ mod tests {
             DialogKind::PickAnimDir,
             DialogKind::ImportCanvasImage,
             DialogKind::OpenReferenceImage,
+            DialogKind::SavePng,
+            DialogKind::OpenAseprite,
         ];
         for kind in all {
             let id = dialog_kind_to_android_id(kind);
@@ -1028,5 +1042,44 @@ mod tests {
         }
         assert_eq!(android_id_to_dialog_kind(-1), None);
         assert_eq!(android_id_to_dialog_kind(99), None);
+    }
+
+    #[test]
+    fn palm_before_stylus_touchdown_still_begins_stylus_stroke() {
+        let mut rec = TouchGestureRecognizer {
+            palm_rejection: true,
+            ..TouchGestureRecognizer::default()
+        };
+        // Palm/finger lands first and must be ignored without drawing.
+        assert_eq!(
+            rec.on_touch(&mk_touch(1, TouchPhase::Started, 220.0, 220.0, None), 10),
+            GestureOutput::None
+        );
+        let pen_force = Some(winit::event::Force::Normalized(0.5));
+        // Stylus lands while palm is still resting: must start stylus stroke, not pinch/pan.
+        assert!(matches!(
+            rec.on_touch(&mk_touch(2, TouchPhase::Started, 100.0, 100.0, pen_force), 25),
+            GestureOutput::BeginStroke { .. }
+        ));
+        assert!(matches!(
+            rec.on_touch(&mk_touch(2, TouchPhase::Moved, 120.0, 110.0, pen_force), 40),
+            GestureOutput::MoveStroke { .. }
+        ));
+        assert_eq!(
+            rec.on_touch(&mk_touch(1, TouchPhase::Ended, 225.0, 225.0, None), 55),
+            GestureOutput::None
+        );
+        assert_eq!(
+            rec.on_touch(&mk_touch(2, TouchPhase::Ended, 120.0, 110.0, pen_force), 70),
+            GestureOutput::EndStroke
+        );
+    }
+
+    #[test]
+    fn ios_stylus_force_and_altitude_normalize() {
+        let s = stylus_from_ios_touch(1.0, 2.0, std::f32::consts::FRAC_PI_4, 0.25);
+        assert!((s.pressure - 0.5).abs() < 1e-4);
+        assert!(s.tilt_x.abs() <= 1.0 && s.tilt_y.abs() <= 1.0);
+        assert!((s.altitude_rad - 0.25).abs() < 1e-4);
     }
 }

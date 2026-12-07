@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=sloppaint
+GenericName=Digital Painting Studio
+Comment=Hardware-accelerated wet-paint, animation, and 3D reference studio
+Exec=sloppaint %F
+Terminal=false
+Categories=Graphics;2DGraphics;RasterGraphics;
+MimeType=application/x-sloppaint;image/vnd.adobe.photoshop;image/png;
+StartupWMClass=sloppaint
