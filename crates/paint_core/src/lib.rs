@@ -1,12 +1,26 @@
-//! Core canvas data model: tiled pixel storage and coordinate math.
+//! Core canvas data model: tiled pixel storage, coordinate math, wet-paint
+//! surface state, and stroke geometry.
 //!
 //! The canvas is partitioned into fixed-size square tiles of [`TILE_SIZE`]
 //! pixels. Tiles are addressed by signed [`TileCoord`]s so canvases can grow
 //! in any direction (useful for infinite-canvas workflows). This CPU-side
 //! model is the source of truth that GPU compute shaders will synchronize
 //! with in Phase 1.
+//!
+//! Phase 1 additions:
+//! - [`wet_paint`]: per-pixel [`wet_paint::SurfaceMedium`], brush reservoir
+//!   state, stylus samples, and the GPU dab layout.
+//! - [`stroke::StrokeEngine`]: centripetal Catmull-Rom stroke interpolation
+//!   with arc-length even dab spacing and tile dispatch.
+
+pub mod stroke;
+pub mod wet_paint;
 
 use std::collections::HashMap;
+
+use bytemuck::Zeroable;
+
+use crate::wet_paint::SurfaceMedium;
 
 /// Edge length of a canvas tile, in pixels.
 pub const TILE_SIZE: u32 = 256;
@@ -35,6 +49,8 @@ pub struct TileError {
 #[derive(Debug, Clone)]
 pub struct CanvasTile {
     pixels: Vec<[f32; 4]>,
+    /// Per-pixel wet-paint surface state, indexed like [`Self::pixels`].
+    medium: Vec<SurfaceMedium>,
     dirty: bool,
     version: u64,
 }
@@ -51,8 +67,10 @@ impl CanvasTile {
     /// A freshly created tile starts dirty so the renderer will upload it.
     #[must_use]
     pub fn new() -> Self {
+        let count = (TILE_SIZE * TILE_SIZE) as usize;
         Self {
-            pixels: vec![[0.0; 4]; (TILE_SIZE * TILE_SIZE) as usize],
+            pixels: vec![[0.0; 4]; count],
+            medium: vec![SurfaceMedium::zeroed(); count],
             dirty: true,
             version: 0,
         }
@@ -107,10 +125,77 @@ impl CanvasTile {
         }
         Ok((local_y * TILE_SIZE + local_x) as usize)
     }
+
+    /// Reads the [`SurfaceMedium`] at local coordinates `(local_x, local_y)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TileError`] if either coordinate is `>= TILE_SIZE`.
+    pub fn get_medium(
+        &self,
+        local_x: u32,
+        local_y: u32,
+    ) -> Result<SurfaceMedium, TileError> {
+        let index = self.index(local_x, local_y)?;
+        Ok(self.medium[index])
+    }
+
+    /// Writes the [`SurfaceMedium`] at local coordinates `(local_x, local_y)`.
+    ///
+    /// Marks the tile dirty and bumps its version counter.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TileError`] if either coordinate is `>= TILE_SIZE`.
+    pub fn set_medium(
+        &mut self,
+        local_x: u32,
+        local_y: u32,
+        medium: SurfaceMedium,
+    ) -> Result<(), TileError> {
+        let index = self.index(local_x, local_y)?;
+        self.medium[index] = medium;
+        self.dirty = true;
+        self.version += 1;
+        Ok(())
+    }
+
+    /// Read-only slice of all `TILE_SIZE * TILE_SIZE` linear-RGBA pixels.
+    #[must_use]
+    pub fn pixels(&self) -> &[[f32; 4]] {
+        &self.pixels
+    }
+
+    /// Mutable slice of all `TILE_SIZE * TILE_SIZE` linear-RGBA pixels.
+    /// Marks the tile dirty and bumps its version counter.
+    pub fn pixels_mut(&mut self) -> &mut [[f32; 4]] {
+        self.dirty = true;
+        self.version += 1;
+        &mut self.pixels
+    }
+
+    /// Read-only slice of all `TILE_SIZE * TILE_SIZE` [`SurfaceMedium`] cells.
+    #[must_use]
+    pub fn medium(&self) -> &[SurfaceMedium] {
+        &self.medium
+    }
+
+    /// Mutable slice of all `TILE_SIZE * TILE_SIZE` [`SurfaceMedium`] cells.
+    /// Marks the tile dirty and bumps its version counter.
+    pub fn medium_mut(&mut self) -> &mut [SurfaceMedium] {
+        self.dirty = true;
+        self.version += 1;
+        &mut self.medium
+    }
+
+    /// Clears the dirty flag on this tile.
+    pub fn mark_clean(&mut self) {
+        self.dirty = false;
+    }
 }
 
 /// A sparse grid of [`CanvasTile`]s covering the canvas plane.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct TileGrid {
     tiles: HashMap<TileCoord, CanvasTile>,
 }
@@ -162,6 +247,14 @@ impl TileGrid {
         let _ = tile.set_pixel(local_x, local_y, rgba);
     }
 
+    /// Returns the [`SurfaceMedium`] at canvas coordinates `(px, py)`, or
+    /// `None` if no tile exists there yet.
+    #[must_use]
+    pub fn get_medium_at(&self, px: i32, py: i32) -> Option<SurfaceMedium> {
+        let (coord, local_x, local_y) = Self::canvas_to_tile(px, py);
+        self.tiles.get(&coord)?.get_medium(local_x, local_y).ok()
+    }
+
     /// Returns the coordinates of all tiles currently flagged dirty.
     #[must_use]
     pub fn dirty_tiles(&self) -> Vec<TileCoord> {
@@ -176,6 +269,31 @@ impl TileGrid {
     pub fn clear_dirty_flags(&mut self) {
         for tile in self.tiles.values_mut() {
             tile.dirty = false;
+        }
+    }
+
+    /// Read-only view of all allocated tiles.
+    #[must_use]
+    pub fn tiles(&self) -> &HashMap<TileCoord, CanvasTile> {
+        &self.tiles
+    }
+
+    /// Mutable view of all allocated tiles.
+    pub fn tiles_mut(&mut self) -> &mut HashMap<TileCoord, CanvasTile> {
+        &mut self.tiles
+    }
+
+    /// Removes all tiles from the grid.
+    pub fn clear(&mut self) {
+        self.tiles.clear();
+    }
+
+    /// Dries all surface wetness across existing tiles (`wetness = 0.0`).
+    pub fn dry_all(&mut self) {
+        for tile in self.tiles.values_mut() {
+            for cell in tile.medium_mut() {
+                cell.wetness = 0.0;
+            }
         }
     }
 }
@@ -280,5 +398,69 @@ mod tests {
         // Failed writes must not mutate version or pixels.
         assert_eq!(tile.version(), 0);
         assert!(tile.is_dirty()); // still dirty from creation
+    }
+
+    #[test]
+    fn tile_medium_starts_zeroed() {
+        let tile = CanvasTile::new();
+        let m = tile.get_medium(0, 0).unwrap();
+        assert_eq!(m.wetness, 0.0);
+        assert_eq!(m.impasto, 0.0);
+        assert_eq!(m.pigment_load, 0.0);
+        assert_eq!(
+            tile.get_medium(TILE_SIZE - 1, TILE_SIZE - 1).unwrap(),
+            SurfaceMedium::default()
+        );
+    }
+
+    #[test]
+    fn set_medium_tracks_version_and_dirty() {
+        let mut tile = CanvasTile::new();
+        let medium = SurfaceMedium {
+            wetness: 0.8,
+            impasto: 0.4,
+            pigment_load: 0.2,
+            _pad: 0.0,
+        };
+        tile.set_medium(7, 9, medium).unwrap();
+        assert_eq!(tile.get_medium(7, 9).unwrap(), medium);
+        assert!(tile.is_dirty());
+        assert_eq!(tile.version(), 1);
+    }
+
+    #[test]
+    fn medium_out_of_bounds_errors_and_does_not_mutate() {
+        let mut tile = CanvasTile::new();
+        let err = tile
+            .set_medium(TILE_SIZE, 0, SurfaceMedium::default())
+            .unwrap_err();
+        assert_eq!(err.local_x, TILE_SIZE);
+
+        let err = tile.get_medium(0, TILE_SIZE).unwrap_err();
+        assert_eq!(err.local_y, TILE_SIZE);
+
+        assert_eq!(tile.version(), 0);
+    }
+
+    #[test]
+    fn grid_get_medium_at_requires_existing_tile() {
+        let mut grid = TileGrid::new();
+        assert!(grid.get_medium_at(10, 10).is_none());
+
+        grid.get_or_create_tile(TileCoord { x: 0, y: 0 });
+        let medium = SurfaceMedium {
+            wetness: 0.5,
+            impasto: 0.0,
+            pigment_load: 0.0,
+            _pad: 0.0,
+        };
+        grid.get_or_create_tile(TileCoord { x: 0, y: 0 })
+            .set_medium(10, 10, medium)
+            .unwrap();
+
+        let read = grid.get_medium_at(10, 10);
+        assert_eq!(read, Some(medium));
+        // Negative coords map into the neighboring tile via Euclidean math.
+        assert_eq!(grid.get_medium_at(266, 10), None);
     }
 }

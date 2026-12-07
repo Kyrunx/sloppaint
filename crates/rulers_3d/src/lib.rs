@@ -1,4 +1,38 @@
-//! Placeholder crate for the `rulers_3d` component of the painting application.
-//!
-//! The public API surface is intentionally empty in Phase 0; later phases
-//! will populate this crate.
+//! Perspective & symmetry drawing rulers, pure-Rust `.obj`/`.mtl` and `.fbx`
+//! 3D mesh loaders, Forward/Inverse Kinematics skeleton posing, and built-in
+//! artist mannequin geometry (Phase 6).
+
+pub mod mesh_io;
+pub mod perspective;
+pub mod skeleton;
+
+use thiserror::Error;
+
+pub use mesh_io::{load_mesh_file, parse_fbx_bytes, parse_mtl_str, parse_obj_str};
+pub use perspective::{
+    GuideKind, GuideSegment, PerspectiveMode, PerspectiveRuler, SnapStrokeLock, SymmetryMode,
+};
+pub use skeleton::{
+    Camera3D, GpuVertex3D, Joint3D, Mesh3D, Skeleton3D, SkinWeight, Transform3D,
+    builtin_mannequin,
+};
+
+/// Typed errors returned by `rulers_3d` mesh parsers and rigging solvers.
+#[derive(Debug, Error)]
+pub enum Ruler3dError {
+    /// Filesystem I/O error loading model or material file.
+    #[error("I/O error reading 3D file: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// Malformed or unsupported `.obj` / `.mtl` file.
+    #[error("malformed OBJ/MTL data: {0}")]
+    MalformedObj(String),
+
+    /// Malformed, truncated, or unsupported `.fbx` payload.
+    #[error("malformed FBX data: {0}")]
+    MalformedFbx(String),
+
+    /// Invalid joint index or degenerate bone chain passed to FK/IK solver.
+    #[error("invalid skeleton rig operation: {0}")]
+    InvalidRig(String),
+}

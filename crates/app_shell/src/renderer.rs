@@ -1,60 +1,203 @@
-//! wgpu renderer that draws a checkerboard to the window's surface.
-//!
-//! Phase 0 scope: instance/surface/adapter/device setup, a full-screen
-//! triangle pipeline driven by [`shaders/checkerboard.wgsl`], resize
-//! handling, and graceful surface-loss reporting. No brush strokes, no
-//! color science on the GPU yet — those land in Phase 1.
+//! Cross-platform `wgpu` renderer integrating `paint_core`, `layer_psd`,
+//! `tools_engine` (Brush, Eraser, Smudge, Blur, Liquify, LassoFill, Select,
+//! Transform, Eyedropper, BucketFill + Undo/Redo), and `egui-wgpu`.
 
-use std::borrow::Cow;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
-use wgpu::util::DeviceExt;
+use std::time::Instant;
+
+use anim_timeline::{
+    OnionSlice, SlopProject, Timeline, build_sprite_sheet, compute_onion_slices, encode_rgba8_png,
+    export_layers_zip, export_png_sequence, load_slop_project, render_per_frame_animation_frames,
+    save_slop_project,
+};
+use glam::{Vec2, Vec3};
+use layer_psd::{Document, LayerId, LayerKind, apply_correction_to_grid, export_psd, import_psd};
+use paint_core::stroke::StrokeEngine;
+use paint_core::wet_paint::{BrushDabGpu, BrushReservoir, StylusPoint, WetSurface};
+use paint_core::{TileCoord, TileGrid};
+use rulers_3d::{Mesh3D, SnapStrokeLock, builtin_mannequin, load_mesh_file};
+use tools_engine::{
+    CanvasClipboard, FloatingTransform, HistoryBuilder, HistoryStack, SelectShape, SelectionMask,
+    ToolKind, ToolSession, copy_selected_pixels, cut_selected_pixels,
+};
 use winit::window::Window;
 
 use crate::AppError;
+use crate::native_dialog::{DialogKind, PendingDialog};
+use crate::paint_gpu::{Camera2D, DabRenderOptions, DabShapeGpu, PaintGpuPipeline};
+use crate::profiling::FrameProfiler;
+use crate::ref_3d_gpu::Ref3dGpuPipeline;
+use crate::ui::{CanvasOverlay, ReferenceImageData, StudioState, UiActions, draw_studio_ui};
 
-/// WGSL shader source, compiled into the binary at build time.
-const SHADER: &str = include_str!("../shaders/checkerboard.wgsl");
-
-/// Edge length of one checker square, in physical pixels.
-const CHECK_SIZE: f32 = 64.0;
-
-/// Uniform block uploaded to the fragment stage.
-///
-/// Must stay layout-compatible with `Uniforms` in
-/// `shaders/checkerboard.wgsl`: 16 bytes total, 4-byte alignment, with an
-/// explicit padding field so the struct is `Pod` with no hidden tail.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct CheckerUniforms {
-    /// Surface width in physical pixels.
-    pub width: f32,
-    /// Surface height in physical pixels.
-    pub height: f32,
-    /// Checker square edge length in physical pixels.
-    pub check_size: f32,
-    /// Explicit padding to reach a 16-byte multiple.
-    pub _pad: f32,
+fn default_brush_library_path() -> Option<std::path::PathBuf> {
+    if let Some(dir) = crate::mobile_stubs::internal_config_dir() {
+        return Some(dir.join("brushes.slopb"));
+    }
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("APPDATA")
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from)
+        })
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|s| !s.is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".config"))
+        })?;
+    Some(base.join("sloppaint").join("brushes.slopb"))
 }
 
-/// Builds the uniform block for the given surface size.
-#[must_use]
-pub fn uniforms_for(width: u32, height: u32) -> CheckerUniforms {
-    CheckerUniforms {
-        width: width as f32,
-        height: height as f32,
-        check_size: CHECK_SIZE,
-        _pad: 0.0,
+fn default_recent_slop_path() -> Option<std::path::PathBuf> {
+    default_brush_library_path().and_then(|p| p.parent().map(|d| d.join("recent_slop.txt")))
+}
+
+fn load_recent_slop_files() -> Vec<String> {
+    let Some(path) = default_recent_slop_path() else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .take(10)
+        .map(str::to_string)
+        .collect()
+}
+
+fn save_recent_slop_files(paths: &[String]) {
+    let Some(path) = default_recent_slop_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let body = paths.join("\n");
+    let _ = std::fs::write(path, body);
+}
+
+fn default_autosave_slop_path() -> std::path::PathBuf {
+    if let Some(dir) = crate::mobile_stubs::preferred_app_data_dir() {
+        return dir.join("autosave.slop");
+    }
+    if let Some(dir) = default_brush_library_path().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+        return dir.join("autosave.slop");
+    }
+    std::path::PathBuf::from("autosave.slop")
+}
+
+fn default_session_flag_path(autosave_path: &std::path::Path) -> std::path::PathBuf {
+    autosave_path.with_file_name("active_session.flag")
+}
+
+fn write_slop_project_atomic(
+    project: &SlopProject,
+    target: &std::path::Path,
+) -> Result<(), String> {
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = target.with_extension("slop.tmp");
+    save_slop_project(project, &tmp).map_err(|e| e.to_string())?;
+    if std::fs::rename(&tmp, target).is_err() {
+        save_slop_project(project, target).map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(())
+}
+
+fn can_draw_at_canvas_pos(doc_size: [u32; 2], canvas_pos: Vec2, tool: ToolKind) -> bool {
+    if matches!(tool, ToolKind::Transform) {
+        return true;
+    }
+    let w = doc_size[0] as f32;
+    let h = doc_size[1] as f32;
+    canvas_pos.x >= 0.0 && canvas_pos.y >= 0.0 && canvas_pos.x < w && canvas_pos.y < h
+}
+
+/// Clamps surface dimensions to at least 1x1 (wgpu forbids zero-sized swap chains).
+struct DecodedImageRgba {
+    width: u32,
+    height: u32,
+    linear: Vec<[f32; 4]>,
+    srgb: Vec<u8>,
+}
+
+fn write_linear_image_centered(
+    grid: &mut TileGrid,
+    doc_size: [u32; 2],
+    img_size: [u32; 2],
+    pixels: &[[f32; 4]],
+    offset: [i32; 2],
+) {
+    let [doc_w, doc_h] = doc_size;
+    let [img_w, img_h] = img_size;
+    let [off_x, off_y] = offset;
+    for y in 0..img_h {
+        let cy = off_y + y as i32;
+        if cy < 0 || cy >= doc_h as i32 {
+            continue;
+        }
+        let row_off = (y as usize) * (img_w as usize);
+        for x in 0..img_w {
+            let cx = off_x + x as i32;
+            if cx < 0 || cx >= doc_w as i32 {
+                continue;
+            }
+            if let Some(&px) = pixels.get(row_off + x as usize)
+                && px[3] > 0.0
+            {
+                grid.set_pixel(cx, cy, px);
+            }
+        }
     }
 }
 
-/// Clamps surface dimensions to at least 1x1 (wgpu forbids zero-sized
-/// swap chains).
+fn decode_image_file_rgba(path: &std::path::Path) -> Result<DecodedImageRgba, String> {
+    let reader = image::ImageReader::open(path)
+        .map_err(|e| e.to_string())?
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let dyn_img = reader.decode().map_err(|e| e.to_string())?;
+    let rgba8 = dyn_img.to_rgba8();
+    let (width, height) = rgba8.dimensions();
+    if width == 0 || height == 0 || width > 8192 || height > 8192 {
+        return Err(format!(
+            "image dimensions {width}x{height} out of 1..=8192 range"
+        ));
+    }
+    let srgb = rgba8.into_raw();
+    let linear: Vec<[f32; 4]> = srgb
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| {
+            let lin = paint_pigment::LinearRgba::from_srgb_u8(c[0], c[1], c[2], c[3]);
+            [lin.r, lin.g, lin.b, lin.a]
+        })
+        .collect();
+    Ok(DecodedImageRgba {
+        width,
+        height,
+        linear,
+        srgb,
+    })
+}
+
 fn clamp_size(width: u32, height: u32) -> (u32, u32) {
     (width.max(1), height.max(1))
 }
 
-/// Picks the first sRGB surface format, falling back to the first
-/// advertised format.
+/// Picks a gamma-space surface format preferred by `egui-wgpu`, falling back
+/// to sRGB or the first supported format.
 fn choose_format(
     surface: &wgpu::Surface<'_>,
     adapter: &wgpu::Adapter,
@@ -63,39 +206,89 @@ fn choose_format(
     caps.formats
         .iter()
         .copied()
-        .find(|format| *format == wgpu::TextureFormat::Bgra8UnormSrgb)
+        .find(|f| *f == wgpu::TextureFormat::Bgra8Unorm || *f == wgpu::TextureFormat::Rgba8Unorm)
+        .or_else(|| {
+            caps.formats
+                .iter()
+                .copied()
+                .find(|f| {
+                    *f == wgpu::TextureFormat::Bgra8UnormSrgb
+                        || *f == wgpu::TextureFormat::Rgba8UnormSrgb
+                })
+        })
         .or_else(|| caps.formats.first().copied())
         .ok_or(AppError::NoSurfaceFormat)
 }
 
-/// Owns all GPU resources for the checkerboard demo.
+struct ActiveBrushStroke {
+    layer_id: LayerId,
+    alpha_lock: bool,
+    engine: StrokeEngine,
+    reservoir: BrushReservoir,
+    dispatched_count: usize,
+    last_dab_pos: Option<Vec2>,
+    stabilized_pos: Vec2,
+    stroke_seed: u32,
+    step_counter: u32,
+    tilt: [f32; 2],
+    touched_tiles: HashSet<TileCoord>,
+    history: HistoryBuilder,
+}
+
+#[derive(Debug)]
+struct SelectDrag {
+    start: Vec2,
+    curr: Vec2,
+    points: Vec<Vec2>,
+}
+
+/// Owns all GPU resources, multi-layer [`Document`], active tools, history, and egui renderer.
 pub struct Renderer {
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    surface: wgpu::Surface<'static>,
+    surface: Option<wgpu::Surface<'static>>,
     surface_format: wgpu::TextureFormat,
-    pipeline: wgpu::RenderPipeline,
-    bind_group: wgpu::BindGroup,
-    uniform_buffer: wgpu::Buffer,
+    paint_gpu: PaintGpuPipeline,
+    ref_3d_gpu: Ref3dGpuPipeline,
+    egui_renderer: egui_wgpu::Renderer,
+    pub doc: Document,
+    pub camera: Camera2D,
+    pub studio: StudioState,
+    pub mesh_3d: Mesh3D,
+    snap_lock: SnapStrokeLock,
+    pub selection: SelectionMask,
+    pub history: HistoryStack,
+    pub timeline: Timeline,
+    pub frame_docs: BTreeMap<u32, Document>,
+    pub active_anim_frame: u32,
+    last_anim_tick: Instant,
+    autosave_dirty: bool,
+    last_autosave_at: Instant,
+    active_brush: Option<ActiveBrushStroke>,
+    active_tool_session: Option<(LayerId, ToolSession)>,
+    select_drag: Option<SelectDrag>,
+    floating_transform: Option<(LayerId, FloatingTransform)>,
+    transform_drag_last: Option<Vec2>,
+    transform_preview_dirty: bool,
+    pending_tool_points: Vec<Vec2>,
+    clipboard: Option<CanvasClipboard>,
+    cursor_screen_pos: Option<[f32; 2]>,
+    hovered_drop_file: Option<std::path::PathBuf>,
+    pending_dialog: Option<PendingDialog>,
+    profiler: FrameProfiler,
     width: u32,
     height: u32,
 }
 
 impl Renderer {
-    /// Creates the instance, surface, adapter, device, and pipeline.
-    ///
-    /// The window is passed as an owned `Arc<Window>`: the wgpu surface
-    /// keeps a reference to it (as its `SurfaceTarget`), so the returned
-    /// renderer is `'static` and can be stored independently of the
-    /// original window binding.
+    /// Creates the GPU instance, surface, device, paint pipeline, and egui renderer.
     ///
     /// # Errors
     ///
-    /// Returns [`AppError::Surface`] if surface creation fails,
-    /// [`AppError::NoAdapter`] if no compatible GPU adapter exists,
-    /// [`AppError::Device`] if device creation fails, and
-    /// [`AppError::NoSurfaceFormat`] if the surface advertises no usable
-    /// format.
+    /// Returns [`AppError::Surface`], [`AppError::NoAdapter`],
+    /// [`AppError::Device`], or [`AppError::NoSurfaceFormat`] if GPU setup fails.
     pub fn new(window: Arc<Window>) -> Result<Self, AppError> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let surface = instance.create_surface(Arc::clone(&window))?;
@@ -115,75 +308,201 @@ impl Renderer {
         let (width, height) = clamp_size(size.width, size.height);
         let surface_format = choose_format(&surface, &adapter)?;
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("checkerboard.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(SHADER)),
-        });
+        let mut studio = StudioState::default();
+        if let Some(lib_path) = default_brush_library_path()
+            && let Ok(saved) = brush_io::load_brush_library(&lib_path)
+            && !saved.is_empty()
+        {
+            let mut presets = Vec::with_capacity(saved.len());
+            let mut sources = Vec::with_capacity(saved.len());
+            for (preset, src) in saved {
+                presets.push(preset);
+                sources.push(src);
+            }
+            studio.brush = presets[0].params;
+            studio.brush_dynamics = presets[0].dynamics.clone();
+            studio.presets = presets;
+            studio.preset_sources = sources;
+            studio.active_preset = Some(0);
+        }
+        studio.recent_slop_files = load_recent_slop_files();
+        if let Some(app_dir) = crate::mobile_stubs::preferred_app_data_dir() {
+            studio.slop_path = app_dir.join("project.slop").display().to_string();
+            studio.psd_path = app_dir.join("artwork.psd").display().to_string();
+            studio.export_zip_path = app_dir.join("layers.zip").display().to_string();
+            studio.anim_export_dir = app_dir.join("anim_export").display().to_string();
+        }
+        studio.autosave_path = default_autosave_slop_path().display().to_string();
+        let [doc_w, doc_h] = studio.document_size;
+        let doc = Document::new(doc_w, doc_h)
+            .unwrap_or_else(|_| Document::new(1, 1).unwrap_or_else(|_| unreachable!()));
+        let mut timeline = Timeline::new(4, 12.0)
+            .unwrap_or_else(|_| Timeline::new(1, 12.0).unwrap_or_else(|_| unreachable!()));
+        let track_id = timeline.tracks[0].id;
+        let _ = timeline.add_cel(track_id, 0, 1, Some(doc.active_layer));
+        let camera = Camera2D::fit_document(width, height, doc_w, doc_h);
+        let mut paint_gpu =
+            PaintGpuPipeline::new(&device, &queue, surface_format, width, height, doc_w, doc_h);
+        if let Some(first) = studio.presets.first() {
+            paint_gpu.set_brush_tip(&device, first.tip.as_ref());
+            paint_gpu.set_brush_grain(&device, first.texture.as_ref());
+        }
+        let mesh_3d = builtin_mannequin();
+        let ref_3d_gpu = Ref3dGpuPipeline::new(&device, surface_format, width, height, &mesh_3d);
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("checker_pipeline"),
-            layout: None,
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: surface_format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let egui_renderer = egui_wgpu::Renderer::new(
+            &device,
+            surface_format,
+            egui_wgpu::RendererOptions::default(),
+        );
 
-        let bind_group_layout = pipeline.get_bind_group_layout(0);
-        let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("checker_uniforms"),
-            contents: bytemuck::bytes_of(&uniforms_for(width, height)),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("checker_bind_group"),
-            layout: &bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &uniform_buffer,
-                    offset: 0,
-                    size: None,
-                }),
-            }],
-        });
-
-        let mut renderer = Self {
+        let renderer = Self {
+            instance,
+            adapter,
             device,
             queue,
-            surface,
+            surface: Some(surface),
             surface_format,
-            pipeline,
-            bind_group,
-            uniform_buffer,
+            paint_gpu,
+            ref_3d_gpu,
+            egui_renderer,
+            doc,
+            camera,
+            studio,
+            mesh_3d,
+            snap_lock: SnapStrokeLock::default(),
+            selection: SelectionMask::empty(),
+            history: HistoryStack::default(),
+            timeline,
+            frame_docs: BTreeMap::new(),
+            active_anim_frame: 0,
+            last_anim_tick: Instant::now(),
+            autosave_dirty: false,
+            last_autosave_at: Instant::now(),
+            active_brush: None,
+            active_tool_session: None,
+            select_drag: None,
+            floating_transform: None,
+            transform_drag_last: None,
+            transform_preview_dirty: false,
+            pending_tool_points: Vec::new(),
+            clipboard: None,
+            cursor_screen_pos: None,
+            hovered_drop_file: None,
+            pending_dialog: None,
+            profiler: FrameProfiler::default(),
             width,
             height,
         };
         renderer.configure_surface();
+        let mut renderer = renderer;
+        renderer.try_restore_interrupted_session();
         Ok(renderer)
     }
 
-    /// Reconfigures the swap chain for the current surface size.
-    fn configure_surface(&mut self) {
+    /// Finishes or cancels any active stroke/tool drag cleanly before backgrounding.
+    pub fn cancel_or_end_active_input(&mut self) {
+        self.cursor_screen_pos = None;
+        if self.active_brush.is_some() || self.active_tool_session.is_some() || self.select_drag.is_some() {
+            self.end_stroke();
+        }
+        self.transform_drag_last = None;
+        self.pending_tool_points.clear();
+    }
+
+    /// Drops the OS swapchain surface before Android/iOS destroys the native window on suspend,
+    /// keeping the `Device`, `Queue`, canvas tiles, and GPU pipelines alive in memory.
+    pub fn suspend_surface(&mut self) {
+        self.cancel_or_end_active_input();
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        self.surface = None;
+    }
+
+    /// Rebuilds the swapchain surface on resume or swapchain loss using the existing `wgpu::Instance`
+    /// and re-uploads/recomposites canvas tiles cleanly so backgrounded Android/GLES devices never clear artwork.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Surface`] or [`AppError::NoSurfaceFormat`] if surface creation fails.
+    pub fn recreate_surface(&mut self, window: Arc<Window>) -> Result<(), AppError> {
+        self.suspend_surface();
+        let size = window.inner_size();
+        let (width, height) = clamp_size(size.width, size.height);
+        self.width = width;
+        self.height = height;
+        let surface = self.instance.create_surface(window)?;
+        let caps = surface.get_capabilities(&self.adapter);
+        if caps.formats.is_empty() {
+            return Err(AppError::NoSurfaceFormat);
+        }
+        self.surface = Some(surface);
+        self.configure_surface();
+        self.paint_gpu.clear_gpu_tiles();
+        self.recomposite_tiles(None);
+        Ok(())
+    }
+
+    /// Rebuilds the full `wgpu` instance/adapter/device and GPU pipelines after catastrophic
+    /// device loss while keeping the CPU document, animation timeline, undo stack, and studio state intact.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`AppError`] if GPU initialization still fails.
+    pub fn rebuild_gpu_for_window(&mut self, window: Arc<Window>) -> Result<(), AppError> {
+        self.suspend_surface();
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let surface = instance.create_surface(Arc::clone(&window))?;
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: Some(&surface),
+            apply_limit_buckets: false,
+        }))
+        .map_err(|_| AppError::NoAdapter)?;
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
+
+        let size = window.inner_size();
+        let (width, height) = clamp_size(size.width, size.height);
+        let surface_format = choose_format(&surface, &adapter)?;
+        let [doc_w, doc_h] = self.studio.document_size;
+        let mut paint_gpu =
+            PaintGpuPipeline::new(&device, &queue, surface_format, width, height, doc_w, doc_h);
+        if let Some(active_idx) = self.studio.active_preset
+            && let Some(preset) = self.studio.presets.get(active_idx)
+        {
+            paint_gpu.set_brush_tip(&device, preset.tip.as_ref());
+            paint_gpu.set_brush_grain(&device, preset.texture.as_ref());
+        }
+        let ref_3d_gpu = Ref3dGpuPipeline::new(&device, surface_format, width, height, &self.mesh_3d);
+        let egui_renderer = egui_wgpu::Renderer::new(
+            &device,
+            surface_format,
+            egui_wgpu::RendererOptions::default(),
+        );
+
+        self.instance = instance;
+        self.adapter = adapter;
+        self.device = device;
+        self.queue = queue;
+        self.surface_format = surface_format;
+        self.paint_gpu = paint_gpu;
+        self.ref_3d_gpu = ref_3d_gpu;
+        self.egui_renderer = egui_renderer;
+        self.width = width;
+        self.height = height;
+        self.surface = Some(surface);
+        self.configure_surface();
+        self.recomposite_tiles(None);
+        Ok(())
+    }
+
+    fn configure_surface(&self) {
+        let Some(surface) = &self.surface else {
+            return;
+        };
         let (width, height) = clamp_size(self.width, self.height);
-        self.surface.configure(
+        surface.configure(
             &self.device,
             &wgpu::SurfaceConfiguration {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -199,7 +518,7 @@ impl Renderer {
         );
     }
 
-    /// Updates the swap chain and uniform buffer after a window resize.
+    /// Updates swapchain size after window resize.
     pub fn resize(&mut self, width: u32, height: u32) {
         let (width, height) = clamp_size(width, height);
         if width == self.width && height == self.height {
@@ -207,27 +526,2282 @@ impl Renderer {
         }
         self.width = width;
         self.height = height;
-        self.queue.write_buffer(
-            &self.uniform_buffer,
-            0,
-            bytemuck::bytes_of(&uniforms_for(width, height)),
-        );
         self.configure_surface();
     }
 
-    /// Renders one checkerboard frame and presents it.
-    ///
-    /// Transient surface states (timeout, occlusion, outdated config) are
-    /// handled by skipping or reconfiguring the frame; only unrecoverable
-    /// states are reported as errors.
+    /// Switches active tool, committing any open transform or beginning a new one when needed.
+    pub fn set_active_tool(&mut self, next: ToolKind) {
+        let prev = self.studio.active_tool;
+        if prev == ToolKind::Transform && next != ToolKind::Transform && self.floating_transform.is_some() {
+            self.commit_transform_session();
+        }
+        self.studio.active_tool = next;
+        if next == ToolKind::Transform && self.floating_transform.is_none() {
+            self.begin_transform_session();
+        }
+    }
+
+    /// Updates latest cursor position for live brush ring preview.
+    pub fn set_cursor_pos(&mut self, screen_pos: [f32; 2]) {
+        self.cursor_screen_pos = Some(screen_pos);
+    }
+
+    /// Returns `true` when the Home launcher or in-app file explorer modal blocks canvas input.
+    #[must_use]
+    pub fn is_modal_open(&self) -> bool {
+        self.studio.show_home_screen || self.studio.file_browser.is_some()
+    }
+
+    /// Returns `true` when `canvas_pos` lies inside `[0, document_width) x [0, document_height)`.
+    #[must_use]
+    pub fn is_inside_canvas(&self, canvas_pos: Vec2) -> bool {
+        can_draw_at_canvas_pos(self.studio.document_size, canvas_pos, ToolKind::Brush)
+    }
+
+    /// Begins a tool interaction at `screen_pos`.
+    pub fn begin_stroke(&mut self, screen_pos: [f32; 2], pressure: f32, timestamp_ms: u64) {
+        self.begin_stroke_with_tilt(screen_pos, pressure, [0.0, 0.0], timestamp_ms);
+    }
+
+    /// Begins a stylus/touch interaction supplying normalized tilt axes (`[-1.0, 1.0]`).
+    pub fn begin_stroke_with_tilt(
+        &mut self,
+        screen_pos: [f32; 2],
+        pressure: f32,
+        tilt: [f32; 2],
+        timestamp_ms: u64,
+    ) {
+        if self.is_modal_open() {
+            return;
+        }
+        self.cursor_screen_pos = Some(screen_pos);
+        let canvas_pos = self.camera.screen_to_canvas(screen_pos[0], screen_pos[1]);
+        if !can_draw_at_canvas_pos(
+            self.studio.document_size,
+            canvas_pos,
+            self.studio.active_tool,
+        ) {
+            return;
+        }
+        self.snap_lock = SnapStrokeLock {
+            anchor: Some(canvas_pos),
+            locked_dir: None,
+        };
+
+        if self.studio.active_tool == ToolKind::Select {
+            self.select_drag = Some(SelectDrag {
+                start: canvas_pos,
+                curr: canvas_pos,
+                points: vec![canvas_pos],
+            });
+            return;
+        }
+
+        if self.studio.active_tool == ToolKind::Transform {
+            if self.floating_transform.is_none() {
+                self.begin_transform_session();
+            }
+            if self.floating_transform.is_some() {
+                self.transform_drag_last = Some(canvas_pos);
+            }
+            return;
+        }
+
+        let active_id = self.doc.active_layer;
+        let Some(layer) = self.doc.find_layer(active_id) else {
+            return;
+        };
+        if !matches!(layer.kind, LayerKind::Raster(_)) || !layer.visible {
+            self.studio.status_message =
+                Some("Select a visible raster layer to use this tool.".to_string());
+            return;
+        }
+        let alpha_lock = layer.alpha_lock;
+
+        if self.studio.active_tool == ToolKind::Brush {
+            let picked = self.studio.picker.picked_color();
+            let mut reservoir = BrushReservoir::new();
+            reservoir.load([picked.r, picked.g, picked.b, picked.a], 1.0);
+            let mut engine = StrokeEngine::new();
+            engine.push_point(StylusPoint {
+                pos: canvas_pos,
+                pressure: pressure.clamp(0.05, 1.0),
+                tilt: Vec2::new(tilt[0], tilt[1]),
+                timestamp_ms,
+            });
+            self.active_brush = Some(ActiveBrushStroke {
+                layer_id: active_id,
+                alpha_lock,
+                engine,
+                reservoir,
+                dispatched_count: 0,
+                last_dab_pos: None,
+                stabilized_pos: canvas_pos,
+                stroke_seed: (timestamp_ms as u32) ^ (self.studio.total_strokes as u32).wrapping_mul(2_654_435_761),
+                step_counter: 0,
+                tilt,
+                touched_tiles: HashSet::new(),
+                history: HistoryBuilder::new("Brush", active_id.0),
+            });
+            self.flush_stroke_dabs(true);
+            return;
+        }
+
+        // All other `tools_engine` tools (Eraser, Smudge, Blur, Liquify, LassoFill, Eyedropper, BucketFill).
+        let picked = self.studio.picker.picked_color();
+        let mut params = self.studio.tool_params;
+        params.alpha_lock = alpha_lock;
+        let doc_size = self.studio.document_size;
+        let tool = self.studio.active_tool;
+
+        if let Some(layer) = self.doc.find_layer_mut(active_id)
+            && let LayerKind::Raster(grid) = &mut layer.kind
+        {
+            let session = ToolSession::begin(
+                tool,
+                params,
+                doc_size,
+                [picked.r, picked.g, picked.b, picked.a],
+                active_id.0,
+                canvas_pos,
+                grid,
+            );
+            let touched: Vec<TileCoord> = grid.dirty_tiles();
+            self.active_tool_session = Some((active_id, session));
+            if !touched.is_empty() {
+                self.recomposite_tiles(Some(&touched));
+            }
+        }
+    }
+
+    /// Advances an active tool drag at `screen_pos`.
+    pub fn move_stroke(&mut self, screen_pos: [f32; 2], pressure: f32, timestamp_ms: u64) {
+        self.move_stroke_with_tilt(screen_pos, pressure, [0.0, 0.0], timestamp_ms);
+    }
+
+    /// Advances an active stylus/touch drag supplying normalized tilt axes.
+    pub fn move_stroke_with_tilt(
+        &mut self,
+        screen_pos: [f32; 2],
+        pressure: f32,
+        tilt: [f32; 2],
+        timestamp_ms: u64,
+    ) {
+        if self.is_modal_open() {
+            return;
+        }
+        self.cursor_screen_pos = Some(screen_pos);
+        let canvas_pos = self.camera.screen_to_canvas(screen_pos[0], screen_pos[1]);
+
+        if let Some(drag) = &mut self.select_drag {
+            drag.curr = canvas_pos;
+            if drag
+                .points
+                .last()
+                .is_none_or(|p| p.distance_squared(canvas_pos) >= 4.0)
+            {
+                drag.points.push(canvas_pos);
+            }
+            return;
+        }
+
+        if let (Some(prev), Some((_layer_id, ft))) =
+            (self.transform_drag_last, &mut self.floating_transform)
+        {
+            let delta = canvas_pos - prev;
+            self.transform_drag_last = Some(canvas_pos);
+            ft.params.translate += delta;
+            self.transform_preview_dirty = true;
+            return;
+        }
+
+        if let Some(stroke) = &mut self.active_brush {
+            let stab = self.studio.brush_dynamics.stabilization;
+            let anchor = self.snap_lock.anchor.unwrap_or(stroke.stabilized_pos);
+            let snapped = self
+                .studio
+                .ruler
+                .snap_stroke_point(anchor, canvas_pos, &mut self.snap_lock);
+            let pos = stabilize_point(stroke.stabilized_pos, snapped, stab);
+            stroke.stabilized_pos = pos;
+            stroke.tilt = tilt;
+            stroke.engine.push_point(StylusPoint {
+                pos,
+                pressure: pressure.clamp(0.05, 1.0),
+                tilt: Vec2::new(tilt[0], tilt[1]),
+                timestamp_ms,
+            });
+            self.flush_stroke_dabs(true);
+            return;
+        }
+
+        if self.active_tool_session.is_some() {
+            let anchor = self.snap_lock.anchor.unwrap_or(canvas_pos);
+            let target_pos = self
+                .studio
+                .ruler
+                .snap_stroke_point(anchor, canvas_pos, &mut self.snap_lock);
+            let push = match self.studio.active_tool {
+                ToolKind::LassoFill => self
+                    .pending_tool_points
+                    .last()
+                    .is_none_or(|p| p.distance_squared(target_pos) >= 9.0),
+                _ => self
+                    .pending_tool_points
+                    .last()
+                    .is_none_or(|p| p.distance_squared(target_pos) >= 6.25),
+            };
+            if push {
+                self.pending_tool_points.push(target_pos);
+            }
+        }
+    }
+
+    /// Coalesces and executes queued high-frequency drag updates once per frame.
+    fn flush_pending_interactive_work(&mut self) {
+        if !self.pending_tool_points.is_empty() {
+            let points = std::mem::take(&mut self.pending_tool_points);
+            if let Some((layer_id, session)) = &mut self.active_tool_session {
+                let mut touched_set = HashSet::new();
+                if let Some(layer) = self.doc.find_layer_mut(*layer_id)
+                    && let LayerKind::Raster(grid) = &mut layer.kind
+                {
+                    for pt in points {
+                        for c in session.move_to(pt, grid) {
+                            touched_set.insert(c);
+                        }
+                    }
+                }
+                if !touched_set.is_empty() {
+                    let touched: Vec<TileCoord> = touched_set.into_iter().collect();
+                    self.recomposite_tiles(Some(&touched));
+                }
+            }
+        }
+
+        if self.transform_preview_dirty {
+            self.transform_preview_dirty = false;
+            if let Some((layer_id, ft)) = &mut self.floating_transform {
+                let touched = if let Some(layer) = self.doc.find_layer_mut(*layer_id)
+                    && let LayerKind::Raster(grid) = &mut layer.kind
+                {
+                    ft.preview_into(grid)
+                } else {
+                    Vec::new()
+                };
+                if !touched.is_empty() {
+                    self.recomposite_tiles(Some(&touched));
+                }
+            }
+        }
+    }
+
+    /// Finishes the active stroke/tool/selection drag and commits undo history.
+    pub fn end_stroke(&mut self) {
+        self.flush_pending_interactive_work();
+
+        if let Some(drag) = self.select_drag.take() {
+            self.commit_select_drag(drag);
+            return;
+        }
+
+        if self.transform_drag_last.take().is_some() {
+            return;
+        }
+
+        if self.active_brush.is_some() {
+            self.flush_stroke_dabs(true);
+            if let Some(stroke) = self.active_brush.take() {
+                let coords: Vec<TileCoord> = stroke.touched_tiles.into_iter().collect();
+                if let Some(layer) = self.doc.find_layer_mut(stroke.layer_id)
+                    && let LayerKind::Raster(grid) = &mut layer.kind
+                {
+                    self.paint_gpu.readback_layer_tiles(
+                        &self.device,
+                        &self.queue,
+                        stroke.layer_id,
+                        grid,
+                        &coords,
+                    );
+                    let entry = stroke.history.finish(grid);
+                    self.history.push(entry);
+                }
+                self.studio.total_strokes += 1;
+                self.autosave_dirty = true;
+            }
+            return;
+        }
+
+        if let Some((layer_id, session)) = self.active_tool_session.take()
+            && let Some(layer) = self.doc.find_layer_mut(layer_id)
+            && let LayerKind::Raster(grid) = &mut layer.kind
+        {
+            let commit = session.end(grid);
+            if let Some(picked) = commit.picked_color {
+                self.studio.picker.primary = picked;
+                self.studio.picker.set_bridge_t(0.0);
+                self.studio.status_message = Some("Picked color into Primary swatch.".to_string());
+            }
+            if let Some(entry) = commit.history_entry {
+                self.history.push(entry);
+                self.autosave_dirty = true;
+            }
+            if !commit.touched_tiles.is_empty() {
+                self.paint_gpu.recomposite_document(
+                    &self.device,
+                    &self.queue,
+                    &mut self.doc,
+                    Some(&commit.touched_tiles),
+                );
+                self.studio.total_strokes += 1;
+                self.autosave_dirty = true;
+            }
+        }
+    }
+
+    fn commit_select_drag(&mut self, drag: SelectDrag) {
+        let opts = self.studio.select_options;
+        let mut new_mask = match opts.shape {
+            SelectShape::Rect => SelectionMask::from_rect(drag.start, drag.curr),
+            SelectShape::Ellipse => {
+                SelectionMask::from_ellipse(drag.start, drag.curr, opts.anti_alias)
+            }
+            SelectShape::Lasso => SelectionMask::from_polygon(&drag.points, opts.anti_alias),
+            SelectShape::MagicWand => {
+                let seed = (drag.curr.x.floor() as i32, drag.curr.y.floor() as i32);
+                if let Some(layer) = self.doc.find_layer(self.doc.active_layer)
+                    && let LayerKind::Raster(grid) = &layer.kind
+                {
+                    SelectionMask::from_magic_wand(
+                        grid,
+                        seed,
+                        self.doc.width,
+                        self.doc.height,
+                        opts.wand_tolerance,
+                    )
+                } else {
+                    SelectionMask::empty()
+                }
+            }
+        };
+        if opts.feather_px > 0.0 {
+            new_mask.feather(opts.feather_px);
+        }
+        self.selection.combine(&new_mask, opts.op);
+    }
+
+    fn flush_stroke_dabs(&mut self, include_tail: bool) {
+        let dab_t0 = Instant::now();
+        let Some(stroke) = &mut self.active_brush else {
+            return;
+        };
+        let params = &self.studio.brush;
+        let dyn_cfg = self.studio.brush_dynamics.clone();
+        let secondary = self.studio.picker.secondary;
+        let all_dabs = stroke.engine.dabs(params, stroke.reservoir.loaded_color);
+
+        let target_end = if include_tail {
+            all_dabs.len()
+        } else {
+            all_dabs.len().saturating_sub(1)
+        };
+        if target_end <= stroke.dispatched_count {
+            return;
+        }
+
+        let new_count = target_end - stroke.dispatched_count;
+        let dabs_per_step = dyn_cfg.count.clamp(1, 8) as usize;
+        let mut prepared: Vec<BrushDabGpu> = Vec::with_capacity(new_count * dabs_per_step);
+        let mut prepared_shapes: Vec<DabShapeGpu> = Vec::with_capacity(new_count * dabs_per_step);
+        let layer_id = stroke.layer_id;
+        let alpha_lock = stroke.alpha_lock;
+
+        let grid_ref = self.doc.find_layer(layer_id).and_then(|l| match &l.kind {
+            LayerKind::Raster(g) => Some(g),
+            LayerKind::Group { .. } | LayerKind::Adjustment(_) => None,
+        });
+
+        let total_len = all_dabs.len().max(1);
+        for rel_idx in stroke.dispatched_count..target_end {
+            let base_dab = all_dabs[rel_idx];
+            let dab_pos = Vec2::new(base_dab.pos[0], base_dab.pos[1]);
+            let prev_pos = stroke.last_dab_pos.unwrap_or(dab_pos);
+            let dt_px = stroke.last_dab_pos.map_or(0.0, |prev| (dab_pos - prev).length());
+            let tangent = if rel_idx > 0 {
+                dab_pos - Vec2::new(all_dabs[rel_idx - 1].pos[0], all_dabs[rel_idx - 1].pos[1])
+            } else if rel_idx + 1 < all_dabs.len() {
+                Vec2::new(all_dabs[rel_idx + 1].pos[0], all_dabs[rel_idx + 1].pos[1]) - dab_pos
+            } else {
+                dab_pos - prev_pos
+            };
+            stroke.last_dab_pos = Some(dab_pos);
+
+            let tangent_angle = if tangent.length_squared() > 1e-4 {
+                tangent.y.atan2(tangent.x)
+            } else {
+                0.0
+            };
+            let perp = if tangent.length_squared() > 1e-4 {
+                let n = tangent.normalize();
+                Vec2::new(-n.y, n.x)
+            } else {
+                Vec2::Y
+            };
+            let fwd = Vec2::new(-perp.y, perp.x);
+
+            let surface = grid_ref.and_then(|g| {
+                sample_wet_surface(g, dab_pos.x.round() as i32, dab_pos.y.round() as i32)
+            });
+            let mut reservoir_params = *params;
+            reservoir_params.pickup_rate = shape_pickup_curve(params.pickup_rate);
+            let remaining = stroke
+                .reservoir
+                .step_pickup_and_deplete(&reservoir_params, dt_px, surface);
+
+            // Compute start/end taper envelope across current known stroke arc.
+            let prog = rel_idx as f32 / (total_len.saturating_sub(1).max(1) as f32);
+            let (taper_r, taper_a) = stroke_taper_factors(
+                prog,
+                dyn_cfg.taper_start,
+                dyn_cfg.taper_end,
+                dyn_cfg.taper_size,
+                dyn_cfg.taper_opacity,
+            );
+
+            // Determine randomized count per step.
+            let c_rand = dab_hash_unipolar(stroke.stroke_seed, stroke.step_counter, 0);
+            let effective_count = if dyn_cfg.count_jitter > 0.0 {
+                let drop_f = 1.0 - dyn_cfg.count_jitter * c_rand;
+                ((dyn_cfg.count as f32 * drop_f).round() as usize).clamp(1, 8)
+            } else {
+                dabs_per_step
+            };
+
+            for sub in 0..effective_count {
+                let sub_salt = stroke.step_counter.wrapping_mul(17) ^ (sub as u32).wrapping_mul(97);
+                let r_scat1 = dab_hash_bipolar(stroke.stroke_seed, sub_salt, 1);
+                let r_scat2 = dab_hash_bipolar(stroke.stroke_seed, sub_salt, 2);
+                let r_size = dab_hash_unipolar(stroke.stroke_seed, sub_salt, 3);
+                let r_opac = dab_hash_unipolar(stroke.stroke_seed, sub_salt, 4);
+                let r_flow = dab_hash_unipolar(stroke.stroke_seed, sub_salt, 5);
+                let r_ang = dab_hash_bipolar(stroke.stroke_seed, sub_salt, 6);
+                let r_rnd = dab_hash_unipolar(stroke.stroke_seed, sub_salt, 7);
+                let r_fx = dab_hash_unipolar(stroke.stroke_seed, sub_salt, 8);
+                let r_fy = dab_hash_unipolar(stroke.stroke_seed, sub_salt, 9);
+                let r_sec = dab_hash_unipolar(stroke.stroke_seed, sub_salt, 10);
+                let r_h = dab_hash_bipolar(stroke.stroke_seed, sub_salt, 11);
+                let r_s = dab_hash_bipolar(stroke.stroke_seed, sub_salt, 12);
+                let r_v = dab_hash_bipolar(stroke.stroke_seed, sub_salt, 13);
+
+                let scatter_dist = dyn_cfg.scatter * base_dab.radius * 2.0;
+                let mut pos = dab_pos + perp * (r_scat1 * scatter_dist);
+                if dyn_cfg.scatter_both_axes {
+                    pos += fwd * (r_scat2 * scatter_dist);
+                }
+
+                let size_scale = (1.0 - dyn_cfg.size_jitter * r_size).clamp(0.05, 1.0) * taper_r;
+                let opac_scale = (1.0 - dyn_cfg.opacity_jitter * r_opac).clamp(0.0, 1.0) * taper_a;
+                let flow_scale = (1.0 - dyn_cfg.flow_jitter * r_flow).clamp(0.0, 1.0);
+
+                let mut rgb = [
+                    stroke.reservoir.loaded_color[0],
+                    stroke.reservoir.loaded_color[1],
+                    stroke.reservoir.loaded_color[2],
+                ];
+                if dyn_cfg.secondary_color_mix > 0.0 {
+                    let t = (dyn_cfg.secondary_color_mix * r_sec).clamp(0.0, 1.0);
+                    rgb = [
+                        rgb[0] + (secondary.r - rgb[0]) * t,
+                        rgb[1] + (secondary.g - rgb[1]) * t,
+                        rgb[2] + (secondary.b - rgb[2]) * t,
+                    ];
+                }
+                if dyn_cfg.hue_jitter > 0.0
+                    || dyn_cfg.saturation_jitter > 0.0
+                    || dyn_cfg.brightness_jitter > 0.0
+                {
+                    rgb = apply_hsb_jitter(
+                        rgb,
+                        r_h * dyn_cfg.hue_jitter,
+                        r_s * dyn_cfg.saturation_jitter,
+                        r_v * dyn_cfg.brightness_jitter,
+                    );
+                }
+
+                let mut dab = base_dab;
+                dab.pos = [pos.x, pos.y];
+                dab.radius = (base_dab.radius * size_scale).max(0.5);
+                dab.color = [rgb[0], rgb[1], rgb[2], opac_scale];
+                dab.flow = (base_dab.flow * (0.15 + 0.85 * remaining) * flow_scale).clamp(0.0, 1.0);
+
+                let base_angle = dyn_cfg.angle_deg.to_radians()
+                    + stroke.tilt[0] * 0.35
+                    + if dyn_cfg.follow_direction {
+                        tangent_angle
+                    } else {
+                        0.0
+                    }
+                    + (r_ang * 0.5 * dyn_cfg.angle_jitter_deg.to_radians());
+
+                let rnd = (dyn_cfg.roundness
+                    * (1.0 - dyn_cfg.roundness_jitter * r_rnd))
+                    .max(dyn_cfg.min_roundness.min(dyn_cfg.roundness))
+                    .clamp(0.02, 1.0);
+
+                let fx = dyn_cfg.flip_x ^ (dyn_cfg.flip_x_jitter && r_fx > 0.5);
+                let fy = dyn_cfg.flip_y ^ (dyn_cfg.flip_y_jitter && r_fy > 0.5);
+                let flip_bits = (u32::from(fx) | (u32::from(fy) << 1)) as f32;
+
+                for sym_pos in self.studio.ruler.transform_symmetry_points(pos) {
+                    let mut sym_dab = dab;
+                    sym_dab.pos = [sym_pos.x, sym_pos.y];
+                    prepared.push(sym_dab);
+                    prepared_shapes.push([base_angle, rnd, flip_bits, 0.0]);
+                }
+            }
+            stroke.step_counter = stroke.step_counter.wrapping_add(1);
+        }
+
+        stroke.dispatched_count = target_end;
+
+        // Snapshot pre-stroke tiles in HistoryBuilder before GPU writes/readback.
+        let candidate_tiles = crate::paint_gpu::tiles_touched_by_dabs(&prepared);
+        if let Some(g) = grid_ref {
+            stroke.history.snapshot_many(g, &candidate_tiles);
+        }
+
+        let render_opts = DabRenderOptions {
+            alpha_lock,
+            anti_alias: dyn_cfg.anti_alias,
+            grain_moving: dyn_cfg.grain_moving,
+            grain_invert: dyn_cfg.grain_invert,
+            grain_scale: dyn_cfg.grain_scale,
+            grain_depth: dyn_cfg.grain_depth,
+            grain_contrast: dyn_cfg.grain_contrast,
+            wet_edges: dyn_cfg.wet_edges,
+        };
+        let touched = if let Some(layer) = self.doc.find_layer_mut(layer_id)
+            && let LayerKind::Raster(grid) = &mut layer.kind
+        {
+            self.paint_gpu.dispatch_dabs_on_layer_full(
+                &self.device,
+                &self.queue,
+                grid,
+                layer_id,
+                render_opts,
+                &prepared_shapes,
+                &prepared,
+            )
+        } else {
+            Vec::new()
+        };
+
+        for &coord in &touched {
+            stroke.touched_tiles.insert(coord);
+        }
+        self.profiler
+            .add_dab_ms(dab_t0.elapsed().as_secs_f32() * 1000.0);
+        if !touched.is_empty() {
+            self.recomposite_tiles(Some(&touched));
+        }
+    }
+
+    /// Cancels an in-progress tentative touch stroke cleanly (e.g. when multi-finger gesture starts).
+    pub fn cancel_stroke(&mut self) {
+        self.select_drag = None;
+        self.pending_tool_points.clear();
+        self.active_tool_session = None;
+        if let Some(stroke) = self.active_brush.take() {
+            let entry = if let Some(layer) = self.doc.find_layer_mut(stroke.layer_id)
+                && let LayerKind::Raster(grid) = &mut layer.kind
+            {
+                Some(stroke.history.finish(grid))
+            } else {
+                None
+            };
+            if let Some(e) = entry {
+                self.history.push(e);
+                self.undo();
+                let _ = self.history.pop_redo();
+            }
+        }
+    }
+
+    /// Undoes the latest canvas edit (`Ctrl+Z`).
+    pub fn undo(&mut self) {
+        if self.floating_transform.is_some() {
+            self.cancel_transform_session();
+            return;
+        }
+        let Some(entry) = self.history.pop_undo() else {
+            return;
+        };
+        let target_id = LayerId(entry.layer_id);
+        let touched = if let Some(layer) = self.doc.find_layer_mut(target_id)
+            && let LayerKind::Raster(grid) = &mut layer.kind
+        {
+            HistoryStack::apply_entry(grid, &entry, true)
+        } else {
+            Vec::new()
+        };
+        self.history.push_redo(entry);
+        self.autosave_dirty = true;
+        if !touched.is_empty() {
+            self.recomposite_tiles(Some(&touched));
+        }
+    }
+
+    /// Redoes the latest undone edit (`Ctrl+Y`).
+    pub fn redo(&mut self) {
+        let Some(entry) = self.history.pop_redo() else {
+            return;
+        };
+        let target_id = LayerId(entry.layer_id);
+        let touched = if let Some(layer) = self.doc.find_layer_mut(target_id)
+            && let LayerKind::Raster(grid) = &mut layer.kind
+        {
+            HistoryStack::apply_entry(grid, &entry, false)
+        } else {
+            Vec::new()
+        };
+        self.history.push_undo_keep_redo(entry);
+        self.autosave_dirty = true;
+        if !touched.is_empty() {
+            self.recomposite_tiles(Some(&touched));
+        }
+    }
+
+    /// Deletes pixels inside the active selection (`Delete` key / UI button).
+    pub fn delete_selected_pixels(&mut self) {
+        if self.selection.is_empty() {
+            return;
+        }
+        let active_id = self.doc.active_layer;
+        if let Some(layer) = self.doc.find_layer_mut(active_id)
+            && let LayerKind::Raster(grid) = &mut layer.kind
+            && let Some(bounds) = self.selection.bounds()
+        {
+            let coords = tools_engine::tiles_in_radius(
+                Vec2::new(
+                    (bounds[0] + bounds[2]) as f32 * 0.5,
+                    (bounds[1] + bounds[3]) as f32 * 0.5,
+                ),
+                ((bounds[2] - bounds[0]).max(bounds[3] - bounds[1]) as f32) * 0.75 + 2.0,
+            );
+            let mut builder = HistoryBuilder::new("Delete Selection", active_id.0);
+            builder.snapshot_many(grid, &coords);
+            let touched = self.selection.delete_selected(grid);
+            if !touched.is_empty() {
+                self.history.push(builder.finish(grid));
+                self.autosave_dirty = true;
+                self.recomposite_tiles(Some(&touched));
+            }
+        }
+    }
+
+    /// Selects the full canvas (`Ctrl+A`).
+    pub fn select_all(&mut self) {
+        self.selection = SelectionMask::select_all(self.doc.width, self.doc.height);
+        self.studio.status_message = Some("Selected entire canvas.".to_string());
+    }
+
+    /// Clears any active pixel selection (`Ctrl+D`).
+    pub fn clear_selection(&mut self) {
+        self.selection.clear();
+        self.studio.status_message = Some("Cleared selection.".to_string());
+    }
+
+    /// Inverts the active pixel selection (`Ctrl+Shift+I`).
+    pub fn invert_selection(&mut self) {
+        self.selection.invert(self.doc.width, self.doc.height);
+    }
+
+    /// Copies the active selection (or whole active layer) into the canvas clipboard (`Ctrl+C`).
+    pub fn copy_canvas(&mut self) {
+        self.flush_pending_interactive_work();
+        if let Some((_, ft)) = &self.floating_transform {
+            self.clipboard = Some(ft.to_clipboard());
+            self.studio.status_message = Some("Copied floating transform pixels.".to_string());
+            return;
+        }
+        let active_id = self.doc.active_layer;
+        let Some(layer) = self.doc.find_layer(active_id) else {
+            return;
+        };
+        let LayerKind::Raster(grid) = &layer.kind else {
+            self.studio.status_message = Some("Select a raster layer to copy from.".to_string());
+            return;
+        };
+        if let Some(clip) = copy_selected_pixels(grid, &self.selection) {
+            let [x0, y0, x1, y1] = clip.bounds;
+            self.clipboard = Some(clip);
+            self.studio.status_message = Some(format!("Copied {}x{} region.", x1 - x0, y1 - y0));
+        } else {
+            self.studio.status_message = Some("Nothing in selection/layer to copy.".to_string());
+        }
+    }
+
+    /// Cuts the active selection (or whole active layer) into clipboard with undo (`Ctrl+X`).
+    pub fn cut_canvas(&mut self) {
+        self.flush_pending_interactive_work();
+        if self.floating_transform.is_some() {
+            self.copy_canvas();
+            self.cancel_transform_session();
+            return;
+        }
+        let active_id = self.doc.active_layer;
+        let Some(layer) = self.doc.find_layer_mut(active_id) else {
+            return;
+        };
+        if !layer.visible {
+            self.studio.status_message = Some("Select a visible raster layer to cut.".to_string());
+            return;
+        }
+        let LayerKind::Raster(grid) = &mut layer.kind else {
+            return;
+        };
+        if let Some((clip, entry, touched)) =
+            cut_selected_pixels(grid, active_id.0, &self.selection)
+        {
+            let [x0, y0, x1, y1] = clip.bounds;
+            self.clipboard = Some(clip);
+            self.history.push(entry);
+            self.autosave_dirty = true;
+            self.recomposite_tiles(Some(&touched));
+            self.studio.status_message = Some(format!("Cut {}x{} region.", x1 - x0, y1 - y0));
+        } else {
+            self.studio.status_message = Some("Nothing in selection/layer to cut.".to_string());
+        }
+    }
+
+    /// Pastes clipboard contents onto a new layer (or active layer if `in_place`) in live Transform mode (`Ctrl+V`).
+    pub fn paste_canvas(&mut self, in_place: bool) {
+        if self.floating_transform.is_some() {
+            self.commit_transform_session();
+        }
+        let Some(clip) = self.clipboard.clone() else {
+            self.studio.status_message = Some("Clipboard is empty.".to_string());
+            return;
+        };
+
+        let target_layer_id = if in_place {
+            let id = self.doc.active_layer;
+            if !matches!(self.doc.find_layer(id).map(|l| &l.kind), Some(LayerKind::Raster(_))) {
+                self.doc.add_raster_layer("Pasted Layer")
+            } else {
+                id
+            }
+        } else {
+            self.doc.add_raster_layer("Pasted Layer")
+        };
+        self.doc.active_layer = target_layer_id;
+
+        if let Some(layer) = self.doc.find_layer_mut(target_layer_id)
+            && let LayerKind::Raster(grid) = &mut layer.kind
+            && let Some(mut ft) = FloatingTransform::from_clipboard(target_layer_id.0, grid, &clip)
+        {
+            let touched = ft.preview_into(grid);
+            self.floating_transform = Some((target_layer_id, ft));
+            self.studio.active_tool = ToolKind::Transform;
+            self.recomposite_tiles(Some(&touched));
+            self.studio.status_message =
+                Some("Pasted pixels (drag to position, Enter to commit).".to_string());
+        }
+    }
+
+    /// Commits any active floating transform (`Enter` key / UI Apply).
+    pub fn commit_transform_session(&mut self) {
+        self.flush_pending_interactive_work();
+        let Some((layer_id, ft)) = self.floating_transform.take() else {
+            return;
+        };
+        self.transform_drag_last = None;
+        self.transform_preview_dirty = false;
+        if let Some(layer) = self.doc.find_layer_mut(layer_id)
+            && let LayerKind::Raster(grid) = &mut layer.kind
+        {
+            let (entry, touched) = ft.commit(grid);
+            self.history.push(entry);
+            self.autosave_dirty = true;
+            self.recomposite_tiles(Some(&touched));
+        }
+    }
+
+    /// Cancels any active floating transform (`Escape` key / UI Cancel).
+    pub fn cancel_transform_session(&mut self) {
+        let Some((layer_id, ft)) = self.floating_transform.take() else {
+            return;
+        };
+        self.transform_drag_last = None;
+        if let Some(layer) = self.doc.find_layer_mut(layer_id)
+            && let LayerKind::Raster(grid) = &mut layer.kind
+        {
+            let touched = ft.cancel(grid);
+            self.recomposite_tiles(Some(&touched));
+        }
+    }
+
+    /// Returns `true` if a transform or selection was active and cleared on Escape.
+    pub fn handle_escape(&mut self) -> bool {
+        if self.floating_transform.is_some() {
+            self.cancel_transform_session();
+            return true;
+        }
+        if !self.selection.is_empty() {
+            self.selection.clear();
+            return true;
+        }
+        false
+    }
+
+    fn begin_transform_session(&mut self) {
+        let active_id = self.doc.active_layer;
+        let Some(layer) = self.doc.find_layer(active_id) else {
+            return;
+        };
+        let LayerKind::Raster(grid) = &layer.kind else {
+            self.studio.status_message =
+                Some("Select a raster layer with pixels to transform.".to_string());
+            return;
+        };
+        if let Some(ft) = FloatingTransform::begin(active_id.0, grid, &self.selection) {
+            self.floating_transform = Some((active_id, ft));
+        } else {
+            self.studio.status_message = Some("Nothing on active layer to transform.".to_string());
+        }
+    }
+
+    /// Pans the canvas camera by `(dx, dy)` physical pixels.
+    pub fn pan_by(&mut self, dx: f32, dy: f32) {
+        if self.is_modal_open() {
+            return;
+        }
+        self.camera.pan[0] += dx;
+        self.camera.pan[1] += dy;
+    }
+
+    /// Zooms the canvas camera around `(screen_x, screen_y)`.
+    pub fn zoom_at(&mut self, screen_x: f32, screen_y: f32, factor: f32) {
+        if self.is_modal_open() {
+            return;
+        }
+        self.camera.zoom_at(screen_x, screen_y, factor);
+    }
+
+    /// Rotates the canvas viewport around `(screen_x, screen_y)`.
+    pub fn rotate_at(&mut self, screen_x: f32, screen_y: f32, delta_rad: f32) {
+        if self.is_modal_open() {
+            return;
+        }
+        self.camera.rotate_at(screen_x, screen_y, delta_rad);
+    }
+
+    /// Sets the bottom/status feedback banner message.
+    pub fn set_status(&mut self, msg: impl Into<String>) {
+        self.studio.status_message = Some(msg.into());
+    }
+
+    fn build_overlay(&self) -> CanvasOverlay {
+        let to_screen = |c: Vec2| self.camera.canvas_to_screen(c);
+
+        let mut lasso_screen_pts = Vec::new();
+        let mut select_rect_screen = None;
+        let mut select_is_ellipse = false;
+
+        if let Some((_, session)) = &self.active_tool_session {
+            lasso_screen_pts = session.lasso_preview().iter().copied().map(to_screen).collect();
+        } else if let Some(drag) = &self.select_drag {
+            match self.studio.select_options.shape {
+                SelectShape::Rect => {
+                    select_rect_screen = Some((to_screen(drag.start), to_screen(drag.curr)));
+                }
+                SelectShape::Ellipse => {
+                    select_rect_screen = Some((to_screen(drag.start), to_screen(drag.curr)));
+                    select_is_ellipse = true;
+                }
+                SelectShape::Lasso => {
+                    lasso_screen_pts = drag.points.iter().copied().map(to_screen).collect();
+                }
+                SelectShape::MagicWand => {}
+            }
+        }
+
+        let selection_bounds_screen = self.selection.bounds().map(|[x0, y0, x1, y1]| {
+            (
+                to_screen(Vec2::new(x0 as f32, y0 as f32)),
+                to_screen(Vec2::new(x1 as f32, y1 as f32)),
+            )
+        });
+
+        let (
+            transform_corners_screen,
+            transform_active,
+            transform_translate,
+            transform_scale,
+            transform_rotation_deg,
+        ) = if let Some((_, ft)) = &self.floating_transform {
+            let corners = ft.transformed_corners().map(to_screen);
+            (
+                Some(corners),
+                true,
+                [ft.params.translate.x, ft.params.translate.y],
+                [ft.params.scale.x, ft.params.scale.y],
+                ft.params.rotation_rad.to_degrees(),
+            )
+        } else {
+            (None, false, [0.0, 0.0], [1.0, 1.0], 0.0)
+        };
+
+        let show_brush_ring = matches!(
+            self.studio.active_tool,
+            ToolKind::Brush | ToolKind::Eraser | ToolKind::Smudge | ToolKind::Blur | ToolKind::Liquify
+        );
+        let raw_r = if self.studio.active_tool == ToolKind::Brush {
+            self.studio.brush.radius_px
+        } else {
+            self.studio.tool_params.radius_px
+        };
+
+        let [doc_w, doc_h] = self.studio.document_size;
+        let guide_segments_screen: Vec<_> = self
+            .studio
+            .ruler
+            .guide_segments(doc_w as f32, doc_h as f32)
+            .into_iter()
+            .map(|seg| (to_screen(Vec2::from_array(seg.a)), to_screen(Vec2::from_array(seg.b)), seg.kind))
+            .collect();
+        let vanishing_points_screen: Vec<_> = if self.studio.ruler.enabled {
+            self.studio
+                .ruler
+                .active_vanishing_points()
+                .iter()
+                .map(|&vp| to_screen(Vec2::from_array(vp)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        CanvasOverlay {
+            cursor_screen_pos: self.cursor_screen_pos,
+            brush_screen_radius: raw_r * self.camera.zoom,
+            show_brush_ring,
+            lasso_screen_pts,
+            select_rect_screen,
+            select_is_ellipse,
+            selection_bounds_screen,
+            transform_corners_screen,
+            transform_active,
+            transform_translate,
+            transform_scale,
+            transform_rotation_deg,
+            undo_count: self.history.undo_len(),
+            redo_count: self.history.redo_len(),
+            has_clipboard: self.clipboard.is_some(),
+            hovered_drop_label: self
+                .hovered_drop_file
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|s| s.to_string_lossy().into_owned()),
+            guide_segments_screen,
+            vanishing_points_screen,
+            profiler: self.profiler.snapshot(),
+        }
+    }
+
+    fn apply_ui_actions(&mut self, actions: UiActions) {
+        if actions.undo {
+            self.undo();
+        }
+        if actions.redo {
+            self.redo();
+        }
+        if actions.copy_canvas {
+            self.copy_canvas();
+        }
+        if actions.cut_canvas {
+            self.cut_canvas();
+        }
+        if actions.paste_clipboard {
+            self.paste_canvas(false);
+        }
+        if actions.select_all {
+            self.selection = SelectionMask::select_all(self.doc.width, self.doc.height);
+        }
+        if actions.clear_selection {
+            self.selection.clear();
+        }
+        if actions.invert_selection {
+            self.selection.invert(self.doc.width, self.doc.height);
+        }
+        if let Some(radius) = actions.feather_selection {
+            self.selection.feather(radius);
+        }
+        if let Some(delta) = actions.expand_selection {
+            self.selection.expand_contract(delta);
+        }
+        if actions.delete_selected {
+            self.delete_selected_pixels();
+        }
+        if actions.fill_selection && !self.selection.is_empty() {
+            let active_id = self.doc.active_layer;
+            let picked = self.studio.picker.picked_color();
+            if let Some(layer) = self.doc.find_layer_mut(active_id) {
+                let alpha_lock = layer.alpha_lock;
+                if let LayerKind::Raster(grid) = &mut layer.kind
+                    && let Some(bounds) = self.selection.bounds()
+                {
+                    let coords = tools_engine::tiles_in_radius(
+                        Vec2::new(
+                            (bounds[0] + bounds[2]) as f32 * 0.5,
+                            (bounds[1] + bounds[3]) as f32 * 0.5,
+                        ),
+                        ((bounds[2] - bounds[0]).max(bounds[3] - bounds[1]) as f32) * 0.75 + 2.0,
+                    );
+                    let mut builder = HistoryBuilder::new("Fill Selection", active_id.0);
+                    builder.snapshot_many(grid, &coords);
+                    let touched = self.selection.fill_selected(
+                        grid,
+                        [picked.r, picked.g, picked.b, picked.a],
+                        alpha_lock,
+                    );
+                    if !touched.is_empty() {
+                        self.history.push(builder.finish(grid));
+                        self.recomposite_tiles(Some(&touched));
+                    }
+                }
+            }
+        }
+
+        if actions.begin_transform {
+            self.begin_transform_session();
+        }
+        if actions.flip_transform_h
+            && let Some((layer_id, ft)) = &mut self.floating_transform
+        {
+            ft.flip_horizontal();
+            if let Some(layer) = self.doc.find_layer_mut(*layer_id)
+                && let LayerKind::Raster(grid) = &mut layer.kind
+            {
+                let touched = ft.preview_into(grid);
+                self.recomposite_tiles(Some(&touched));
+            }
+        }
+        if actions.flip_transform_v
+            && let Some((layer_id, ft)) = &mut self.floating_transform
+        {
+            ft.flip_vertical();
+            if let Some(layer) = self.doc.find_layer_mut(*layer_id)
+                && let LayerKind::Raster(grid) = &mut layer.kind
+            {
+                let touched = ft.preview_into(grid);
+                self.recomposite_tiles(Some(&touched));
+            }
+        }
+        if actions.rotate_transform_90
+            && let Some((layer_id, ft)) = &mut self.floating_transform
+        {
+            ft.params.rotation_rad += std::f32::consts::FRAC_PI_2;
+            if let Some(layer) = self.doc.find_layer_mut(*layer_id)
+                && let LayerKind::Raster(grid) = &mut layer.kind
+            {
+                let touched = ft.preview_into(grid);
+                self.recomposite_tiles(Some(&touched));
+            }
+        }
+        if actions.reset_transform
+            && let Some((layer_id, ft)) = &mut self.floating_transform
+        {
+            ft.reset();
+            if let Some(layer) = self.doc.find_layer_mut(*layer_id)
+                && let LayerKind::Raster(grid) = &mut layer.kind
+            {
+                let touched = ft.preview_into(grid);
+                self.recomposite_tiles(Some(&touched));
+            }
+        }
+        if let Some((tr, sc, deg)) = actions.update_transform
+            && let Some((layer_id, ft)) = &mut self.floating_transform
+        {
+            ft.params.translate = Vec2::new(tr[0], tr[1]);
+            ft.params.scale = Vec2::new(sc[0], sc[1]);
+            ft.params.rotation_rad = deg.to_radians();
+            if let Some(layer) = self.doc.find_layer_mut(*layer_id)
+                && let LayerKind::Raster(grid) = &mut layer.kind
+            {
+                let touched = ft.preview_into(grid);
+                self.recomposite_tiles(Some(&touched));
+            }
+        }
+        if actions.commit_transform {
+            self.commit_transform_session();
+        }
+        if actions.cancel_transform {
+            self.cancel_transform_session();
+        }
+
+        let mut need_recomposite = actions.recomposite_all;
+
+        if actions.clear_canvas {
+            let active_id = self.doc.active_layer;
+            if let Some(layer) = self.doc.find_layer_mut(active_id)
+                && let LayerKind::Raster(grid) = &mut layer.kind
+            {
+                let existing: Vec<TileCoord> = grid.tiles().keys().copied().collect();
+                let mut builder = HistoryBuilder::new("Clear Layer", active_id.0);
+                builder.snapshot_many(grid, &existing);
+                grid.clear();
+                self.history.push(builder.finish(grid));
+            }
+            self.paint_gpu.clear_gpu_tiles();
+            need_recomposite = true;
+        }
+        if actions.dry_paint {
+            if let Some(grid) = self.doc.active_raster_mut() {
+                grid.dry_all();
+            }
+            need_recomposite = true;
+        }
+        if let Some(corr) = actions.apply_correction {
+            let active_id = self.doc.active_layer;
+            if let Some(layer) = self.doc.find_layer_mut(active_id)
+                && let LayerKind::Raster(grid) = &mut layer.kind
+            {
+                let existing: Vec<TileCoord> = grid.tiles().keys().copied().collect();
+                let mut builder = HistoryBuilder::new("Value Correction", active_id.0);
+                builder.snapshot_many(grid, &existing);
+                apply_correction_to_grid(&corr, grid);
+                self.history.push(builder.finish(grid));
+                need_recomposite = true;
+                self.studio.status_message = Some("Applied value correction.".to_string());
+            } else {
+                self.studio.status_message =
+                    Some("Select a raster layer to apply value correction.".to_string());
+            }
+        }
+        if let Some(path) = actions.save_psd {
+            self.save_psd_path(std::path::Path::new(&path));
+        }
+        if let Some(path) = actions.load_psd {
+            self.load_psd_path(std::path::Path::new(&path));
+            need_recomposite = true;
+        }
+        if let Some(path) = actions.save_slop {
+            self.save_slop_path(std::path::Path::new(&path));
+        }
+        if let Some(path) = actions.load_slop {
+            self.load_slop_path(std::path::Path::new(&path));
+            need_recomposite = true;
+        }
+        if let Some(path) = actions.export_layers_zip {
+            self.export_layers_zip_path(std::path::Path::new(&path));
+        }
+        if let Some(path) = actions.load_model_3d {
+            self.load_model_3d_path(std::path::Path::new(&path));
+        }
+        if let Some(path) = actions.import_canvas_image {
+            self.import_image_to_canvas_path(std::path::Path::new(&path));
+        }
+        if let Some(path) = actions.load_reference_image {
+            self.load_reference_image_path(std::path::Path::new(&path));
+        }
+        if actions.reference_to_canvas {
+            self.reference_to_canvas_layer();
+        }
+        if actions.open_canvas_image_dialog && self.pending_dialog.is_none() {
+            self.open_file_dialog_or_browser(DialogKind::ImportCanvasImage, "");
+        }
+        if actions.open_reference_image_dialog && self.pending_dialog.is_none() {
+            self.open_file_dialog_or_browser(DialogKind::OpenReferenceImage, "");
+        }
+        if actions.open_brush_dialog && self.pending_dialog.is_none() {
+            let p = self.studio.brush_path.clone();
+            self.open_file_dialog_or_browser(DialogKind::OpenBrush, &p);
+        }
+        if actions.open_brush_dir_dialog && self.pending_dialog.is_none() {
+            let p = self.studio.brush_path.clone();
+            self.open_file_dialog_or_browser(DialogKind::PickBrushDir, &p);
+        }
+        if actions.open_psd_dialog && self.pending_dialog.is_none() {
+            let p = self.studio.psd_path.clone();
+            self.open_file_dialog_or_browser(DialogKind::OpenPsd, &p);
+        }
+        if actions.save_psd_dialog && self.pending_dialog.is_none() {
+            let p = self.studio.psd_path.clone();
+            self.open_file_dialog_or_browser(DialogKind::SavePsd, &p);
+        }
+        if let Some([w, h]) = actions.new_canvas {
+            self.reset_new_canvas(w, h);
+        }
+        if actions.recent_slop_changed {
+            save_recent_slop_files(&self.studio.recent_slop_files);
+        }
+        if actions.open_slop_dialog && self.pending_dialog.is_none() {
+            let p = self.studio.slop_path.clone();
+            self.open_file_dialog_or_browser(DialogKind::OpenSlop, &p);
+        }
+        if actions.save_slop_dialog && self.pending_dialog.is_none() {
+            let p = self.studio.slop_path.clone();
+            self.open_file_dialog_or_browser(DialogKind::SaveSlop, &p);
+        }
+        if actions.export_layers_zip_dialog && self.pending_dialog.is_none() {
+            let p = self.studio.export_zip_path.clone();
+            self.open_file_dialog_or_browser(DialogKind::ExportLayersZip, &p);
+        }
+        if actions.open_model_3d_dialog && self.pending_dialog.is_none() {
+            self.open_file_dialog_or_browser(DialogKind::OpenModel3d, "");
+        }
+        if actions.reset_mannequin_3d {
+            self.mesh_3d = builtin_mannequin();
+            self.studio.selected_joint_idx = 0;
+            self.studio.camera_3d.enabled = true;
+            self.ref_3d_gpu
+                .upload_mesh(&self.device, &self.queue, &self.mesh_3d);
+            self.studio.status_message = Some("Reset 3D Artist Mannequin".to_string());
+        }
+        if actions.reset_pose_3d {
+            self.mesh_3d.skeleton.reset_pose();
+            self.ref_3d_gpu
+                .upload_mesh(&self.device, &self.queue, &self.mesh_3d);
+        }
+        if actions.apply_action_ik_3d {
+            if self.mesh_3d.skeleton.joints.len() >= 15 {
+                let _ = self.mesh_3d.skeleton.solve_two_bone_ik(
+                    6,
+                    7,
+                    8,
+                    Vec3::new(0.42, 1.38, 0.30),
+                    Vec3::new(0.0, -0.3, -1.0),
+                );
+                let _ = self.mesh_3d.skeleton.solve_two_bone_ik(
+                    9,
+                    10,
+                    11,
+                    Vec3::new(-0.18, 0.28, 0.35),
+                    Vec3::new(0.0, 0.4, 1.0),
+                );
+                self.ref_3d_gpu
+                    .upload_mesh(&self.device, &self.queue, &self.mesh_3d);
+                self.studio.camera_3d.enabled = true;
+            }
+        } else if actions.pose_3d_dirty {
+            self.ref_3d_gpu
+                .upload_mesh(&self.device, &self.queue, &self.mesh_3d);
+        }
+        if actions.pick_anim_dir_dialog && self.pending_dialog.is_none() {
+            let p = self.studio.anim_export_dir.clone();
+            self.open_file_dialog_or_browser(DialogKind::PickAnimDir, &p);
+        }
+        if actions.autosave_now {
+            self.perform_autosave(true);
+        }
+        if let Some(idx) = actions.select_brush_preset {
+            self.apply_brush_preset(idx);
+        }
+        if actions.save_brush_settings {
+            self.save_brush_library_to_disk();
+        }
+        if actions.duplicate_brush_preset {
+            self.studio.sync_active_brush_preset();
+            if let Some(new_idx) = self.studio.duplicate_active_brush_preset() {
+                self.apply_brush_preset(new_idx);
+                self.save_brush_library_to_disk();
+            }
+        }
+        if let Some(idx) = actions.delete_brush_preset {
+            self.delete_brush_preset(idx);
+        }
+        if let Some(pack_src) = actions.delete_brush_pack {
+            self.delete_brush_pack(&pack_src);
+        }
+        if let Some(path) = actions.import_brush {
+            let clean = path.trim().trim_matches('"').trim_matches('\'');
+            self.import_brush_path(std::path::Path::new(clean));
+        }
+
+        if actions.toggle_anim_play {
+            if self.timeline.playback.playing {
+                self.timeline.playback.pause();
+            } else {
+                self.last_anim_tick = Instant::now();
+                self.timeline.playback.play();
+            }
+        }
+        if actions.stop_anim {
+            self.timeline.playback.stop();
+            self.switch_anim_frame(0);
+            need_recomposite = true;
+        }
+        if let Some(frame) = actions.jump_anim_frame {
+            self.switch_anim_frame(frame);
+            need_recomposite = true;
+        }
+        if actions.add_anim_keyframe {
+            self.add_anim_keyframe_cel();
+            need_recomposite = true;
+        }
+        if actions.extend_anim_timeline {
+            self.timeline.total_frames = self.timeline.total_frames.saturating_add(1);
+        }
+        if actions.delete_anim_frame {
+            self.delete_active_anim_frame();
+            need_recomposite = true;
+        }
+        if actions.adjust_anim_hold != 0 {
+            self.adjust_active_cel_hold(actions.adjust_anim_hold);
+            need_recomposite = true;
+        }
+        if actions.sync_anim_frame {
+            need_recomposite = true;
+        }
+        if actions.export_png_sequence {
+            self.export_anim_png_sequence();
+        }
+        if actions.export_sprite_sheet {
+            self.export_anim_sprite_sheet();
+        }
+
+        if actions.reset_view {
+            let [dw, dh] = self.studio.document_size;
+            self.camera = Camera2D::fit_document(self.width, self.height, dw, dh);
+        }
+
+        if need_recomposite {
+            self.autosave_dirty = true;
+            self.recomposite_tiles(None);
+        }
+    }
+
+    /// Returns the next scheduled autosave deadline when autosave is enabled and unsaved edits exist.
+    #[must_use]
+    pub fn next_autosave_deadline(&self) -> Option<Instant> {
+        if !self.studio.autosave_enabled || !self.autosave_dirty {
+            return None;
+        }
+        let secs = u64::from(self.studio.autosave_interval_secs.max(15));
+        Some(self.last_autosave_at + std::time::Duration::from_secs(secs))
+    }
+
+    /// Runs an interval autosave if enabled, dirty, due, and no active pointer stroke is mid-flight.
+    pub fn maybe_autosave(&mut self) -> bool {
+        if !self.studio.autosave_enabled
+            || !self.autosave_dirty
+            || self.active_brush.is_some()
+            || self.active_tool_session.is_some()
+            || self.floating_transform.is_some()
+        {
+            return false;
+        }
+        let interval_secs = u64::from(self.studio.autosave_interval_secs.max(15));
+        if self.last_autosave_at.elapsed().as_secs() < interval_secs {
+            return false;
+        }
+        self.perform_autosave(false)
+    }
+
+    /// Immediately writes the overwriting autosave project if autosave is enabled and dirty (e.g. on app suspend).
+    pub fn flush_autosave_if_dirty(&mut self) -> bool {
+        if !self.studio.autosave_enabled || !self.autosave_dirty {
+            return false;
+        }
+        self.perform_autosave(true)
+    }
+
+    /// Persists an active drawing session on background/suspend/low-memory so an older mobile OS
+    /// killing the backgrounded activity can restore the drawing cleanly upon reopening.
+    pub fn save_background_session(&mut self) {
+        if self.studio.show_home_screen {
+            self.clear_session_restore_flag();
+            return;
+        }
+        if self.autosave_dirty || self.studio.total_strokes > 0 {
+            let saved = self.perform_autosave(false);
+            if saved {
+                let target = self.resolved_autosave_target();
+                let flag = default_session_flag_path(&target);
+                let _ = std::fs::write(flag, b"1");
+            }
+        }
+    }
+
+    /// Clears the background session marker (e.g., on explicit clean desktop exit or returning to Home).
+    pub fn clear_session_restore_flag(&self) {
+        let target = self.resolved_autosave_target();
+        let flag = default_session_flag_path(&target);
+        let _ = std::fs::remove_file(flag);
+    }
+
+    fn try_restore_interrupted_session(&mut self) {
+        let target = self.resolved_autosave_target();
+        let flag = default_session_flag_path(&target);
+        if !flag.exists() || !target.exists() {
+            return;
+        }
+        if let Ok(mut project) = load_slop_project(&target) {
+            let target_frame = project
+                .timeline
+                .playback
+                .current_frame
+                .min(project.timeline.total_frames.saturating_sub(1));
+            let active_doc = project.frame_docs.remove(&target_frame).unwrap_or_else(|| {
+                Document::new(project.width.max(1), project.height.max(1))
+                    .unwrap_or_else(|_| Document::new(1, 1).unwrap_or_else(|_| unreachable!()))
+            });
+            self.studio.document_size = [project.width.max(1), project.height.max(1)];
+            self.timeline = project.timeline;
+            self.timeline.playback.current_frame = target_frame;
+            self.frame_docs = project.frame_docs;
+            self.doc = active_doc;
+            self.active_anim_frame = target_frame;
+            self.studio.export_excluded = project.export_excluded;
+            self.studio.show_home_screen = false;
+            self.autosave_dirty = false;
+            self.last_autosave_at = Instant::now();
+            self.paint_gpu.clear_gpu_tiles();
+            self.camera = Camera2D::fit_document(
+                self.width,
+                self.height,
+                self.doc.width,
+                self.doc.height,
+            );
+            self.recomposite_tiles(None);
+            self.studio.status_message = Some("Restored drawing session".to_string());
+        }
+    }
+
+    fn resolved_autosave_target(&self) -> std::path::PathBuf {
+        let raw = if self.studio.autosave_path.trim().is_empty() {
+            default_autosave_slop_path()
+        } else {
+            std::path::PathBuf::from(self.studio.autosave_path.trim())
+        };
+        if raw.extension().is_none() {
+            raw.with_extension("slop")
+        } else {
+            raw
+        }
+    }
+
+    fn perform_autosave(&mut self, manual_feedback: bool) -> bool {
+        let target = self.resolved_autosave_target();
+        let project = SlopProject {
+            width: self.doc.width,
+            height: self.doc.height,
+            timeline: self.timeline.clone(),
+            frame_docs: self.snapshot_frame_docs(),
+            export_excluded: self.studio.export_excluded.clone(),
+        };
+        match write_slop_project_atomic(&project, &target) {
+            Ok(()) => {
+                self.autosave_dirty = false;
+                self.last_autosave_at = Instant::now();
+                self.studio.autosave_path = target.display().to_string();
+                self.studio.status_message = Some(if manual_feedback {
+                    format!("Autosaved to {}", target.display())
+                } else {
+                    format!("Autosaved ({}s interval)", self.studio.autosave_interval_secs.max(15))
+                });
+                true
+            }
+            Err(err) => {
+                log::error!("autosave failed ({}): {err}", target.display());
+                self.last_autosave_at = Instant::now();
+                if manual_feedback {
+                    self.studio.status_message = Some(format!("Autosave failed: {err}"));
+                }
+                false
+            }
+        }
+    }
+
+    /// Returns `true` when animation playback is currently running.
+    #[must_use]
+    pub fn is_anim_playing(&self) -> bool {
+        self.timeline.playback.playing
+    }
+
+    /// Returns `true` when Palm Rejection (stylus-only drawing) is enabled.
+    #[must_use]
+    pub fn palm_rejection_enabled(&self) -> bool {
+        self.studio.palm_rejection
+    }
+
+    fn open_file_dialog_or_browser(&mut self, kind: DialogKind, default_name: &str) {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            self.studio.open_inapp_file_browser(kind, default_name);
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            self.pending_dialog = Some(PendingDialog::spawn(kind, default_name));
+        }
+    }
+
+    /// Polls any in-flight native file dialog and applies chosen paths; returns `true` if UI changed.
+    pub fn poll_file_dialog(&mut self) -> bool {
+        let Some(dlg) = &self.pending_dialog else {
+            return false;
+        };
+        let Some(res) = dlg.try_recv() else {
+            return false;
+        };
+        let kind = dlg.kind;
+        self.pending_dialog = None;
+
+        match res {
+            Ok(Some(path)) => match kind {
+                DialogKind::OpenBrush | DialogKind::PickBrushDir => {
+                    self.import_brush_path(&path);
+                }
+                DialogKind::OpenPsd => {
+                    self.load_psd_path(&path);
+                    self.recomposite_tiles(None);
+                }
+                DialogKind::SavePsd => {
+                    self.save_psd_path(&path);
+                }
+                DialogKind::OpenSlop => {
+                    self.load_slop_path(&path);
+                    self.recomposite_tiles(None);
+                }
+                DialogKind::SaveSlop => {
+                    self.save_slop_path(&path);
+                }
+                DialogKind::ExportLayersZip => {
+                    self.export_layers_zip_path(&path);
+                }
+                DialogKind::OpenModel3d => {
+                    self.load_model_3d_path(&path);
+                }
+                DialogKind::PickAnimDir => {
+                    self.studio.anim_export_dir = path.display().to_string();
+                    self.studio.status_message =
+                        Some(format!("Export folder: {}", path.display()));
+                }
+                DialogKind::ImportCanvasImage => {
+                    self.import_image_to_canvas_path(&path);
+                }
+                DialogKind::OpenReferenceImage => {
+                    self.load_reference_image_path(&path);
+                }
+            },
+            Ok(None) => {}
+            Err(_err) => {
+                self.studio.open_inapp_file_browser(kind, "");
+            }
+        }
+        true
+    }
+
+    fn new_empty_frame_doc(&self) -> Document {
+        let [w, h] = self.studio.document_size;
+        Document::new(w.max(1), h.max(1))
+            .unwrap_or_else(|_| Document::new(1, 1).unwrap_or_else(|_| unreachable!()))
+    }
+
+    fn snapshot_frame_docs(&self) -> BTreeMap<u32, Document> {
+        let mut docs = self.frame_docs.clone();
+        docs.insert(self.active_anim_frame, self.doc.clone());
+        docs
+    }
+
+    fn switch_anim_frame(&mut self, target_frame: u32) {
+        let clamped = target_frame.min(self.timeline.total_frames.saturating_sub(1));
+        self.timeline.playback.current_frame = clamped;
+        if clamped == self.active_anim_frame {
+            return;
+        }
+
+        self.active_brush = None;
+        self.active_tool_session = None;
+        self.floating_transform = None;
+        self.transform_drag_last = None;
+        self.transform_preview_dirty = false;
+        self.select_drag = None;
+        self.selection.clear();
+
+        let next_doc = self
+            .frame_docs
+            .remove(&clamped)
+            .unwrap_or_else(|| self.new_empty_frame_doc());
+        let prev_doc = std::mem::replace(&mut self.doc, next_doc);
+        self.frame_docs.insert(self.active_anim_frame, prev_doc);
+        self.active_anim_frame = clamped;
+        self.paint_gpu.clear_gpu_tiles();
+    }
+
+    fn delete_active_anim_frame(&mut self) {
+        let cur = self.timeline.playback.current_frame;
+        if self.timeline.delete_frame(cur).is_err() {
+            return;
+        }
+        let next_frame = self.timeline.playback.current_frame;
+        self.active_brush = None;
+        self.active_tool_session = None;
+        self.floating_transform = None;
+        self.transform_drag_last = None;
+        self.transform_preview_dirty = false;
+        self.select_drag = None;
+        self.selection.clear();
+
+        let mut old_docs = std::mem::take(&mut self.frame_docs);
+        if self.active_anim_frame != cur {
+            let placeholder = self.new_empty_frame_doc();
+            old_docs.insert(
+                self.active_anim_frame,
+                std::mem::replace(&mut self.doc, placeholder),
+            );
+        }
+        let mut shifted = BTreeMap::new();
+        for (f, doc) in old_docs {
+            if f < cur {
+                shifted.insert(f, doc);
+            } else if f > cur {
+                shifted.insert(f - 1, doc);
+            }
+        }
+        self.doc = shifted
+            .remove(&next_frame)
+            .unwrap_or_else(|| self.new_empty_frame_doc());
+        self.frame_docs = shifted;
+        self.active_anim_frame = next_frame;
+        self.paint_gpu.clear_gpu_tiles();
+        self.studio.status_message = Some(format!("Deleted frame {}", cur + 1));
+    }
+
+    fn recomposite_tiles(&mut self, coords: Option<&[TileCoord]>) {
+        let compose_t0 = Instant::now();
+        if self.timeline.onion_skin.enabled && !self.timeline.playback.playing {
+            let raw_slices = compute_onion_slices(&self.timeline, self.active_anim_frame);
+            let mut resolved_slices = Vec::with_capacity(raw_slices.len());
+            for slice in raw_slices {
+                if slice.frame == self.active_anim_frame {
+                    continue;
+                }
+                if let Some(frame_doc) = self.frame_docs.get_mut(&slice.frame) {
+                    let ghost_ids = self.paint_gpu.sync_external_onion_layers(
+                        &self.device,
+                        &self.queue,
+                        slice.frame,
+                        &mut frame_doc.layers,
+                    );
+                    if !ghost_ids.is_empty() {
+                        resolved_slices.push(OnionSlice {
+                            frame: slice.frame,
+                            offset: slice.offset,
+                            layer_ids: ghost_ids,
+                            opacity: slice.opacity,
+                            tint: slice.tint,
+                            tint_strength: slice.tint_strength,
+                        });
+                    }
+                }
+            }
+            self.paint_gpu.recomposite_document_with_onion(
+                &self.device,
+                &self.queue,
+                &mut self.doc,
+                coords,
+                &resolved_slices,
+                self.timeline.onion_skin.behind_current,
+            );
+        } else {
+            self.paint_gpu
+                .recomposite_document(&self.device, &self.queue, &mut self.doc, coords);
+        }
+        self.profiler
+            .add_compose_ms(compose_t0.elapsed().as_secs_f32() * 1000.0);
+    }
+
+    fn add_anim_keyframe_cel(&mut self) {
+        let frame = self.timeline.playback.current_frame;
+        let Some(track) = self.timeline.tracks.first() else {
+            return;
+        };
+        let track_id = track.id;
+        let target_frame = if let Some(cur) = track.cel_at(frame) {
+            cur.end_frame()
+        } else {
+            frame
+        };
+        if target_frame >= self.timeline.total_frames {
+            self.timeline.total_frames = target_frame + 1;
+        }
+        self.switch_anim_frame(target_frame);
+        let layer_id = self.doc.active_layer;
+        if self
+            .timeline
+            .add_cel(track_id, target_frame, 1, Some(layer_id))
+            .is_ok()
+        {
+            self.studio.status_message =
+                Some(format!("Added animation keyframe on frame {}", target_frame + 1));
+        }
+    }
+
+    fn adjust_active_cel_hold(&mut self, delta: i32) {
+        let frame = self.timeline.playback.current_frame;
+        let Some(track) = self.timeline.tracks.first_mut() else {
+            return;
+        };
+        let Some(cel) = track.cel_at(frame) else {
+            return;
+        };
+        let cel_id = cel.id;
+        let next_dur = (cel.duration as i32 + delta).max(1) as u32;
+        if let Err(err) = track.set_cel_duration(cel_id, next_dur) {
+            self.studio.status_message = Some(format!("Hold adjust blocked: {err}"));
+        } else if let Some(updated) = track.cels.iter().find(|c| c.id == cel_id) {
+            let end = updated.end_frame();
+            if end > self.timeline.total_frames {
+                self.timeline.total_frames = end;
+            }
+        }
+    }
+
+    fn export_anim_png_sequence(&mut self) {
+        let dir = std::path::PathBuf::from(&self.studio.anim_export_dir);
+        let stem = self.studio.anim_export_stem.trim();
+        let prefix = if stem.is_empty() { "frame" } else { stem };
+        let docs = self.snapshot_frame_docs();
+        match render_per_frame_animation_frames(
+            &self.timeline,
+            &docs,
+            &self.doc,
+            self.studio.anim_sheet_cfg.frame_range,
+        )
+        .and_then(|frames| export_png_sequence(&frames, &dir, prefix))
+        {
+            Ok(paths) => {
+                self.studio.status_message = Some(format!(
+                    "Exported {} PNG frame(s) to {}",
+                    paths.len(),
+                    dir.display()
+                ));
+            }
+            Err(err) => {
+                self.studio.status_message = Some(format!("PNG sequence export error: {err}"));
+            }
+        }
+    }
+
+    fn export_anim_sprite_sheet(&mut self) {
+        let dir = std::path::PathBuf::from(&self.studio.anim_export_dir);
+        let stem = self.studio.anim_export_stem.trim();
+        let stem = if stem.is_empty() { "sprite_sheet" } else { stem };
+        let docs = self.snapshot_frame_docs();
+        let res = render_per_frame_animation_frames(
+            &self.timeline,
+            &docs,
+            &self.doc,
+            self.studio.anim_sheet_cfg.frame_range,
+        )
+        .and_then(|frames| build_sprite_sheet(&self.timeline, &frames, &self.studio.anim_sheet_cfg))
+        .and_then(|sheet| {
+            std::fs::create_dir_all(&dir)?;
+            let png_p = dir.join(format!("{stem}.png"));
+            let json_p = dir.join(format!("{stem}.json"));
+            let png_bytes = encode_rgba8_png(sheet.width, sheet.height, &sheet.rgba8)?;
+            std::fs::write(&png_p, png_bytes)?;
+            std::fs::write(&json_p, sheet.manifest.to_json())?;
+            Ok((png_p, json_p, sheet.manifest))
+        });
+        match res {
+            Ok((png_p, json_p, manifest)) => {
+                self.studio.status_message = Some(format!(
+                    "Exported {}x{} sheet ({} frames): {}, {}",
+                    manifest.sheet_width,
+                    manifest.sheet_height,
+                    manifest.frames.len(),
+                    png_p.display(),
+                    json_p.display()
+                ));
+            }
+            Err(err) => {
+                self.studio.status_message = Some(format!("Sprite sheet export error: {err}"));
+            }
+        }
+    }
+
+    /// Selects preset `idx` from [`StudioState::presets`] and uploads its tip and grain bitmaps to GPU.
+    pub fn apply_brush_preset(&mut self, idx: usize) {
+        self.studio.sync_active_brush_preset();
+        let Some(preset) = self.studio.presets.get(idx).cloned() else {
+            return;
+        };
+        self.studio.active_preset = Some(idx);
+        self.studio.brush = preset.params;
+        self.studio.brush_dynamics = preset.dynamics;
+        self.studio.active_tool = ToolKind::Brush;
+        self.paint_gpu.set_brush_tip(&self.device, preset.tip.as_ref());
+        self.paint_gpu
+            .set_brush_grain(&self.device, preset.texture.as_ref());
+        self.studio.status_message = Some(format!("Selected brush preset \"{}\"", preset.name));
+    }
+
+    fn save_brush_library_to_disk(&mut self) {
+        self.studio.sync_active_brush_preset();
+        let Some(path) = default_brush_library_path() else {
+            self.studio.status_message =
+                Some("Brush settings synced to session preset memory".to_string());
+            return;
+        };
+        let items: Vec<_> = self
+            .studio
+            .presets
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let src = self.studio.preset_sources.get(i).cloned().unwrap_or(None);
+                (p.clone(), src)
+            })
+            .collect();
+        match brush_io::save_brush_library(&path, &items) {
+            Ok(()) => {
+                self.studio.status_message = Some(format!(
+                    "Saved {} brush preset(s) to {}",
+                    items.len(),
+                    path.display()
+                ));
+            }
+            Err(err) => {
+                self.studio.status_message = Some(format!("Brush save error: {err}"));
+            }
+        }
+    }
+
+    /// Removes a single brush preset by index, updating selection and GPU tip/grain masks.
+    pub fn delete_brush_preset(&mut self, idx: usize) {
+        let Some((removed_name, next_idx)) = self.studio.remove_brush_preset(idx) else {
+            return;
+        };
+        if let Some(next) = next_idx {
+            self.apply_brush_preset(next);
+        } else {
+            self.paint_gpu.set_brush_tip(&self.device, None);
+            self.paint_gpu.set_brush_grain(&self.device, None);
+        }
+        self.studio.status_message = Some(format!("Deleted brush preset \"{removed_name}\""));
+    }
+
+    /// Removes all presets imported from `source_path`, updating active selection and GPU masks.
+    pub fn delete_brush_pack(&mut self, source_path: &str) {
+        let (removed_count, next_idx) = self.studio.remove_brush_pack(source_path);
+        if removed_count == 0 {
+            return;
+        }
+        if let Some(next) = next_idx {
+            self.apply_brush_preset(next);
+        } else {
+            self.paint_gpu.set_brush_tip(&self.device, None);
+            self.paint_gpu.set_brush_grain(&self.device, None);
+        }
+        let label = std::path::Path::new(source_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(source_path);
+        self.studio.status_message = Some(format!(
+            "Deleted {removed_count} brush(es) from {label}"
+        ));
+    }
+
+    /// Imports an `.abr`, `.sut`, `.brush`, or `.brushset` file from disk, appends presets, and activates the first.
+    pub fn import_brush_path(&mut self, path: &std::path::Path) {
+        let trimmed = path.to_string_lossy();
+        let clean = std::path::Path::new(trimmed.trim().trim_matches('"').trim_matches('\''));
+        match brush_io::import_brush_file(clean) {
+            Ok(pack) => {
+                let count = pack.brushes.len();
+                if count == 0 {
+                    self.studio.status_message = Some(format!(
+                        "No brush presets found in {}",
+                        clean.display()
+                    ));
+                    return;
+                }
+                let src_key = clean.display().to_string();
+                let first_idx = self.studio.presets.len();
+                self.studio.presets.extend(pack.brushes);
+                self.studio
+                    .preset_sources
+                    .resize_with(first_idx, || None);
+                self.studio
+                    .preset_sources
+                    .extend(std::iter::repeat_n(Some(src_key.clone()), count));
+                self.studio.brush_path = src_key;
+                self.apply_brush_preset(first_idx);
+                self.studio.status_message = Some(format!(
+                    "Imported {count} brush(es) from {}",
+                    clean.display()
+                ));
+            }
+            Err(err) => {
+                self.studio.status_message = Some(format!("Brush import error: {err}"));
+            }
+        }
+    }
+
+    /// Updates active hovered drag-and-drop file path for visual overlay feedback.
+    pub fn set_hovered_drop(&mut self, path: Option<std::path::PathBuf>) {
+        self.hovered_drop_file = path;
+    }
+
+    /// Imports a dropped `.abr`, `.sut`, `.brush`, `.brushset`, or `.psd` file from the OS window manager.
+    pub fn import_dropped_file(&mut self, path: &std::path::Path) {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase);
+        match ext.as_deref() {
+            Some("abr" | "sut" | "brush" | "brushset") => self.import_brush_path(path),
+            Some("psd") => {
+                self.load_psd_path(path);
+                self.recomposite_tiles(None);
+            }
+            Some("slop") => {
+                self.load_slop_path(path);
+                self.recomposite_tiles(None);
+            }
+            Some("obj" | "fbx") => {
+                self.load_model_3d_path(path);
+            }
+            Some("png" | "jpg" | "jpeg") => {
+                self.import_image_to_canvas_path(path);
+            }
+            _ => {
+                self.studio.status_message = Some(format!(
+                    "Unsupported file drop: {} (expected .slop, .png/.jpg, .obj/.fbx, .abr/.sut/.brush, or .psd)",
+                    path.display()
+                ));
+            }
+        }
+    }
+
+    fn insert_linear_image_layer(
+        &mut self,
+        layer_name: &str,
+        img_w: u32,
+        img_h: u32,
+        pixels: &[[f32; 4]],
+    ) {
+        let doc_w = self.doc.width;
+        let doc_h = self.doc.height;
+        let new_id = self.doc.add_raster_layer(layer_name);
+        self.doc.active_layer = new_id;
+        let off_x = (doc_w as i32 - img_w as i32) / 2;
+        let off_y = (doc_h as i32 - img_h as i32) / 2;
+        if let Some(layer) = self.doc.find_layer_mut(new_id)
+            && let LayerKind::Raster(grid) = &mut layer.kind
+        {
+            write_linear_image_centered(
+                grid,
+                [doc_w, doc_h],
+                [img_w, img_h],
+                pixels,
+                [off_x, off_y],
+            );
+        }
+        self.studio.show_home_screen = false;
+        self.autosave_dirty = true;
+        self.recomposite_tiles(None);
+    }
+
+    fn import_image_to_canvas_path(&mut self, path: &std::path::Path) {
+        match decode_image_file_rgba(path) {
+            Ok(img) => {
+                let name = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Imported Image");
+                self.insert_linear_image_layer(
+                    &format!("Img: {name}"),
+                    img.width,
+                    img.height,
+                    &img.linear,
+                );
+                self.studio.status_message = Some(format!(
+                    "Imported {}x{} image onto layer \"Img: {name}\"",
+                    img.width, img.height
+                ));
+            }
+            Err(err) => {
+                self.studio.status_message = Some(format!("Image import error: {err}"));
+            }
+        }
+    }
+
+    fn load_reference_image_path(&mut self, path: &std::path::Path) {
+        match decode_image_file_rgba(path) {
+            Ok(img) => {
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Reference")
+                    .to_string();
+                let next_ver = self
+                    .studio
+                    .reference_image
+                    .as_ref()
+                    .map_or(1, |r| r.version + 1);
+                self.studio.reference_image = Some(ReferenceImageData {
+                    name: name.clone(),
+                    path: path.display().to_string(),
+                    width: img.width,
+                    height: img.height,
+                    linear_pixels: img.linear,
+                    srgb_rgba: img.srgb,
+                    zoom: 1.0,
+                    grayscale: false,
+                    flip_h: false,
+                    version: next_ver,
+                });
+                self.studio.show_reference_window = true;
+                self.studio.status_message = Some(format!("Loaded reference image {name}"));
+            }
+            Err(err) => {
+                self.studio.status_message = Some(format!("Reference load error: {err}"));
+            }
+        }
+    }
+
+    fn reference_to_canvas_layer(&mut self) {
+        let Some(ref_img) = self.studio.reference_image.clone() else {
+            return;
+        };
+        self.insert_linear_image_layer(
+            &format!("Ref: {}", ref_img.name),
+            ref_img.width,
+            ref_img.height,
+            &ref_img.linear_pixels,
+        );
+        self.studio.status_message =
+            Some(format!("Placed reference \"{}\" onto new layer", ref_img.name));
+    }
+
+    fn save_slop_path(&mut self, path: &std::path::Path) {
+        let target = if path.extension().is_none() {
+            path.with_extension("slop")
+        } else {
+            path.to_path_buf()
+        };
+        let project = SlopProject {
+            width: self.doc.width,
+            height: self.doc.height,
+            timeline: self.timeline.clone(),
+            frame_docs: self.snapshot_frame_docs(),
+            export_excluded: self.studio.export_excluded.clone(),
+        };
+        match save_slop_project(&project, &target) {
+            Ok(()) => {
+                let s = target.display().to_string();
+                self.studio.slop_path = s.clone();
+                self.studio.record_recent_slop(&s);
+                save_recent_slop_files(&self.studio.recent_slop_files);
+                self.studio.status_message = Some(format!("Saved project {}", target.display()));
+            }
+            Err(err) => {
+                self.studio.status_message = Some(format!("Project save error: {err}"));
+            }
+        }
+    }
+
+    fn reset_new_canvas(&mut self, w: u32, h: u32) {
+        let cw = w.max(64);
+        let ch = h.max(64);
+        let doc = Document::new(cw, ch)
+            .unwrap_or_else(|_| Document::new(1, 1).unwrap_or_else(|_| unreachable!()));
+        let mut timeline = Timeline::new(4, 12.0)
+            .unwrap_or_else(|_| Timeline::new(1, 12.0).unwrap_or_else(|_| unreachable!()));
+        let track_id = timeline.tracks[0].id;
+        let _ = timeline.add_cel(track_id, 0, 1, Some(doc.active_layer));
+
+        self.studio.document_size = [cw, ch];
+        self.studio.ruler = rulers_3d::PerspectiveRuler::for_canvas(cw as f32, ch as f32);
+        self.studio.export_excluded.clear();
+        self.studio.show_home_screen = false;
+        self.clear_session_restore_flag();
+        self.doc = doc;
+        self.timeline = timeline;
+        self.frame_docs.clear();
+        self.active_anim_frame = 0;
+        self.active_brush = None;
+        self.active_tool_session = None;
+        self.floating_transform = None;
+        self.select_drag = None;
+        self.selection.clear();
+        self.history = HistoryStack::default();
+        self.paint_gpu.clear_gpu_tiles();
+        self.autosave_dirty = false;
+        self.last_autosave_at = Instant::now();
+        self.camera = Camera2D::fit_document(self.width, self.height, cw, ch);
+        self.recomposite_tiles(None);
+        self.studio.status_message = Some(format!("Created {cw}x{ch} canvas"));
+    }
+
+    fn load_slop_path(&mut self, path: &std::path::Path) {
+        match load_slop_project(path) {
+            Ok(mut project) => {
+                let target_frame = project
+                    .timeline
+                    .playback
+                    .current_frame
+                    .min(project.timeline.total_frames.saturating_sub(1));
+                let active_doc = project.frame_docs.remove(&target_frame).unwrap_or_else(|| {
+                    Document::new(project.width.max(1), project.height.max(1))
+                        .unwrap_or_else(|_| Document::new(1, 1).unwrap_or_else(|_| unreachable!()))
+                });
+                self.studio.document_size = [project.width.max(1), project.height.max(1)];
+                self.timeline = project.timeline;
+                self.timeline.playback.current_frame = target_frame;
+                self.frame_docs = project.frame_docs;
+                self.doc = active_doc;
+                self.active_anim_frame = target_frame;
+                self.studio.export_excluded = project.export_excluded;
+                let s = path.display().to_string();
+                self.studio.slop_path = s.clone();
+                self.studio.record_recent_slop(&s);
+                save_recent_slop_files(&self.studio.recent_slop_files);
+                self.studio.show_home_screen = false;
+                self.active_brush = None;
+                self.active_tool_session = None;
+                self.floating_transform = None;
+                self.transform_drag_last = None;
+                self.transform_preview_dirty = false;
+                self.select_drag = None;
+                self.selection.clear();
+                self.history = HistoryStack::default();
+                self.paint_gpu.clear_gpu_tiles();
+                self.autosave_dirty = false;
+                self.last_autosave_at = Instant::now();
+                self.camera = Camera2D::fit_document(
+                    self.width,
+                    self.height,
+                    self.doc.width,
+                    self.doc.height,
+                );
+                self.studio.status_message = Some(format!("Loaded project {}", path.display()));
+            }
+            Err(err) => {
+                self.studio.status_message = Some(format!("Project load error: {err}"));
+            }
+        }
+    }
+
+    fn load_model_3d_path(&mut self, path: &std::path::Path) {
+        match load_mesh_file(path) {
+            Ok(loaded) => {
+                self.studio.status_message = Some(format!(
+                    "Loaded 3D model \"{}\" ({} tris, {} joints)",
+                    loaded.name,
+                    loaded.indices.len() / 3,
+                    loaded.skeleton.joints.len()
+                ));
+                self.mesh_3d = loaded;
+                self.studio.selected_joint_idx = 0;
+                self.studio.camera_3d.enabled = true;
+                self.studio.camera_3d.target = [0.0, 0.5, 0.0];
+                self.ref_3d_gpu
+                    .upload_mesh(&self.device, &self.queue, &self.mesh_3d);
+            }
+            Err(err) => {
+                self.studio.status_message = Some(format!("3D import error: {err}"));
+            }
+        }
+    }
+
+    fn export_layers_zip_path(&mut self, path: &std::path::Path) {
+        let target = if path.extension().is_none() {
+            path.with_extension("zip")
+        } else {
+            path.to_path_buf()
+        };
+        match export_layers_zip(
+            &self.doc,
+            &self.studio.export_excluded,
+            self.studio.export_include_hidden,
+            &target,
+        ) {
+            Ok(entries) => {
+                self.studio.export_zip_path = target.display().to_string();
+                self.studio.status_message = Some(format!(
+                    "Exported {} layer PNG(s) to {}",
+                    entries.len(),
+                    target.display()
+                ));
+            }
+            Err(err) => {
+                self.studio.status_message = Some(format!("ZIP layer export error: {err}"));
+            }
+        }
+    }
+
+    fn save_psd_path(&mut self, path: &std::path::Path) {
+        let target = if path.extension().is_none() {
+            path.with_extension("psd")
+        } else {
+            path.to_path_buf()
+        };
+        match export_psd(&self.doc).and_then(|bytes| {
+            std::fs::write(&target, bytes).map_err(layer_psd::PsdError::Io)
+        }) {
+            Ok(()) => {
+                self.studio.psd_path = target.display().to_string();
+                self.studio.status_message = Some(format!("Saved {}", target.display()));
+            }
+            Err(err) => {
+                self.studio.status_message = Some(format!("Save error: {err}"));
+            }
+        }
+    }
+
+    fn load_psd_path(&mut self, path: &std::path::Path) {
+        match std::fs::read(path)
+            .map_err(layer_psd::PsdError::Io)
+            .and_then(|bytes| import_psd(&bytes))
+        {
+            Ok(loaded) => {
+                self.studio.document_size = [loaded.width, loaded.height];
+                self.studio.show_home_screen = false;
+                self.doc = loaded;
+                self.studio.psd_path = path.display().to_string();
+                self.selection.clear();
+                self.floating_transform = None;
+                self.history = HistoryStack::default();
+                self.paint_gpu.clear_gpu_tiles();
+                self.autosave_dirty = false;
+                self.last_autosave_at = Instant::now();
+                self.camera = Camera2D::fit_document(
+                    self.width,
+                    self.height,
+                    self.doc.width,
+                    self.doc.height,
+                );
+                self.studio.status_message = Some(format!("Loaded {}", path.display()));
+            }
+            Err(err) => {
+                self.studio.status_message = Some(format!("Load error: {err}"));
+            }
+        }
+    }
+
+    /// Renders the composited multi-layer canvas and egui studio UI for one frame.
     ///
     /// # Errors
     ///
-    /// Returns [`AppError::SurfaceLost`] when the surface was lost (the
-    /// caller should exit) and [`AppError::SurfaceValidation`] on surface
-    /// validation failure.
-    pub fn render(&mut self) -> Result<(), AppError> {
-        let frame = match self.surface.get_current_texture() {
+    /// Returns [`AppError::SurfaceLost`] or [`AppError::SurfaceValidation`] on
+    /// fatal swapchain errors.
+    pub fn render(
+        &mut self,
+        window: &Window,
+        egui_state: &mut egui_winit::State,
+    ) -> Result<(), AppError> {
+        let Some(surface) = &self.surface else {
+            return Ok(());
+        };
+        let frame_t0 = Instant::now();
+        self.profiler.begin_frame();
+        let frame = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(texture)
             | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
@@ -243,23 +2817,98 @@ impl Renderer {
             }
         };
 
-        let view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
+        let _ = self.poll_file_dialog();
+
+        let now = Instant::now();
+        let dt = now.saturating_duration_since(self.last_anim_tick).as_secs_f32();
+        self.last_anim_tick = now;
+        if let Some(new_frame) = self.timeline.tick(dt) {
+            self.switch_anim_frame(new_frame);
+            self.recomposite_tiles(None);
+        }
+
+        self.flush_pending_interactive_work();
+
+        let overlay = self.build_overlay();
+        let raw_input = egui_state.take_egui_input(window);
+        let mut ui_actions = UiActions::default();
+        let ui_t0 = Instant::now();
+        let mut full_output = egui_state.egui_ctx().run_ui(raw_input, |ctx| {
+            ui_actions = draw_studio_ui(
+                ctx,
+                &mut self.studio,
+                &mut self.doc,
+                &mut self.timeline,
+                &mut self.mesh_3d,
+                &self.selection,
+                &overlay,
+            );
+        });
+        let ui_ms = ui_t0.elapsed().as_secs_f32() * 1000.0;
+        egui_state.handle_platform_output(window, full_output.platform_output);
+        self.apply_ui_actions(ui_actions);
+        if self.timeline.playback.playing {
+            window.request_redraw();
+        }
+
+        let [doc_w, doc_h] = self.studio.document_size;
+        self.paint_gpu.update_uniforms(
+            &self.queue,
+            [self.width, self.height],
+            self.camera,
+            [doc_w, doc_h],
+            self.studio.impasto_strength,
+        );
+
+        let pixels_per_point = full_output.pixels_per_point;
+        let clipped_primitives = egui_state
+            .egui_ctx()
+            .tessellate(full_output.shapes, pixels_per_point);
+
+        let screen_desc = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [self.width, self.height],
+            pixels_per_point,
+        };
+
+        for (id, image_deltas) in &full_output.textures_delta.set {
+            for image_delta in image_deltas {
+                self.egui_renderer
+                    .update_texture(&self.device, &self.queue, *id, image_delta);
+            }
+        }
+
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("checker_encoder"),
+                label: Some("studio_frame_encoder"),
             });
+
+        let extra_cmds = self.egui_renderer.update_buffers(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &clipped_primitives,
+            &screen_desc,
+        );
+
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("checker_pass"),
+                label: Some("studio_canvas_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.0065,
+                            g: 0.0095,
+                            b: 0.023,
+                            a: 1.0,
+                        }),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -268,15 +2917,171 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[]);
             pass.set_viewport(0.0, 0.0, self.width as f32, self.height as f32, 0.0, 1.0);
             pass.set_scissor_rect(0, 0, self.width, self.height);
-            pass.draw(0..3, 0..1);
+            self.paint_gpu.render_canvas(&mut pass);
         }
-        self.queue.submit([encoder.finish()]);
+
+        if self.studio.camera_3d.enabled {
+            self.ref_3d_gpu.render(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                &view,
+                self.width,
+                self.height,
+                &self.studio.camera_3d,
+                self.mesh_3d.material_color,
+            );
+        }
+
+        {
+            let mut pass = encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("studio_egui_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                })
+                .forget_lifetime();
+            pass.set_viewport(0.0, 0.0, self.width as f32, self.height as f32, 0.0, 1.0);
+            pass.set_scissor_rect(0, 0, self.width, self.height);
+            self.egui_renderer
+                .render(&mut pass, &clipped_primitives, &screen_desc);
+        }
+
+        let mut cmds = extra_cmds;
+        cmds.push(encoder.finish());
+        self.queue.submit(cmds);
         self.queue.present(frame);
+
+        self.profiler.commit_frame(
+            frame_t0.elapsed().as_secs_f32() * 1000.0,
+            ui_ms,
+            self.paint_gpu.gpu_tile_count(),
+        );
+
+        for id in &full_output.textures_delta.free {
+            self.egui_renderer.free_texture(id);
+        }
+        full_output.textures_delta.clear();
+
         Ok(())
+    }
+}
+
+fn sample_wet_surface(grid: &TileGrid, px: i32, py: i32) -> Option<WetSurface> {
+    let (coord, lx, ly) = TileGrid::canvas_to_tile(px, py);
+    let tile = grid.get_tile(coord)?;
+    let medium = tile.get_medium(lx, ly).ok()?;
+    let pixel = tile.get_pixel(lx, ly).ok()?;
+    if medium.wetness <= 0.0 || pixel[3] <= 0.05 {
+        return None;
+    }
+    Some(WetSurface {
+        wetness: medium.wetness * pixel[3].clamp(0.0, 1.0),
+        pigment: pixel,
+    })
+}
+
+fn shape_pickup_curve(raw: f32) -> f32 {
+    let u = raw.clamp(0.0, 1.0);
+    u * u * 0.12 + u * 0.12
+}
+
+fn stabilize_point(prev: Vec2, raw: Vec2, stabilization: f32) -> Vec2 {
+    let s = stabilization.clamp(0.0, 1.0);
+    if s <= 0.001 {
+        return raw;
+    }
+    let alpha = 1.0 - s * 0.88;
+    prev.lerp(raw, alpha)
+}
+
+fn dab_hash_u32(seed: u32, step: u32, channel: u32) -> u32 {
+    let mut x = seed
+        ^ step.wrapping_mul(0x9E37_79B9)
+        ^ channel.wrapping_mul(0x85EB_CA6B);
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7FEB_352D);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846C_A68B);
+    x ^ (x >> 16)
+}
+
+fn dab_hash_unipolar(seed: u32, step: u32, channel: u32) -> f32 {
+    (dab_hash_u32(seed, step, channel) & 0x00FF_FFFF) as f32 / 16_777_215.0
+}
+
+fn dab_hash_bipolar(seed: u32, step: u32, channel: u32) -> f32 {
+    dab_hash_unipolar(seed, step, channel) * 2.0 - 1.0
+}
+
+fn stroke_taper_factors(
+    progress: f32,
+    taper_start: f32,
+    taper_end: f32,
+    min_size: f32,
+    min_opacity: f32,
+) -> (f32, f32) {
+    let mut t = 1.0f32;
+    if taper_start > 0.001 && progress < taper_start {
+        t = t.min((progress / taper_start).clamp(0.0, 1.0));
+    }
+    if taper_end > 0.001 && (1.0 - progress) < taper_end {
+        t = t.min(((1.0 - progress) / taper_end).clamp(0.0, 1.0));
+    }
+    let size_mul = min_size + (1.0 - min_size) * t;
+    let opac_mul = min_opacity + (1.0 - min_opacity) * t;
+    (size_mul.clamp(0.05, 1.0), opac_mul.clamp(0.0, 1.0))
+}
+
+fn apply_hsb_jitter(rgb: [f32; 3], dh: f32, ds: f32, dv: f32) -> [f32; 3] {
+    let r = rgb[0].clamp(0.0, 1.0);
+    let g = rgb[1].clamp(0.0, 1.0);
+    let b = rgb[2].clamp(0.0, 1.0);
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    let delta = max_c - min_c;
+
+    let mut h = if delta <= 1e-6 {
+        0.0
+    } else if (max_c - r).abs() <= 1e-6 {
+        ((g - b) / delta).rem_euclid(6.0) / 6.0
+    } else if (max_c - g).abs() <= 1e-6 {
+        ((b - r) / delta + 2.0) / 6.0
+    } else {
+        ((r - g) / delta + 4.0) / 6.0
+    };
+    let mut s = if max_c <= 1e-6 { 0.0 } else { delta / max_c };
+    let mut v = max_c;
+
+    h = (h + dh * 0.5).rem_euclid(1.0);
+    s = (s + ds).clamp(0.0, 1.0);
+    v = (v + dv * 0.5).clamp(0.0, 1.0);
+
+    let i = (h * 6.0).floor() as i32;
+    let f = h * 6.0 - i as f32;
+    let p = v * (1.0 - s);
+    let q = v * (1.0 - f * s);
+    let t = v * (1.0 - (1.0 - f) * s);
+    match i.rem_euclid(6) {
+        0 => [v, t, p],
+        1 => [q, v, p],
+        2 => [p, v, t],
+        3 => [p, q, v],
+        4 => [t, p, v],
+        _ => [v, p, q],
     }
 }
 
@@ -285,78 +3090,124 @@ mod tests {
     use super::*;
 
     #[test]
-    fn uniforms_match_gpu_layout() {
-        // The WGSL `Uniforms` struct is 3 f32s + 1 pad = 16 bytes.
-        assert_eq!(std::mem::size_of::<CheckerUniforms>(), 16);
-        assert_eq!(std::mem::align_of::<CheckerUniforms>(), 4);
-
-        let uniforms = uniforms_for(800, 600);
-        assert_eq!(uniforms.width, 800.0);
-        assert_eq!(uniforms.height, 600.0);
-        assert_eq!(uniforms.check_size, CHECK_SIZE);
-        assert_eq!(uniforms._pad, 0.0);
-    }
-
-    #[test]
     fn clamp_size_rejects_zero() {
         assert_eq!(clamp_size(0, 0), (1, 1));
         assert_eq!(clamp_size(800, 600), (800, 600));
         assert_eq!(clamp_size(0, 600), (1, 600));
     }
 
-    /// Headless GPU smoke test: compiles the WGSL and builds the render
-    /// pipeline without a window or surface. Skips gracefully when no GPU
-    /// adapter is available (e.g. CI without a GPU).
     #[test]
-    fn headless_pipeline_build() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            force_fallback_adapter: false,
-            compatible_surface: None,
-            apply_limit_buckets: false,
-        }));
-        let Ok(adapter) = adapter else {
-            eprintln!("headless_pipeline_build: no GPU adapter; skipping");
-            return;
-        };
-        let Ok((device, _queue)) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-        else {
-            eprintln!("headless_pipeline_build: device request failed; skipping");
-            return;
-        };
+    fn sample_wet_surface_detects_wet_pigment() {
+        let mut grid = TileGrid::new();
+        assert!(sample_wet_surface(&grid, 10, 10).is_none());
 
-        // This validates the WGSL (naga) and the pipeline descriptor.
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("headless-checkerboard"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(SHADER)),
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("headless-pipeline"),
-            layout: None,
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Bgra8UnormSrgb,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        let _layout = pipeline.get_bind_group_layout(0);
+        grid.set_pixel(10, 10, [0.9, 0.8, 0.1, 1.0]);
+        let (coord, lx, ly) = TileGrid::canvas_to_tile(10, 10);
+        let tile = grid.get_or_create_tile(coord);
+        let mut m = tile.get_medium(lx, ly).unwrap();
+        m.wetness = 0.75;
+        tile.set_medium(lx, ly, m).unwrap();
+
+        let wet = sample_wet_surface(&grid, 10, 10).unwrap();
+        assert!((wet.wetness - 0.75).abs() < 1e-6);
+        assert_eq!(wet.pigment, [0.9, 0.8, 0.1, 1.0]);
+    }
+
+    #[test]
+    fn stabilizer_taper_and_hsb_jitter_behave_accurately() {
+        let p = stabilize_point(Vec2::ZERO, Vec2::new(100.0, 0.0), 0.5);
+        assert!(p.x > 50.0 && p.x < 100.0);
+
+        let (sz, op) = stroke_taper_factors(0.0, 0.4, 0.4, 0.1, 0.25);
+        assert!((sz - 0.1).abs() < 1e-5 && (op - 0.25).abs() < 1e-5);
+        let (sz_mid, op_mid) = stroke_taper_factors(0.5, 0.4, 0.4, 0.1, 0.25);
+        assert!((sz_mid - 1.0).abs() < 1e-5 && (op_mid - 1.0).abs() < 1e-5);
+
+        let shifted = apply_hsb_jitter([1.0, 0.0, 0.0], 0.6667, 0.0, 0.0);
+        assert!(shifted[1] > 0.5 && shifted[0] < 0.2, "shifted red hue: {shifted:?}");
+    }
+
+    #[test]
+    fn atomic_autosave_overwrites_same_file_cleanly() {
+        let dir = std::env::temp_dir().join("sloppaint_autosave_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("autosave.slop");
+
+        let mut docs1 = BTreeMap::new();
+        let mut doc1 = Document::new(64, 64).unwrap();
+        doc1.active_raster_mut().unwrap().set_pixel(2, 2, [1.0, 0.0, 0.0, 1.0]);
+        docs1.insert(0, doc1);
+        let p1 = SlopProject {
+            width: 64,
+            height: 64,
+            timeline: Timeline::new(1, 12.0).unwrap(),
+            frame_docs: docs1,
+            export_excluded: HashSet::new(),
+        };
+        write_slop_project_atomic(&p1, &target).unwrap();
+
+        let mut docs2 = BTreeMap::new();
+        let mut doc2 = Document::new(128, 96).unwrap();
+        doc2.active_raster_mut().unwrap().set_pixel(4, 4, [0.0, 0.5, 1.0, 1.0]);
+        docs2.insert(0, doc2);
+        let p2 = SlopProject {
+            width: 128,
+            height: 96,
+            timeline: Timeline::new(2, 24.0).unwrap(),
+            frame_docs: docs2,
+            export_excluded: HashSet::new(),
+        };
+        write_slop_project_atomic(&p2, &target).unwrap();
+
+        assert!(!target.with_extension("slop.tmp").exists());
+        let loaded = load_slop_project(&target).unwrap();
+        assert_eq!(loaded.width, 128);
+        assert_eq!(loaded.height, 96);
+        let LayerKind::Raster(grid) = &loaded.frame_docs.get(&0).unwrap().layers[0].kind else {
+            panic!("expected raster layer");
+        };
+        let (coord, lx, ly) = TileGrid::canvas_to_tile(4, 4);
+        let px = grid.get_tile(coord).unwrap().get_pixel(lx, ly).unwrap();
+        assert!((px[2] - 1.0).abs() < 1e-4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn off_canvas_points_disallowed_for_drawing_tools() {
+        let size = [1920, 1080];
+        assert!(can_draw_at_canvas_pos(size, Vec2::new(0.0, 0.0), ToolKind::Brush));
+        assert!(can_draw_at_canvas_pos(size, Vec2::new(1919.5, 1079.5), ToolKind::Eraser));
+        assert!(!can_draw_at_canvas_pos(size, Vec2::new(-5.0, 100.0), ToolKind::Brush));
+        assert!(!can_draw_at_canvas_pos(size, Vec2::new(1920.0, 100.0), ToolKind::LassoFill));
+        assert!(!can_draw_at_canvas_pos(size, Vec2::new(100.0, 1085.0), ToolKind::BucketFill));
+        assert!(can_draw_at_canvas_pos(size, Vec2::new(-50.0, -50.0), ToolKind::Transform));
+    }
+
+    #[test]
+    fn decode_and_insert_png_image_populates_layer_pixels() {
+        let dir = std::env::temp_dir().join("sloppaint_img_import_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img_path = dir.join("sample.png");
+        let rgba = [
+            255u8, 0, 0, 255,
+            0, 255, 0, 255,
+            0, 0, 255, 255,
+            255, 255, 255, 255,
+        ];
+        let png_bytes = encode_rgba8_png(2, 2, &rgba).unwrap();
+        std::fs::write(&img_path, png_bytes).unwrap();
+
+        let img = decode_image_file_rgba(&img_path).unwrap();
+        assert_eq!((img.width, img.height), (2, 2));
+        assert_eq!(img.srgb.len(), 16);
+
+        let mut grid = TileGrid::new();
+        write_linear_image_centered(&mut grid, [10, 10], [img.width, img.height], &img.linear, [4, 4]);
+        let (coord, lx, ly) = TileGrid::canvas_to_tile(4, 4);
+        let px0 = grid.get_tile(coord).unwrap().get_pixel(lx, ly).unwrap();
+        assert!(px0[0] > 0.99 && px0[1] < 0.01 && px0[3] > 0.99);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

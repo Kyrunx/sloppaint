@@ -1,0 +1,2660 @@
+//! GPU compute wet-paint pipeline (`paint_dab.wgsl`), multi-layer tile
+//! compositor (`layer_composite.wgsl`), and viewport renderer (`canvas_compose.wgsl`).
+
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+
+use bytemuck::{Pod, Zeroable};
+use layer_psd::{BlendMode, Document, Layer, LayerId, LayerKind, ValueCorrection};
+use paint_core::wet_paint::{BrushDabGpu, SurfaceMedium};
+use paint_core::{TILE_SIZE, TileCoord, TileGrid};
+use wgpu::util::DeviceExt;
+
+const PAINT_DAB_SHADER: &str = include_str!("../shaders/paint_dab.wgsl");
+const CANVAS_COMPOSE_SHADER: &str = include_str!("../shaders/canvas_compose.wgsl");
+const LAYER_COMPOSITE_SHADER: &str = include_str!("../shaders/layer_composite.wgsl");
+
+const TILE_PIXEL_COUNT: usize = (TILE_SIZE * TILE_SIZE) as usize;
+const TILE_BUFFER_BYTES: u64 = (TILE_PIXEL_COUNT * std::mem::size_of::<[f32; 4]>()) as u64;
+
+/// 2D viewport camera transforming between canvas pixels and screen pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Camera2D {
+    /// Screen-space offset of canvas origin `(0, 0)` in physical pixels.
+    pub pan: [f32; 2],
+    /// Zoom scale (`1.0` = 1 canvas pixel per physical pixel).
+    pub zoom: f32,
+    /// Viewport rotation angle in radians around the transformed canvas origin.
+    pub rotation_rad: f32,
+}
+
+impl Default for Camera2D {
+    fn default() -> Self {
+        Self {
+            pan: [40.0, 40.0],
+            zoom: 1.0,
+            rotation_rad: 0.0,
+        }
+    }
+}
+
+impl Camera2D {
+    fn rotate_vec(v: glam::Vec2, angle: f32) -> glam::Vec2 {
+        let (s, c) = angle.sin_cos();
+        glam::Vec2::new(v.x * c - v.y * s, v.x * s + v.y * c)
+    }
+
+    /// Centers the document within a viewport of `(view_w, view_h)` pixels.
+    #[must_use]
+    pub fn fit_document(view_w: u32, view_h: u32, doc_w: u32, doc_h: u32) -> Self {
+        let vw = view_w.max(1) as f32;
+        let vh = view_h.max(1) as f32;
+        let dw = doc_w.max(1) as f32;
+        let dh = doc_h.max(1) as f32;
+        let zoom = ((vw * 0.72) / dw).min((vh * 0.80) / dh).clamp(0.1, 8.0);
+        let pan_x = (vw - dw * zoom) * 0.5 + 40.0;
+        let pan_y = (vh - dh * zoom) * 0.5;
+        Self {
+            pan: [pan_x, pan_y],
+            zoom,
+            rotation_rad: 0.0,
+        }
+    }
+
+    /// Converts canvas pixel coordinates into physical screen coordinates.
+    #[must_use]
+    pub fn canvas_to_screen(self, pt: glam::Vec2) -> [f32; 2] {
+        let r = Self::rotate_vec(pt * self.zoom, self.rotation_rad);
+        [r.x + self.pan[0], r.y + self.pan[1]]
+    }
+
+    /// Converts screen physical coordinates to canvas pixel coordinates.
+    #[must_use]
+    pub fn screen_to_canvas(self, sx: f32, sy: f32) -> glam::Vec2 {
+        let rel = glam::Vec2::new((sx - self.pan[0]) / self.zoom, (sy - self.pan[1]) / self.zoom);
+        Self::rotate_vec(rel, -self.rotation_rad)
+    }
+
+    /// Zooms around a fixed screen-space pivot point `(sx, sy)`.
+    pub fn zoom_at(&mut self, sx: f32, sy: f32, factor: f32) {
+        let before = self.screen_to_canvas(sx, sy);
+        self.zoom = (self.zoom * factor).clamp(0.08, 32.0);
+        let rs = Self::rotate_vec(before * self.zoom, self.rotation_rad);
+        self.pan[0] = sx - rs.x;
+        self.pan[1] = sy - rs.y;
+    }
+
+    /// Rotates the viewport camera cleanly around a screen-space pivot `(sx, sy)`.
+    pub fn rotate_at(&mut self, sx: f32, sy: f32, delta_rad: f32) {
+        let before = self.screen_to_canvas(sx, sy);
+        self.rotation_rad = (self.rotation_rad + delta_rad).rem_euclid(std::f32::consts::TAU);
+        let rs = Self::rotate_vec(before * self.zoom, self.rotation_rad);
+        self.pan[0] = sx - rs.x;
+        self.pan[1] = sy - rs.y;
+    }
+}
+
+/// Uniform block for `paint_dab.wgsl` (48 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct DabBatchParams {
+    pub tile_origin_x: i32,
+    pub tile_origin_y: i32,
+    pub dab_count: u32,
+    pub flags: u32,
+    pub tip_width: u32,
+    pub tip_height: u32,
+    pub grain_width: u32,
+    pub grain_height: u32,
+    pub grain_scale: f32,
+    pub grain_depth: f32,
+    pub grain_contrast: f32,
+    pub wet_edges: f32,
+}
+
+/// Per-dab shape vector uploaded alongside [`BrushDabGpu`] (`angle_rad`, `roundness`, `flip_flags`, `reserved`).
+pub type DabShapeGpu = [f32; 4];
+
+/// Grain and shader options passed per brush stroke batch.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DabRenderOptions {
+    pub alpha_lock: bool,
+    pub anti_alias: bool,
+    pub grain_moving: bool,
+    pub grain_invert: bool,
+    pub grain_scale: f32,
+    pub grain_depth: f32,
+    pub grain_contrast: f32,
+    pub wet_edges: f32,
+}
+
+impl Default for DabRenderOptions {
+    fn default() -> Self {
+        Self {
+            alpha_lock: false,
+            anti_alias: true,
+            grain_moving: false,
+            grain_invert: false,
+            grain_scale: 1.0,
+            grain_depth: 0.0,
+            grain_contrast: 1.0,
+            wet_edges: 0.0,
+        }
+    }
+}
+
+/// Uniform block for `layer_composite.wgsl` (48 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct CompositeParams {
+    pub blend_mode: u32,
+    pub opacity: f32,
+    pub flags: u32,
+    pub adj_kind: u32,
+    pub adj_p0: [f32; 4],
+    pub adj_p1: [f32; 4],
+}
+
+/// Uniform block for `canvas_compose.wgsl` (48 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct CanvasUniforms {
+    pub viewport_size: [f32; 2],
+    pub camera_pan: [f32; 2],
+    pub camera_zoom: f32,
+    pub tile_size: f32,
+    pub document_width: f32,
+    pub document_height: f32,
+    pub impasto_strength: f32,
+    pub is_srgb_surface: u32,
+    pub camera_cos_rot: f32,
+    pub camera_sin_rot: f32,
+}
+
+/// Per-tile origin uniform for `canvas_compose.wgsl` (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct TilePush {
+    pub tile_origin_x: f32,
+    pub tile_origin_y: f32,
+    pub _pad0: f32,
+    pub _pad1: f32,
+}
+
+struct LayerTileBuffers {
+    pixel_buf: wgpu::Buffer,
+    medium_buf: wgpu::Buffer,
+}
+
+struct ComposedTile {
+    pixel_buf: wgpu::Buffer,
+    medium_buf: wgpu::Buffer,
+    pixel_tex: wgpu::Texture,
+    medium_tex: wgpu::Texture,
+    tile_bind_group: wgpu::BindGroup,
+    push_bind_group: wgpu::BindGroup,
+}
+
+/// Owns all GPU compute and render pipelines for tiled multi-layer wet painting.
+pub struct PaintGpuPipeline {
+    compute_pipeline: wgpu::ComputePipeline,
+    compute_bgl: wgpu::BindGroupLayout,
+    composite_pipeline: wgpu::ComputePipeline,
+    composite_bgl: wgpu::BindGroupLayout,
+    bg_pipeline: wgpu::RenderPipeline,
+    tile_pipeline: wgpu::RenderPipeline,
+    canvas_uniform_buf: wgpu::Buffer,
+    canvas_bind_group: wgpu::BindGroup,
+    tile_tex_bgl: wgpu::BindGroupLayout,
+    tile_push_bgl: wgpu::BindGroupLayout,
+    layer_tiles: HashMap<(LayerId, TileCoord), LayerTileBuffers>,
+    composed_tiles: HashMap<TileCoord, ComposedTile>,
+    scratch_px: wgpu::Buffer,
+    scratch_med: wgpu::Buffer,
+    group_px: wgpu::Buffer,
+    group_med: wgpu::Buffer,
+    dummy_zero_buf: wgpu::Buffer,
+    tip_mask_buf: wgpu::Buffer,
+    tip_width: u32,
+    tip_height: u32,
+    grain_mask_buf: wgpu::Buffer,
+    grain_width: u32,
+    grain_height: u32,
+    is_srgb_surface: bool,
+}
+
+impl PaintGpuPipeline {
+    /// Creates all compute and render pipelines for the given swapchain format.
+    #[must_use]
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        surface_format: wgpu::TextureFormat,
+        viewport_w: u32,
+        viewport_h: u32,
+        doc_w: u32,
+        doc_h: u32,
+    ) -> Self {
+        let is_srgb_surface = surface_format.is_srgb();
+
+        let compute_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("paint_dab.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(PAINT_DAB_SHADER)),
+        });
+
+        let compute_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("paint_dab_bgl"),
+            entries: &[
+                bgl_buffer(0, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Uniform),
+                bgl_buffer(
+                    1,
+                    wgpu::ShaderStages::COMPUTE,
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                ),
+                bgl_buffer(
+                    2,
+                    wgpu::ShaderStages::COMPUTE,
+                    wgpu::BufferBindingType::Storage { read_only: false },
+                ),
+                bgl_buffer(
+                    3,
+                    wgpu::ShaderStages::COMPUTE,
+                    wgpu::BufferBindingType::Storage { read_only: false },
+                ),
+                bgl_buffer(
+                    4,
+                    wgpu::ShaderStages::COMPUTE,
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                ),
+                bgl_buffer(
+                    5,
+                    wgpu::ShaderStages::COMPUTE,
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                ),
+                bgl_buffer(
+                    6,
+                    wgpu::ShaderStages::COMPUTE,
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                ),
+            ],
+        });
+
+        let compute_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("paint_dab_layout"),
+            bind_group_layouts: &[Some(&compute_bgl)],
+            immediate_size: 0,
+        });
+
+        let compute_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("paint_dab_pipeline"),
+            layout: Some(&compute_layout),
+            module: &compute_shader,
+            entry_point: Some("cs_paint_dab"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        let composite_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("layer_composite.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(LAYER_COMPOSITE_SHADER)),
+        });
+
+        let composite_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("layer_composite_bgl"),
+            entries: &[
+                bgl_buffer(0, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Uniform),
+                bgl_buffer(
+                    1,
+                    wgpu::ShaderStages::COMPUTE,
+                    wgpu::BufferBindingType::Storage { read_only: false },
+                ),
+                bgl_buffer(
+                    2,
+                    wgpu::ShaderStages::COMPUTE,
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                ),
+                bgl_buffer(
+                    3,
+                    wgpu::ShaderStages::COMPUTE,
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                ),
+                bgl_buffer(
+                    4,
+                    wgpu::ShaderStages::COMPUTE,
+                    wgpu::BufferBindingType::Storage { read_only: false },
+                ),
+            ],
+        });
+
+        let composite_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("layer_composite_layout"),
+            bind_group_layouts: &[Some(&composite_bgl)],
+            immediate_size: 0,
+        });
+
+        let composite_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("layer_composite_pipeline"),
+            layout: Some(&composite_layout),
+            module: &composite_shader,
+            entry_point: Some("cs_composite_layer"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        let compose_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("canvas_compose.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(CANVAS_COMPOSE_SHADER)),
+        });
+
+        let canvas_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("canvas_uniform_bgl"),
+            entries: &[bgl_buffer(
+                0,
+                wgpu::ShaderStages::VERTEX_FRAGMENT,
+                wgpu::BufferBindingType::Uniform,
+            )],
+        });
+
+        let tile_tex_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("tile_tex_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let tile_push_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("tile_push_bgl"),
+            entries: &[bgl_buffer(
+                0,
+                wgpu::ShaderStages::VERTEX,
+                wgpu::BufferBindingType::Uniform,
+            )],
+        });
+
+        let bg_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("canvas_bg_layout"),
+            bind_group_layouts: &[Some(&canvas_bgl)],
+            immediate_size: 0,
+        });
+
+        let bg_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("canvas_bg_pipeline"),
+            layout: Some(&bg_layout),
+            vertex: wgpu::VertexState {
+                module: &compose_shader,
+                entry_point: Some("vs_bg"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &compose_shader,
+                entry_point: Some("fs_bg"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let tile_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("canvas_tile_layout"),
+            bind_group_layouts: &[
+                Some(&canvas_bgl),
+                Some(&tile_tex_bgl),
+                Some(&tile_push_bgl),
+            ],
+            immediate_size: 0,
+        });
+
+        let tile_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("canvas_tile_pipeline"),
+            layout: Some(&tile_layout),
+            vertex: wgpu::VertexState {
+                module: &compose_shader,
+                entry_point: Some("vs_tile"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &compose_shader,
+                entry_point: Some("fs_tile"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let cam = Camera2D::fit_document(viewport_w, viewport_h, doc_w, doc_h);
+        let init_uniforms = CanvasUniforms {
+            viewport_size: [viewport_w.max(1) as f32, viewport_h.max(1) as f32],
+            camera_pan: cam.pan,
+            camera_zoom: cam.zoom,
+            tile_size: TILE_SIZE as f32,
+            document_width: doc_w as f32,
+            document_height: doc_h as f32,
+            impasto_strength: 0.65,
+            is_srgb_surface: u32::from(is_srgb_surface),
+            camera_cos_rot: 1.0,
+            camera_sin_rot: 0.0,
+        };
+
+        let canvas_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("canvas_uniform_buf"),
+            contents: bytemuck::bytes_of(&init_uniforms),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let canvas_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("canvas_uniform_bg"),
+            layout: &canvas_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: canvas_uniform_buf.as_entire_binding(),
+            }],
+        });
+
+        let make_scratch = |label: &str| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: TILE_BUFFER_BYTES,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+
+        let _ = queue;
+        let tip_mask_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("default_tip_mask"),
+            contents: bytemuck::cast_slice(&[1.0f32]),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let (grain_mask_buf, grain_width, grain_height) =
+            create_default_grain_buffer(device);
+
+        Self {
+            compute_pipeline,
+            compute_bgl,
+            composite_pipeline,
+            composite_bgl,
+            bg_pipeline,
+            tile_pipeline,
+            canvas_uniform_buf,
+            canvas_bind_group,
+            tile_tex_bgl,
+            tile_push_bgl,
+            layer_tiles: HashMap::new(),
+            composed_tiles: HashMap::new(),
+            scratch_px: make_scratch("scratch_px"),
+            scratch_med: make_scratch("scratch_med"),
+            group_px: make_scratch("group_px"),
+            group_med: make_scratch("group_med"),
+            dummy_zero_buf: make_scratch("dummy_zero"),
+            tip_mask_buf,
+            tip_width: 0,
+            tip_height: 0,
+            grain_mask_buf,
+            grain_width,
+            grain_height,
+            is_srgb_surface,
+        }
+    }
+
+    /// Updates viewport/camera uniforms before rendering.
+    pub fn update_uniforms(
+        &self,
+        queue: &wgpu::Queue,
+        viewport_size: [u32; 2],
+        camera: Camera2D,
+        doc_size: [u32; 2],
+        impasto_strength: f32,
+    ) {
+        let (sin_rot, cos_rot) = camera.rotation_rad.sin_cos();
+        let uniforms = CanvasUniforms {
+            viewport_size: [viewport_size[0].max(1) as f32, viewport_size[1].max(1) as f32],
+            camera_pan: camera.pan,
+            camera_zoom: camera.zoom,
+            tile_size: TILE_SIZE as f32,
+            document_width: doc_size[0] as f32,
+            document_height: doc_size[1] as f32,
+            impasto_strength,
+            is_srgb_surface: u32::from(self.is_srgb_surface),
+            camera_cos_rot: cos_rot,
+            camera_sin_rot: sin_rot,
+        };
+        queue.write_buffer(&self.canvas_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+    }
+
+    /// Returns total allocated GPU tile slots (per-layer tiles + composed cache tiles) for profiling.
+    #[must_use]
+    pub fn gpu_tile_count(&self) -> usize {
+        self.layer_tiles.len() + self.composed_tiles.len()
+    }
+
+    /// Uploads an imported grayscale brush tip alpha mask (or clears back to procedural circle).
+    pub fn set_brush_tip(&mut self, device: &wgpu::Device, tip: Option<&brush_io::TipBitmap>) {
+        if let Some(bmp) = tip
+            && bmp.width > 0
+            && bmp.height > 0
+            && !bmp.alpha.is_empty()
+        {
+            self.tip_mask_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("brush_tip_mask"),
+                contents: bytemuck::cast_slice(&bmp.alpha),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+            self.tip_width = bmp.width;
+            self.tip_height = bmp.height;
+        } else {
+            self.tip_mask_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("default_tip_mask"),
+                contents: bytemuck::cast_slice(&[1.0f32]),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+            self.tip_width = 0;
+            self.tip_height = 0;
+        }
+    }
+
+    /// Uploads an imported grayscale paper/grain texture (or restores procedural cold-press paper grain).
+    pub fn set_brush_grain(&mut self, device: &wgpu::Device, grain: Option<&brush_io::TipBitmap>) {
+        if let Some(bmp) = grain
+            && bmp.width > 0
+            && bmp.height > 0
+            && !bmp.alpha.is_empty()
+        {
+            self.grain_mask_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("brush_grain_mask"),
+                contents: bytemuck::cast_slice(&bmp.alpha),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+            self.grain_width = bmp.width;
+            self.grain_height = bmp.height;
+        } else {
+            let (buf, w, h) = create_default_grain_buffer(device);
+            self.grain_mask_buf = buf;
+            self.grain_width = w;
+            self.grain_height = h;
+        }
+    }
+
+    /// Clears all GPU layer and composited tile caches.
+    pub fn clear_gpu_tiles(&mut self) {
+        self.layer_tiles.clear();
+        self.composed_tiles.clear();
+    }
+
+    fn ensure_layer_tile(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layer_id: LayerId,
+        coord: TileCoord,
+        grid: &mut TileGrid,
+    ) {
+        let cpu_tile = grid.get_or_create_tile(coord);
+        let needs_upload = !self.layer_tiles.contains_key(&(layer_id, coord)) || cpu_tile.is_dirty();
+
+        let entry = self
+            .layer_tiles
+            .entry((layer_id, coord))
+            .or_insert_with(|| LayerTileBuffers {
+                pixel_buf: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("layer_pixel_buf"),
+                    size: TILE_BUFFER_BYTES,
+                    usage: wgpu::BufferUsages::STORAGE
+                        | wgpu::BufferUsages::COPY_SRC
+                        | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                medium_buf: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("layer_medium_buf"),
+                    size: TILE_BUFFER_BYTES,
+                    usage: wgpu::BufferUsages::STORAGE
+                        | wgpu::BufferUsages::COPY_SRC
+                        | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+            });
+
+        if needs_upload {
+            queue.write_buffer(&entry.pixel_buf, 0, bytemuck::cast_slice(cpu_tile.pixels()));
+            queue.write_buffer(&entry.medium_buf, 0, bytemuck::cast_slice(cpu_tile.medium()));
+            cpu_tile.mark_clean();
+        }
+    }
+
+    fn ensure_composed_tile(&mut self, device: &wgpu::Device, coord: TileCoord) {
+        self.composed_tiles.entry(coord).or_insert_with(|| {
+            let pixel_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("composed_pixel_buf"),
+                size: TILE_BUFFER_BYTES,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let medium_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("composed_medium_buf"),
+                size: TILE_BUFFER_BYTES,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let tex_desc = wgpu::TextureDescriptor {
+                label: Some("composed_tile_tex"),
+                size: wgpu::Extent3d {
+                    width: TILE_SIZE,
+                    height: TILE_SIZE,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            };
+            let pixel_tex = device.create_texture(&tex_desc);
+            let medium_tex = device.create_texture(&tex_desc);
+
+            let pixel_view = pixel_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let medium_view = medium_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let tile_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("composed_tile_tex_bg"),
+                layout: &self.tile_tex_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&pixel_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&medium_view),
+                    },
+                ],
+            });
+
+            let push = TilePush {
+                tile_origin_x: (coord.x * TILE_SIZE as i32) as f32,
+                tile_origin_y: (coord.y * TILE_SIZE as i32) as f32,
+                _pad0: 0.0,
+                _pad1: 0.0,
+            };
+            let push_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("composed_tile_push_buf"),
+                contents: bytemuck::bytes_of(&push),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let push_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("composed_tile_push_bg"),
+                layout: &self.tile_push_bgl,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: push_buf.as_entire_binding(),
+                }],
+            });
+
+            ComposedTile {
+                pixel_buf,
+                medium_buf,
+                pixel_tex,
+                medium_tex,
+                tile_bind_group,
+                push_bind_group,
+            }
+        });
+    }
+
+    /// Uploads any dirty CPU tiles from an external (onion-skin) frame's layer slice under
+    /// unique namespaced GPU IDs so per-frame documents with identical `LayerId`s do not collide.
+    pub fn sync_external_onion_layers(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame_tag: u32,
+        layers: &mut [Layer],
+    ) -> Vec<LayerId> {
+        let mut out_ids = Vec::new();
+        self.sync_onion_slice_recursive(device, queue, frame_tag, layers, &mut out_ids);
+        out_ids
+    }
+
+    fn sync_onion_slice_recursive(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame_tag: u32,
+        layers: &mut [Layer],
+        out_ids: &mut Vec<LayerId>,
+    ) {
+        for layer in layers {
+            if !layer.visible || layer.opacity <= 0.001 {
+                continue;
+            }
+            match &mut layer.kind {
+                LayerKind::Raster(grid) => {
+                    let ghost_id = LayerId(
+                        0x8000_0000_0000_0000
+                            | (u64::from(frame_tag) << 32)
+                            | (layer.id.0 & 0xFFFF_FFFF),
+                    );
+                    let coords: Vec<TileCoord> = grid.tiles().keys().copied().collect();
+                    for coord in coords {
+                        self.ensure_layer_tile(device, queue, ghost_id, coord, grid);
+                    }
+                    out_ids.push(ghost_id);
+                }
+                LayerKind::Group { children } => {
+                    self.sync_onion_slice_recursive(device, queue, frame_tag, children, out_ids);
+                }
+                LayerKind::Adjustment(_) => {}
+            }
+        }
+    }
+
+    /// Uploads any dirty CPU tiles across all layers in `doc` to GPU buffers.
+    pub fn sync_document_tiles(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        doc: &mut Document,
+    ) {
+        self.sync_layers_slice(device, queue, &mut doc.layers, None);
+    }
+
+    fn sync_layers_slice(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layers: &mut [Layer],
+        filter: Option<&[TileCoord]>,
+    ) {
+        for layer in layers {
+            match &mut layer.kind {
+                LayerKind::Raster(grid) => {
+                    if let Some(coords) = filter {
+                        for &coord in coords {
+                            if grid.get_tile(coord).is_some() {
+                                self.ensure_layer_tile(device, queue, layer.id, coord, grid);
+                            } else {
+                                // Remove stale GPU tile cleared by undo/delete/cut so compositor wipes it cleanly.
+                                self.layer_tiles.remove(&(layer.id, coord));
+                            }
+                        }
+                    } else {
+                        self.layer_tiles.retain(|(lid, coord), _| {
+                            *lid != layer.id || grid.get_tile(*coord).is_some()
+                        });
+                        let coords: Vec<TileCoord> = grid.tiles().keys().copied().collect();
+                        for coord in coords {
+                            self.ensure_layer_tile(device, queue, layer.id, coord, grid);
+                        }
+                    }
+                }
+                LayerKind::Group { children } => {
+                    self.sync_layers_slice(device, queue, children, filter);
+                }
+                LayerKind::Adjustment(_) => {}
+            }
+        }
+    }
+
+    /// Single-grid compatibility helper used by unit tests (`LayerId(0)`).
+    pub fn dispatch_dabs(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        grid: &mut TileGrid,
+        dabs: &[BrushDabGpu],
+    ) -> Vec<TileCoord> {
+        let touched = self.dispatch_dabs_on_layer(device, queue, grid, LayerId(0), false, dabs);
+        if touched.is_empty() {
+            return touched;
+        }
+
+        // Mirror single-layer output directly into `composed_tiles` for direct `render_canvas`.
+        for &coord in &touched {
+            self.ensure_composed_tile(device, coord);
+        }
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("single_layer_compose_copy"),
+        });
+        let tex_extent = wgpu::Extent3d {
+            width: TILE_SIZE,
+            height: TILE_SIZE,
+            depth_or_array_layers: 1,
+        };
+        let copy_layout = wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(TILE_SIZE * 16),
+            rows_per_image: Some(TILE_SIZE),
+        };
+        for &coord in &touched {
+            if let (Some(src), Some(dst)) = (
+                self.layer_tiles.get(&(LayerId(0), coord)),
+                self.composed_tiles.get(&coord),
+            ) {
+                encoder.copy_buffer_to_buffer(&src.pixel_buf, 0, &dst.pixel_buf, 0, TILE_BUFFER_BYTES);
+                encoder.copy_buffer_to_buffer(&src.medium_buf, 0, &dst.medium_buf, 0, TILE_BUFFER_BYTES);
+                encoder.copy_buffer_to_texture(
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &dst.pixel_buf,
+                        layout: copy_layout,
+                    },
+                    dst.pixel_tex.as_image_copy(),
+                    tex_extent,
+                );
+                encoder.copy_buffer_to_texture(
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &dst.medium_buf,
+                        layout: copy_layout,
+                    },
+                    dst.medium_tex.as_image_copy(),
+                    tex_extent,
+                );
+            }
+        }
+        queue.submit([encoder.finish()]);
+        touched
+    }
+
+    /// Dispatches a batch of [`BrushDabGpu`]s onto `layer_id`'s `grid`.
+    pub fn dispatch_dabs_on_layer(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        grid: &mut TileGrid,
+        layer_id: LayerId,
+        alpha_lock: bool,
+        dabs: &[BrushDabGpu],
+    ) -> Vec<TileCoord> {
+        self.dispatch_dabs_on_layer_with_shape(
+            device,
+            queue,
+            grid,
+            layer_id,
+            alpha_lock,
+            0.0,
+            1.0,
+            dabs,
+        )
+    }
+
+    /// Dispatches a batch of [`BrushDabGpu`]s onto `layer_id` with uniform tip rotation and roundness.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_dabs_on_layer_with_shape(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        grid: &mut TileGrid,
+        layer_id: LayerId,
+        alpha_lock: bool,
+        tip_angle_rad: f32,
+        tip_roundness: f32,
+        dabs: &[BrushDabGpu],
+    ) -> Vec<TileCoord> {
+        let shapes = vec![[tip_angle_rad, tip_roundness.clamp(0.02, 1.0), 0.0, 0.0]; dabs.len()];
+        let opts = DabRenderOptions {
+            alpha_lock,
+            ..Default::default()
+        };
+        self.dispatch_dabs_on_layer_full(device, queue, grid, layer_id, opts, &shapes, dabs)
+    }
+
+    /// Dispatches a batch of [`BrushDabGpu`]s + per-dab [`DabShapeGpu`] attributes + grain options onto `layer_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_dabs_on_layer_full(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        grid: &mut TileGrid,
+        layer_id: LayerId,
+        opts: DabRenderOptions,
+        shapes: &[DabShapeGpu],
+        dabs: &[BrushDabGpu],
+    ) -> Vec<TileCoord> {
+        if dabs.is_empty() {
+            return Vec::new();
+        }
+        let touched = tiles_touched_by_dabs(dabs);
+        if touched.is_empty() {
+            return Vec::new();
+        }
+        for &coord in &touched {
+            self.ensure_layer_tile(device, queue, layer_id, coord, grid);
+        }
+
+        let dab_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("dab_batch_buf"),
+            contents: bytemuck::cast_slice(dabs),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let padded_shapes: Vec<DabShapeGpu> = if shapes.len() == dabs.len() {
+            shapes.to_vec()
+        } else {
+            vec![[0.0, 1.0, 0.0, 0.0]; dabs.len()]
+        };
+        let shape_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("dab_shape_buf"),
+            contents: bytemuck::cast_slice(&padded_shapes),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+
+        let mut flags = u32::from(opts.alpha_lock);
+        if opts.grain_moving {
+            flags |= 2;
+        }
+        if opts.grain_invert {
+            flags |= 4;
+        }
+        if !opts.anti_alias {
+            flags |= 8;
+        }
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("paint_dab_encoder"),
+        });
+        let wg = TILE_SIZE / 8;
+
+        for &coord in &touched {
+            let Some(gpu_tile) = self.layer_tiles.get(&(layer_id, coord)) else {
+                continue;
+            };
+            let params = DabBatchParams {
+                tile_origin_x: coord.x * TILE_SIZE as i32,
+                tile_origin_y: coord.y * TILE_SIZE as i32,
+                dab_count: dabs.len() as u32,
+                flags,
+                tip_width: self.tip_width,
+                tip_height: self.tip_height,
+                grain_width: self.grain_width,
+                grain_height: self.grain_height,
+                grain_scale: opts.grain_scale.clamp(0.1, 8.0),
+                grain_depth: opts.grain_depth.clamp(0.0, 1.0),
+                grain_contrast: opts.grain_contrast.clamp(0.1, 4.0),
+                wet_edges: opts.wet_edges.clamp(0.0, 1.0),
+            };
+            let param_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("dab_batch_params"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("paint_dab_bg"),
+                layout: &self.compute_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: param_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: dab_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: gpu_tile.pixel_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: gpu_tile.medium_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: self.tip_mask_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: self.grain_mask_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: shape_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("paint_dab_pass"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&self.compute_pipeline);
+            cpass.set_bind_group(0, &bg, &[]);
+            cpass.dispatch_workgroups(wg, wg, 1);
+        }
+
+        queue.submit([encoder.finish()]);
+        touched
+    }
+
+    /// Recomposites either a subset `coords` or all occupied tiles of `doc` on GPU.
+    pub fn recomposite_document(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        doc: &mut Document,
+        coords: Option<&[TileCoord]>,
+    ) {
+        self.recomposite_document_with_onion(device, queue, doc, coords, &[], true);
+    }
+
+    /// Recomposites `doc` on GPU along with optional directional onion-skin ghost slices.
+    pub fn recomposite_document_with_onion(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        doc: &mut Document,
+        coords: Option<&[TileCoord]>,
+        onion_slices: &[anim_timeline::OnionSlice],
+        onion_behind_current: bool,
+    ) {
+        self.sync_layers_slice(device, queue, &mut doc.layers, coords);
+
+        let target_coords: Vec<TileCoord> = match coords {
+            Some(c) => c.to_vec(),
+            None => {
+                let mut all = HashSet::new();
+                collect_doc_tile_coords(&doc.layers, &mut all);
+                if !onion_slices.is_empty() {
+                    let onion_ids: HashSet<LayerId> = onion_slices
+                        .iter()
+                        .flat_map(|s| s.layer_ids.iter().copied())
+                        .collect();
+                    collect_onion_tile_coords(&doc.layers, &onion_ids, &mut all);
+                    for (oid, coord) in self.layer_tiles.keys() {
+                        if onion_ids.contains(oid) {
+                            all.insert(*coord);
+                        }
+                    }
+                }
+                all.into_iter().collect()
+            }
+        };
+
+        if coords.is_none() {
+            let keep: HashSet<TileCoord> = target_coords.iter().copied().collect();
+            self.composed_tiles.retain(|c, _| keep.contains(c));
+        }
+
+        if target_coords.is_empty() {
+            return;
+        }
+
+        for &coord in &target_coords {
+            self.ensure_composed_tile(device, coord);
+        }
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("doc_recomposite_encoder"),
+        });
+        let tex_extent = wgpu::Extent3d {
+            width: TILE_SIZE,
+            height: TILE_SIZE,
+            depth_or_array_layers: 1,
+        };
+        let copy_layout = wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(TILE_SIZE * 16),
+            rows_per_image: Some(TILE_SIZE),
+        };
+
+        for &coord in &target_coords {
+            let Some(composed) = self.composed_tiles.get(&coord) else {
+                continue;
+            };
+            encoder.clear_buffer(&composed.pixel_buf, 0, None);
+            encoder.clear_buffer(&composed.medium_buf, 0, None);
+
+            if onion_behind_current {
+                self.encode_onion_slices_for_tile(
+                    device,
+                    &mut encoder,
+                    onion_slices,
+                    coord,
+                    &composed.pixel_buf,
+                    &composed.medium_buf,
+                );
+            }
+
+            self.encode_stack_for_tile(
+                device,
+                &mut encoder,
+                &doc.layers,
+                coord,
+                &composed.pixel_buf,
+                &composed.medium_buf,
+                false,
+            );
+
+            if !onion_behind_current {
+                self.encode_onion_slices_for_tile(
+                    device,
+                    &mut encoder,
+                    onion_slices,
+                    coord,
+                    &composed.pixel_buf,
+                    &composed.medium_buf,
+                );
+            }
+
+            if doc.value_check_overlay {
+                self.dispatch_composite_pass(
+                    device,
+                    &mut encoder,
+                    &composed.pixel_buf,
+                    &composed.medium_buf,
+                    &self.dummy_zero_buf,
+                    &self.dummy_zero_buf,
+                    CompositeParams {
+                        blend_mode: 0,
+                        opacity: 1.0,
+                        flags: 1, // value_check_overlay pass
+                        adj_kind: 0,
+                        adj_p0: [0.0; 4],
+                        adj_p1: [0.0; 4],
+                    },
+                );
+            }
+
+            encoder.copy_buffer_to_texture(
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &composed.pixel_buf,
+                    layout: copy_layout,
+                },
+                composed.pixel_tex.as_image_copy(),
+                tex_extent,
+            );
+            encoder.copy_buffer_to_texture(
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &composed.medium_buf,
+                    layout: copy_layout,
+                },
+                composed.medium_tex.as_image_copy(),
+                tex_extent,
+            );
+        }
+
+        queue.submit([encoder.finish()]);
+    }
+
+    fn encode_onion_slices_for_tile(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        onion_slices: &[anim_timeline::OnionSlice],
+        coord: TileCoord,
+        target_px: &wgpu::Buffer,
+        target_med: &wgpu::Buffer,
+    ) {
+        for slice in onion_slices {
+            for &layer_id in &slice.layer_ids {
+                let Some(gpu_tile) = self.layer_tiles.get(&(layer_id, coord)) else {
+                    continue;
+                };
+                self.dispatch_composite_pass(
+                    device,
+                    encoder,
+                    target_px,
+                    target_med,
+                    &gpu_tile.pixel_buf,
+                    &gpu_tile.medium_buf,
+                    CompositeParams {
+                        blend_mode: 0, // Normal
+                        opacity: slice.opacity,
+                        flags: 8, // onion tint bit
+                        adj_kind: 0,
+                        adj_p0: [slice.tint.r, slice.tint.g, slice.tint.b, slice.tint_strength],
+                        adj_p1: [0.0; 4],
+                    },
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_stack_for_tile(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        layers: &[Layer],
+        coord: TileCoord,
+        target_px: &wgpu::Buffer,
+        target_med: &wgpu::Buffer,
+        is_nested_group: bool,
+    ) {
+        let mut i = 0;
+        while i < layers.len() {
+            let base = &layers[i];
+            let mut clip_end = i + 1;
+            while clip_end < layers.len() && layers[clip_end].clipping_mask {
+                clip_end += 1;
+            }
+
+            if !base.visible {
+                i = clip_end;
+                continue;
+            }
+
+            match &base.kind {
+                LayerKind::Adjustment(corr) => {
+                    if let Some(params) = adjustment_to_params(corr, base.opacity) {
+                        self.dispatch_composite_pass(
+                            device,
+                            encoder,
+                            target_px,
+                            target_med,
+                            &self.dummy_zero_buf,
+                            &self.dummy_zero_buf,
+                            params,
+                        );
+                    }
+                }
+                LayerKind::Raster(_) | LayerKind::Group { .. } => {
+                    let has_clips = clip_end > i + 1;
+                    if !has_clips && let LayerKind::Raster(_) = &base.kind {
+                        if let Some(lt) = self.layer_tiles.get(&(base.id, coord)) {
+                            self.dispatch_composite_pass(
+                                device,
+                                encoder,
+                                target_px,
+                                target_med,
+                                &lt.pixel_buf,
+                                &lt.medium_buf,
+                                CompositeParams {
+                                    blend_mode: blend_mode_index(base.blend_mode),
+                                    opacity: base.opacity.clamp(0.0, 1.0),
+                                    flags: 0,
+                                    adj_kind: 0,
+                                    adj_p0: [0.0; 4],
+                                    adj_p1: [0.0; 4],
+                                },
+                            );
+                        }
+                    } else if !is_nested_group {
+                        // Use `scratch_px`/`scratch_med` for base + clipped layers (or group).
+                        encoder.clear_buffer(&self.scratch_px, 0, None);
+                        encoder.clear_buffer(&self.scratch_med, 0, None);
+
+                        match &base.kind {
+                            LayerKind::Raster(_) => {
+                                if let Some(lt) = self.layer_tiles.get(&(base.id, coord)) {
+                                    encoder.copy_buffer_to_buffer(
+                                        &lt.pixel_buf,
+                                        0,
+                                        &self.scratch_px,
+                                        0,
+                                        TILE_BUFFER_BYTES,
+                                    );
+                                    encoder.copy_buffer_to_buffer(
+                                        &lt.medium_buf,
+                                        0,
+                                        &self.scratch_med,
+                                        0,
+                                        TILE_BUFFER_BYTES,
+                                    );
+                                }
+                            }
+                            LayerKind::Group { children } => {
+                                self.encode_stack_for_tile(
+                                    device,
+                                    encoder,
+                                    children,
+                                    coord,
+                                    &self.scratch_px,
+                                    &self.scratch_med,
+                                    true,
+                                );
+                            }
+                            LayerKind::Adjustment(_) => {}
+                        }
+
+                        for clipped in &layers[(i + 1)..clip_end] {
+                            if !clipped.visible {
+                                continue;
+                            }
+                            match &clipped.kind {
+                                LayerKind::Raster(_) => {
+                                    if let Some(lt) = self.layer_tiles.get(&(clipped.id, coord)) {
+                                        self.dispatch_composite_pass(
+                                            device,
+                                            encoder,
+                                            &self.scratch_px,
+                                            &self.scratch_med,
+                                            &lt.pixel_buf,
+                                            &lt.medium_buf,
+                                            CompositeParams {
+                                                blend_mode: blend_mode_index(clipped.blend_mode),
+                                                opacity: clipped.opacity.clamp(0.0, 1.0),
+                                                flags: 2, // preserve base alpha
+                                                adj_kind: 0,
+                                                adj_p0: [0.0; 4],
+                                                adj_p1: [0.0; 4],
+                                            },
+                                        );
+                                    }
+                                }
+                                LayerKind::Adjustment(corr) => {
+                                    if let Some(params) = adjustment_to_params(corr, clipped.opacity)
+                                    {
+                                        self.dispatch_composite_pass(
+                                            device,
+                                            encoder,
+                                            &self.scratch_px,
+                                            &self.scratch_med,
+                                            &self.dummy_zero_buf,
+                                            &self.dummy_zero_buf,
+                                            params,
+                                        );
+                                    }
+                                }
+                                LayerKind::Group { children } => {
+                                    encoder.clear_buffer(&self.group_px, 0, None);
+                                    encoder.clear_buffer(&self.group_med, 0, None);
+                                    self.encode_stack_for_tile(
+                                        device,
+                                        encoder,
+                                        children,
+                                        coord,
+                                        &self.group_px,
+                                        &self.group_med,
+                                        true,
+                                    );
+                                    self.dispatch_composite_pass(
+                                        device,
+                                        encoder,
+                                        &self.scratch_px,
+                                        &self.scratch_med,
+                                        &self.group_px,
+                                        &self.group_med,
+                                        CompositeParams {
+                                            blend_mode: blend_mode_index(clipped.blend_mode),
+                                            opacity: clipped.opacity.clamp(0.0, 1.0),
+                                            flags: 2,
+                                            adj_kind: 0,
+                                            adj_p0: [0.0; 4],
+                                            adj_p1: [0.0; 4],
+                                        },
+                                    );
+                                }
+                            }
+                        }
+
+                        self.dispatch_composite_pass(
+                            device,
+                            encoder,
+                            target_px,
+                            target_med,
+                            &self.scratch_px,
+                            &self.scratch_med,
+                            CompositeParams {
+                                blend_mode: blend_mode_index(base.blend_mode),
+                                opacity: base.opacity.clamp(0.0, 1.0),
+                                flags: 0,
+                                adj_kind: 0,
+                                adj_p0: [0.0; 4],
+                                adj_p1: [0.0; 4],
+                            },
+                        );
+                    } else if let LayerKind::Group { children } = &base.kind {
+                        encoder.clear_buffer(&self.group_px, 0, None);
+                        encoder.clear_buffer(&self.group_med, 0, None);
+                        self.encode_stack_for_tile(
+                            device,
+                            encoder,
+                            children,
+                            coord,
+                            &self.group_px,
+                            &self.group_med,
+                            true,
+                        );
+                        self.dispatch_composite_pass(
+                            device,
+                            encoder,
+                            target_px,
+                            target_med,
+                            &self.group_px,
+                            &self.group_med,
+                            CompositeParams {
+                                blend_mode: blend_mode_index(base.blend_mode),
+                                opacity: base.opacity.clamp(0.0, 1.0),
+                                flags: 0,
+                                adj_kind: 0,
+                                adj_p0: [0.0; 4],
+                                adj_p1: [0.0; 4],
+                            },
+                        );
+                    }
+                }
+            }
+            i = clip_end;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_composite_pass(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        accum_px: &wgpu::Buffer,
+        accum_med: &wgpu::Buffer,
+        src_px: &wgpu::Buffer,
+        src_med: &wgpu::Buffer,
+        params: CompositeParams,
+    ) {
+        let param_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("composite_params_buf"),
+            contents: bytemuck::bytes_of(&params),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("composite_bg"),
+            layout: &self.composite_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: param_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: accum_px.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: src_px.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: src_med.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: accum_med.as_entire_binding(),
+                },
+            ],
+        });
+        let wg = TILE_SIZE / 8;
+        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("composite_pass"),
+            timestamp_writes: None,
+        });
+        cpass.set_pipeline(&self.composite_pipeline);
+        cpass.set_bind_group(0, &bg, &[]);
+        cpass.dispatch_workgroups(wg, wg, 1);
+    }
+
+    /// Reads back GPU tile pixel and medium buffers into a CPU [`TileGrid`].
+    pub fn readback_layer_tiles(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layer_id: LayerId,
+        grid: &mut TileGrid,
+        coords: &[TileCoord],
+    ) {
+        for &coord in coords {
+            let Some(gpu_tile) = self.layer_tiles.get(&(layer_id, coord)) else {
+                continue;
+            };
+            let staging_px = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("readback_px"),
+                size: TILE_BUFFER_BYTES,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let staging_med = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("readback_med"),
+                size: TILE_BUFFER_BYTES,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("readback_encoder"),
+            });
+            encoder.copy_buffer_to_buffer(&gpu_tile.pixel_buf, 0, &staging_px, 0, TILE_BUFFER_BYTES);
+            encoder.copy_buffer_to_buffer(
+                &gpu_tile.medium_buf,
+                0,
+                &staging_med,
+                0,
+                TILE_BUFFER_BYTES,
+            );
+            queue.submit([encoder.finish()]);
+
+            let slice_px = staging_px.slice(..);
+            let slice_med = staging_med.slice(..);
+            let (tx_px, rx_px) = std::sync::mpsc::channel();
+            let (tx_med, rx_med) = std::sync::mpsc::channel();
+            slice_px.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx_px.send(res);
+            });
+            slice_med.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx_med.send(res);
+            });
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+
+            if matches!(rx_px.recv(), Ok(Ok(())))
+                && matches!(rx_med.recv(), Ok(Ok(())))
+                && let (Ok(px_view), Ok(med_view)) =
+                    (slice_px.get_mapped_range(), slice_med.get_mapped_range())
+            {
+                let px_slice: &[[f32; 4]] = bytemuck::cast_slice(&px_view);
+                let med_slice: &[SurfaceMedium] = bytemuck::cast_slice(&med_view);
+
+                let cpu_tile = grid.get_or_create_tile(coord);
+                cpu_tile.pixels_mut().copy_from_slice(px_slice);
+                cpu_tile.medium_mut().copy_from_slice(med_slice);
+                cpu_tile.mark_clean();
+            }
+        }
+    }
+
+    /// Compatibility readback helper for single-layer tests (`LayerId(0)`).
+    pub fn readback_tiles(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        grid: &mut TileGrid,
+        coords: &[TileCoord],
+    ) {
+        self.readback_layer_tiles(device, queue, LayerId(0), grid, coords);
+    }
+
+    /// Renders the workspace background and all composited canvas tiles.
+    pub fn render_canvas<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
+        pass.set_pipeline(&self.bg_pipeline);
+        pass.set_bind_group(0, &self.canvas_bind_group, &[]);
+        pass.draw(0..3, 0..1);
+
+        if !self.composed_tiles.is_empty() {
+            pass.set_pipeline(&self.tile_pipeline);
+            pass.set_bind_group(0, &self.canvas_bind_group, &[]);
+            for gpu_tile in self.composed_tiles.values() {
+                pass.set_bind_group(1, &gpu_tile.tile_bind_group, &[]);
+                pass.set_bind_group(2, &gpu_tile.push_bind_group, &[]);
+                pass.draw(0..6, 0..1);
+            }
+        }
+    }
+}
+
+fn bgl_buffer(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+    ty: wgpu::BufferBindingType,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Buffer {
+            ty,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn collect_doc_tile_coords(layers: &[Layer], out: &mut HashSet<TileCoord>) {
+    for layer in layers {
+        if !layer.visible {
+            continue;
+        }
+        match &layer.kind {
+            LayerKind::Raster(grid) => {
+                for &coord in grid.tiles().keys() {
+                    out.insert(coord);
+                }
+            }
+            LayerKind::Group { children } => collect_doc_tile_coords(children, out),
+            LayerKind::Adjustment(_) => {}
+        }
+    }
+}
+
+fn collect_onion_tile_coords(
+    layers: &[Layer],
+    onion_ids: &HashSet<LayerId>,
+    out: &mut HashSet<TileCoord>,
+) {
+    for layer in layers {
+        match &layer.kind {
+            LayerKind::Raster(grid) if onion_ids.contains(&layer.id) => {
+                for &coord in grid.tiles().keys() {
+                    out.insert(coord);
+                }
+            }
+            LayerKind::Group { children } => collect_onion_tile_coords(children, onion_ids, out),
+            _ => {}
+        }
+    }
+}
+
+fn blend_mode_index(mode: BlendMode) -> u32 {
+    match mode {
+        BlendMode::Normal => 0,
+        BlendMode::Multiply => 1,
+        BlendMode::Screen => 2,
+        BlendMode::Overlay => 3,
+        BlendMode::Darken => 4,
+        BlendMode::Lighten => 5,
+        BlendMode::ColorDodge => 6,
+        BlendMode::ColorBurn => 7,
+        BlendMode::LinearDodge => 8,
+        BlendMode::LinearBurn => 9,
+        BlendMode::SoftLight => 10,
+        BlendMode::HardLight => 11,
+        BlendMode::LinearLight => 12,
+        BlendMode::Difference => 13,
+        BlendMode::Exclusion => 14,
+        BlendMode::Hue => 15,
+        BlendMode::Saturation => 16,
+        BlendMode::Color => 17,
+        BlendMode::Luminosity => 18,
+    }
+}
+
+fn adjustment_to_params(corr: &ValueCorrection, opacity: f32) -> Option<CompositeParams> {
+    let op = opacity.clamp(0.0, 1.0);
+    match corr {
+        ValueCorrection::BrightnessContrast {
+            brightness,
+            contrast,
+        } => Some(CompositeParams {
+            blend_mode: 0,
+            opacity: op,
+            flags: 4,
+            adj_kind: 0,
+            adj_p0: [*brightness, *contrast, 0.0, 0.0],
+            adj_p1: [0.0; 4],
+        }),
+        ValueCorrection::Levels {
+            in_black,
+            gamma,
+            in_white,
+            out_black,
+            out_white,
+        } => Some(CompositeParams {
+            blend_mode: 0,
+            opacity: op,
+            flags: 4,
+            adj_kind: 1,
+            adj_p0: [*in_black, *gamma, *in_white, *out_black],
+            adj_p1: [*out_white, 0.0, 0.0, 0.0],
+        }),
+        ValueCorrection::GrayscaleValueMap => Some(CompositeParams {
+            blend_mode: 0,
+            opacity: op,
+            flags: 4,
+            adj_kind: 2,
+            adj_p0: [0.0; 4],
+            adj_p1: [0.0; 4],
+        }),
+        _ => None,
+    }
+}
+
+/// Computes the unique [`TileCoord`]s overlapped by `dabs`.
+#[must_use]
+pub fn tiles_touched_by_dabs(dabs: &[BrushDabGpu]) -> Vec<TileCoord> {
+    let mut set = HashSet::new();
+    let ts = TILE_SIZE as i32;
+    for dab in dabs {
+        if dab.radius <= 0.0 {
+            continue;
+        }
+        let min_x = (dab.pos[0] - dab.radius).floor() as i32;
+        let max_x = (dab.pos[0] + dab.radius).ceil() as i32;
+        let min_y = (dab.pos[1] - dab.radius).floor() as i32;
+        let max_y = (dab.pos[1] + dab.radius).ceil() as i32;
+
+        let tmin_x = min_x.div_euclid(ts);
+        let tmax_x = max_x.div_euclid(ts);
+        let tmin_y = min_y.div_euclid(ts);
+        let tmax_y = max_y.div_euclid(ts);
+
+        for ty in tmin_y..=tmax_y {
+            for tx in tmin_x..=tmax_x {
+                set.insert(TileCoord { x: tx, y: ty });
+            }
+        }
+    }
+    set.into_iter().collect()
+}
+
+fn create_default_grain_buffer(device: &wgpu::Device) -> (wgpu::Buffer, u32, u32) {
+    let w = 32u32;
+    let h = 32u32;
+    let mut data = Vec::with_capacity((w * h) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let mut v = ((x.wrapping_mul(374_761_393)) ^ (y.wrapping_mul(668_265_263)))
+                .wrapping_mul(1_274_126_177);
+            v ^= v >> 16;
+            let noise = (v & 0xFF) as f32 / 255.0;
+            let wave = (x as f32 * 0.39).sin() * (y as f32 * 0.39).cos() * 0.15 + 0.5;
+            data.push((noise * 0.65 + wave * 0.35).clamp(0.0, 1.0));
+        }
+    }
+    let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("default_coldpress_grain"),
+        contents: bytemuck::cast_slice(&data),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+    (buf, w, h)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    pub(crate) fn create_headless_gpu()
+    -> Option<(std::sync::MutexGuard<'static, ()>, wgpu::Device, wgpu::Queue)> {
+        let guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+            apply_limit_buckets: false,
+        }))
+        .ok()?;
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
+        Some((guard, device, queue))
+    }
+
+    #[test]
+    fn gpu_uniform_layouts_match_wgsl() {
+        assert_eq!(std::mem::size_of::<DabBatchParams>(), 48);
+        assert_eq!(std::mem::size_of::<CompositeParams>(), 48);
+        assert_eq!(std::mem::size_of::<CanvasUniforms>(), 48);
+        assert_eq!(std::mem::size_of::<TilePush>(), 16);
+    }
+
+    #[test]
+    fn tiles_touched_spans_negative_and_boundary_tiles() {
+        let dab = BrushDabGpu {
+            pos: [0.0, 0.0],
+            radius: 10.0,
+            hardness: 0.8,
+            color: [1.0, 0.0, 0.0, 1.0],
+            flow: 1.0,
+            wetness: 0.5,
+            impasto: 0.5,
+            pickup_mix: 0.5,
+        };
+        let mut coords = tiles_touched_by_dabs(&[dab]);
+        coords.sort_by_key(|c| (c.x, c.y));
+        assert_eq!(
+            coords,
+            vec![
+                TileCoord { x: -1, y: -1 },
+                TileCoord { x: -1, y: 0 },
+                TileCoord { x: 0, y: -1 },
+                TileCoord { x: 0, y: 0 },
+            ]
+        );
+    }
+
+    #[test]
+    fn headless_gpu_wet_mix_blue_and_yellow_yields_green() {
+        let Some((_gpu_guard, device, queue)) = create_headless_gpu() else {
+            return;
+        };
+
+        let mut pipe = PaintGpuPipeline::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            800,
+            600,
+            1024,
+            1024,
+        );
+        let mut grid = TileGrid::new();
+        let blue_dab = BrushDabGpu {
+            pos: [64.5, 64.5],
+            radius: 16.0,
+            hardness: 1.0,
+            color: [0.02, 0.08, 0.85, 1.0],
+            flow: 1.0,
+            wetness: 1.0,
+            impasto: 0.5,
+            pickup_mix: 0.8,
+        };
+        let yellow_dab = BrushDabGpu {
+            pos: [64.5, 64.5],
+            radius: 16.0,
+            hardness: 1.0,
+            color: [0.95, 0.85, 0.02, 1.0],
+            flow: 0.55,
+            wetness: 1.0,
+            impasto: 0.5,
+            pickup_mix: 0.8,
+        };
+
+        let touched = pipe.dispatch_dabs(&device, &queue, &mut grid, &[blue_dab]);
+        pipe.dispatch_dabs(&device, &queue, &mut grid, &[yellow_dab]);
+        pipe.readback_tiles(&device, &queue, &mut grid, &touched);
+
+        let tile = grid.get_tile(TileCoord { x: 0, y: 0 }).unwrap();
+        let px = tile.get_pixel(64, 64).unwrap();
+        let chroma = px[0].max(px[1]).max(px[2]) - px[0].min(px[1]).min(px[2]);
+        assert!(
+            px[1] > px[0] && px[1] > px[2] && px[1] > 0.25 && chroma > 0.15,
+            "expected vivid bright green (not grey): {px:?}, chroma={chroma}"
+        );
+    }
+
+    #[test]
+    fn headless_gpu_incremental_stroke_leaves_trail() {
+        let Some((_gpu_guard, device, queue)) = create_headless_gpu() else {
+            return;
+        };
+
+        let mut pipe = PaintGpuPipeline::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Bgra8Unorm,
+            800,
+            600,
+            1920,
+            1080,
+        );
+        let mut grid = TileGrid::new();
+        for x in [40.0f32, 90.0, 140.0] {
+            let dab = BrushDabGpu {
+                pos: [x, 80.0],
+                radius: 12.0,
+                hardness: 0.8,
+                color: [0.02, 0.08, 0.85, 1.0],
+                flow: 0.54,
+                wetness: 0.3,
+                impasto: 0.54,
+                pickup_mix: 0.3,
+            };
+            pipe.dispatch_dabs(&device, &queue, &mut grid, &[dab]);
+        }
+
+        pipe.readback_tiles(&device, &queue, &mut grid, &[TileCoord { x: 0, y: 0 }]);
+        let tile = grid.get_tile(TileCoord { x: 0, y: 0 }).unwrap();
+        for x in [40u32, 90, 140] {
+            let px = tile.get_pixel(x, 80).unwrap();
+            assert!(px[3] > 0.4, "expected dab at x={x} to persist, got {px:?}");
+        }
+    }
+
+    #[test]
+    fn headless_gpu_render_canvas_outputs_full_trail() {
+        let Some((_gpu_guard, device, queue)) = create_headless_gpu() else {
+            return;
+        };
+
+        let mut pipe = PaintGpuPipeline::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            256,
+            256,
+            256,
+            256,
+        );
+        pipe.update_uniforms(
+            &queue,
+            [256, 256],
+            Camera2D {
+                pan: [0.0, 0.0],
+                zoom: 1.0,
+                rotation_rad: 0.0,
+            },
+            [256, 256],
+            0.0,
+        );
+        let mut grid = TileGrid::new();
+        for x in [40.0f32, 100.0, 160.0] {
+            let dab = BrushDabGpu {
+                pos: [x, 128.0],
+                radius: 14.0,
+                hardness: 1.0,
+                color: [0.02, 0.08, 0.95, 1.0],
+                flow: 1.0,
+                wetness: 0.2,
+                impasto: 0.2,
+                pickup_mix: 0.2,
+            };
+            pipe.dispatch_dabs(&device, &queue, &mut grid, &[dab]);
+        }
+
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("offscreen_rt"),
+            size: wgpu::Extent3d {
+                width: 256,
+                height: 256,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rt_readback"),
+            size: 256 * 256 * 4,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("offscreen_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pipe.render_canvas(&mut pass);
+        }
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256 * 4),
+                    rows_per_image: Some(256),
+                },
+            },
+            wgpu::Extent3d {
+                width: 256,
+                height: 256,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        assert!(matches!(rx.recv(), Ok(Ok(()))));
+        let view = slice.get_mapped_range().unwrap();
+        for x in [40usize, 100, 160] {
+            let off = (128 * 256 + x) * 4;
+            let (r, g, b) = (view[off], view[off + 1], view[off + 2]);
+            assert!(b > r + 100 && b > g + 80, "x={x} rgb=({r},{g},{b})");
+        }
+    }
+
+    #[test]
+    fn headless_gpu_overlapping_yellow_dabs_do_not_turn_gray() {
+        let Some((_gpu_guard, device, queue)) = create_headless_gpu() else {
+            return;
+        };
+
+        let mut pipe = PaintGpuPipeline::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Bgra8Unorm,
+            800,
+            600,
+            1920,
+            1080,
+        );
+        let mut grid = TileGrid::new();
+        let yellow = paint_pigment::LinearRgba::from_srgb_u8(244, 212, 28, 255);
+        for step in 0..25 {
+            let dab = BrushDabGpu {
+                pos: [50.0 + step as f32 * 4.5, 100.0],
+                radius: 18.0,
+                hardness: 0.8,
+                color: [yellow.r, yellow.g, yellow.b, 1.0],
+                flow: 0.85,
+                wetness: 0.3,
+                impasto: 0.85,
+                pickup_mix: 0.3,
+            };
+            pipe.dispatch_dabs(&device, &queue, &mut grid, &[dab]);
+        }
+        pipe.readback_tiles(&device, &queue, &mut grid, &[TileCoord { x: 0, y: 0 }]);
+        let tile = grid.get_tile(TileCoord { x: 0, y: 0 }).unwrap();
+        let px = tile.get_pixel(100, 100).unwrap();
+        assert!(px[0] > 0.75 && px[1] > 0.55 && px[2] < 0.05, "{px:?}");
+    }
+
+    #[test]
+    fn headless_gpu_pickup_mix_controls_wet_surface_blending() {
+        let Some((_gpu_guard, device, queue)) = create_headless_gpu() else {
+            return;
+        };
+
+        let mut pipe = PaintGpuPipeline::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Bgra8Unorm,
+            800,
+            600,
+            1024,
+            1024,
+        );
+        let mut grid = TileGrid::new();
+        let blue = [0.02, 0.08, 0.85, 1.0];
+        let yellow = [0.95, 0.85, 0.02, 1.0];
+
+        for x in [40.5, 120.5, 200.5] {
+            pipe.dispatch_dabs(
+                &device,
+                &queue,
+                &mut grid,
+                &[BrushDabGpu {
+                    pos: [x, 60.5],
+                    radius: 14.0,
+                    hardness: 1.0,
+                    color: blue,
+                    flow: 1.0,
+                    wetness: 1.0,
+                    impasto: 0.5,
+                    pickup_mix: 0.0,
+                }],
+            );
+        }
+
+        pipe.dispatch_dabs(
+            &device,
+            &queue,
+            &mut grid,
+            &[
+                BrushDabGpu {
+                    pos: [40.5, 60.5],
+                    radius: 14.0,
+                    hardness: 1.0,
+                    color: yellow,
+                    flow: 0.5,
+                    wetness: 1.0,
+                    impasto: 0.5,
+                    pickup_mix: 0.0,
+                },
+                BrushDabGpu {
+                    pos: [120.5, 60.5],
+                    radius: 14.0,
+                    hardness: 1.0,
+                    color: yellow,
+                    flow: 0.5,
+                    wetness: 1.0,
+                    impasto: 0.5,
+                    pickup_mix: 0.5,
+                },
+                BrushDabGpu {
+                    pos: [200.5, 60.5],
+                    radius: 14.0,
+                    hardness: 1.0,
+                    color: yellow,
+                    flow: 0.5,
+                    wetness: 1.0,
+                    impasto: 0.5,
+                    pickup_mix: 1.0,
+                },
+            ],
+        );
+        pipe.readback_tiles(&device, &queue, &mut grid, &[TileCoord { x: 0, y: 0 }]);
+        let tile = grid.get_tile(TileCoord { x: 0, y: 0 }).unwrap();
+        let no_pickup = tile.get_pixel(40, 60).unwrap();
+        let mid_pickup = tile.get_pixel(120, 60).unwrap();
+        let full_pickup = tile.get_pixel(200, 60).unwrap();
+        assert!(
+            mid_pickup[2] > no_pickup[2] && full_pickup[2] > mid_pickup[2] + 0.05,
+            "no={no_pickup:?} mid={mid_pickup:?} full={full_pickup:?}"
+        );
+    }
+
+    #[test]
+    fn headless_gpu_multi_layer_multiply_and_clipping_mask_compose() {
+        let Some((_gpu_guard, device, queue)) = create_headless_gpu() else {
+            return;
+        };
+
+        let mut doc = Document::new(256, 256).unwrap();
+        let _base_id = doc.active_layer;
+        if let Some(grid) = doc.active_raster_mut() {
+            grid.set_pixel(10, 10, [1.0, 1.0, 1.0, 1.0]);
+        }
+        let clip_id = doc.add_raster_layer("Multiply Clip");
+        if let Some(layer) = doc.find_layer_mut(clip_id) {
+            layer.blend_mode = BlendMode::Multiply;
+            layer.clipping_mask = true;
+            if let LayerKind::Raster(grid) = &mut layer.kind {
+                grid.set_pixel(10, 10, [0.5, 0.25, 0.25, 1.0]);
+                grid.set_pixel(20, 20, [0.5, 0.25, 0.25, 1.0]);
+            }
+        }
+
+        let mut pipe = PaintGpuPipeline::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            256,
+            256,
+            256,
+            256,
+        );
+        pipe.recomposite_document(&device, &queue, &mut doc, None);
+        let composed = pipe.composed_tiles.get(&TileCoord { x: 0, y: 0 }).unwrap();
+
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("comp_readback"),
+            size: TILE_BUFFER_BYTES,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        encoder.copy_buffer_to_buffer(&composed.pixel_buf, 0, &staging, 0, TILE_BUFFER_BYTES);
+        queue.submit([encoder.finish()]);
+
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        assert!(matches!(rx.recv(), Ok(Ok(()))));
+        let view = slice.get_mapped_range().unwrap();
+        let px_slice: &[[f32; 4]] = bytemuck::cast_slice(&view);
+        let at_10 = px_slice[10 * 256 + 10];
+        let at_20 = px_slice[20 * 256 + 20];
+        assert!((at_10[0] - 0.5).abs() < 1e-4 && (at_10[1] - 0.25).abs() < 1e-4);
+        assert_eq!(at_20[3], 0.0, "clipped pixel outside base must stay transparent");
+    }
+
+    #[test]
+    fn headless_gpu_tip_bitmap_and_roundness_shape_dab() {
+        let Some((_gpu_guard, device, queue)) = create_headless_gpu() else {
+            return;
+        };
+
+        let mut pipe = PaintGpuPipeline::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Bgra8Unorm,
+            256,
+            256,
+            256,
+            256,
+        );
+        // 3x3 tip bitmap: center texel is transparent (0.0), corners/edges opaque (1.0).
+        let tip = brush_io::TipBitmap::new(
+            3,
+            3,
+            vec![
+                1.0, 1.0, 1.0,
+                1.0, 0.0, 1.0,
+                1.0, 1.0, 1.0,
+            ],
+        )
+        .unwrap();
+        pipe.set_brush_tip(&device, Some(&tip));
+
+        let mut grid = TileGrid::new();
+        let dab = BrushDabGpu {
+            pos: [64.5, 64.5],
+            radius: 12.0,
+            hardness: 1.0,
+            color: [0.9, 0.2, 0.1, 1.0],
+            flow: 1.0,
+            wetness: 0.2,
+            impasto: 0.4,
+            pickup_mix: 0.0,
+        };
+        let touched = pipe.dispatch_dabs_on_layer_with_shape(
+            &device,
+            &queue,
+            &mut grid,
+            LayerId(0),
+            false,
+            0.0,
+            1.0,
+            &[dab],
+        );
+        pipe.readback_tiles(&device, &queue, &mut grid, &touched);
+        let tile = grid.get_tile(TileCoord { x: 0, y: 0 }).unwrap();
+        let center = tile.get_pixel(64, 64).unwrap();
+        let ring = tile.get_pixel(74, 64).unwrap();
+        assert!(center[3] < 0.05, "center cutout expected transparent, got {center:?}");
+        assert!(ring[3] > 0.7, "outer tip ring expected opaque, got {ring:?}");
+
+        // Now verify roundness squashes Y extent when set to 0.25 (at a fresh center).
+        let mut grid2 = TileGrid::new();
+        pipe.clear_gpu_tiles();
+        pipe.set_brush_tip(&device, None);
+        let oval_dab = BrushDabGpu {
+            pos: [64.5, 64.5],
+            ..dab
+        };
+        let touched2 = pipe.dispatch_dabs_on_layer_with_shape(
+            &device,
+            &queue,
+            &mut grid2,
+            LayerId(0),
+            false,
+            0.0,
+            0.25,
+            &[oval_dab],
+        );
+        pipe.readback_tiles(&device, &queue, &mut grid2, &touched2);
+        let tile2 = grid2.get_tile(TileCoord { x: 0, y: 0 }).unwrap();
+        let along_x = tile2.get_pixel(72, 64).unwrap();
+        let along_y = tile2.get_pixel(64, 72).unwrap();
+        assert!(along_x[3] > 0.8, "oval x axis should stay painted: {along_x:?}");
+        assert!(along_y[3] < 0.01, "oval y axis should clip: {along_y:?}");
+    }
+
+    #[test]
+    fn headless_gpu_onion_skin_tints_adjacent_frame() {
+        let Some((_gpu_guard, device, queue)) = create_headless_gpu() else {
+            return;
+        };
+
+        let mut doc = Document::new(256, 256).unwrap();
+        let f1 = doc.active_layer;
+        if let Some(grid) = doc.active_raster_mut() {
+            grid.set_pixel(12, 12, [1.0, 1.0, 1.0, 1.0]);
+        }
+        if let Some(layer) = doc.find_layer_mut(f1) {
+            layer.visible = false;
+        }
+        let f2 = doc.add_raster_layer("Frame 2");
+        if let Some(LayerKind::Raster(g)) = doc.find_layer_mut(f2).map(|l| &mut l.kind) {
+            g.set_pixel(30, 12, [0.9, 0.9, 0.2, 1.0]);
+        }
+
+        let onion_slice = anim_timeline::OnionSlice {
+            frame: 0,
+            offset: -1,
+            opacity: 0.5,
+            tint: paint_pigment::LinearRgba {
+                r: 0.1,
+                g: 0.6,
+                b: 1.0,
+                a: 1.0,
+            },
+            tint_strength: 1.0,
+            layer_ids: vec![f1],
+        };
+
+        let mut pipe = PaintGpuPipeline::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            256,
+            256,
+            256,
+            256,
+        );
+        pipe.recomposite_document_with_onion(&device, &queue, &mut doc, None, std::slice::from_ref(&onion_slice), true);
+        let composed = pipe.composed_tiles.get(&TileCoord { x: 0, y: 0 }).unwrap();
+
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("onion_readback"),
+            size: TILE_BUFFER_BYTES,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        encoder.copy_buffer_to_buffer(&composed.pixel_buf, 0, &staging, 0, TILE_BUFFER_BYTES);
+        queue.submit([encoder.finish()]);
+
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        assert!(matches!(rx.recv(), Ok(Ok(()))));
+        let view = slice.get_mapped_range().unwrap();
+        let px_slice: &[[f32; 4]] = bytemuck::cast_slice(&view);
+        let ghost_px = px_slice[12 * 256 + 12];
+        let active_px = px_slice[12 * 256 + 30];
+        assert!(ghost_px[2] > ghost_px[0] + 0.5 && (ghost_px[3] - 0.5).abs() < 0.05, "{ghost_px:?}");
+        assert!(active_px[0] > 0.8 && active_px[3] > 0.95, "{active_px:?}");
+
+        // Verify onion ghost still renders even when active layer has zero tiles yet.
+        let mut empty_active_doc = Document::new(256, 256).unwrap();
+        let e1 = empty_active_doc.active_layer;
+        if let Some(grid) = empty_active_doc.active_raster_mut() {
+            grid.set_pixel(12, 12, [1.0, 1.0, 1.0, 1.0]);
+        }
+        if let Some(layer) = empty_active_doc.find_layer_mut(e1) {
+            layer.visible = false;
+        }
+        let _e2 = empty_active_doc.add_raster_layer("Empty Frame 2");
+        let empty_slice = anim_timeline::OnionSlice {
+            layer_ids: vec![e1],
+            ..onion_slice
+        };
+        pipe.clear_gpu_tiles();
+        pipe.recomposite_document_with_onion(
+            &device,
+            &queue,
+            &mut empty_active_doc,
+            None,
+            &[empty_slice],
+            true,
+        );
+        assert!(pipe.composed_tiles.contains_key(&TileCoord { x: 0, y: 0 }));
+    }
+
+    #[test]
+    fn headless_gpu_grain_texture_modulates_dab() {
+        let Some((_gpu_guard, device, queue)) = create_headless_gpu() else {
+            return;
+        };
+
+        let mut pipe = PaintGpuPipeline::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Bgra8Unorm,
+            256,
+            256,
+            256,
+            256,
+        );
+        // High-contrast 2x2 checkerboard grain: (0,0)=0.0, (1,0)=1.0, (0,1)=1.0, (1,1)=0.0
+        let grain = brush_io::TipBitmap::new(2, 2, vec![0.0, 1.0, 1.0, 0.0]).unwrap();
+        pipe.set_brush_grain(&device, Some(&grain));
+
+        let mut grid = TileGrid::new();
+        let dab = BrushDabGpu {
+            pos: [64.5, 64.5],
+            radius: 16.0,
+            hardness: 1.0,
+            color: [0.9, 0.1, 0.1, 1.0],
+            flow: 1.0,
+            wetness: 0.1,
+            impasto: 0.2,
+            pickup_mix: 0.0,
+        };
+        let opts = DabRenderOptions {
+            grain_depth: 1.0,
+            grain_scale: 1.0, // maps 1 texel = 1px at native texture size
+            grain_contrast: 2.0,
+            ..Default::default()
+        };
+        let touched = pipe.dispatch_dabs_on_layer_full(
+            &device,
+            &queue,
+            &mut grid,
+            LayerId(0),
+            opts,
+            &[[0.0, 1.0, 0.0, 0.0]],
+            &[dab],
+        );
+        pipe.readback_tiles(&device, &queue, &mut grid, &touched);
+        let tile = grid.get_tile(TileCoord { x: 0, y: 0 }).unwrap();
+        let p00 = tile.get_pixel(64, 64).unwrap();
+        let p10 = tile.get_pixel(65, 64).unwrap();
+        assert!((p00[3] - p10[3]).abs() > 0.2, "grain should modulate texels: {p00:?} vs {p10:?}");
+    }
+
+    #[test]
+    fn headless_gpu_wet_mix_red_and_blue_yields_vivid_purple() {
+        let Some((_gpu_guard, device, queue)) = create_headless_gpu() else {
+            return;
+        };
+
+        let mut pipe = PaintGpuPipeline::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            800,
+            600,
+            1024,
+            1024,
+        );
+        let mut grid = TileGrid::new();
+        let red_dab = BrushDabGpu {
+            pos: [64.5, 64.5],
+            radius: 16.0,
+            hardness: 1.0,
+            color: [0.80, 0.03, 0.03, 1.0],
+            flow: 1.0,
+            wetness: 1.0,
+            impasto: 0.4,
+            pickup_mix: 0.7,
+        };
+        let blue_dab = BrushDabGpu {
+            pos: [64.5, 64.5],
+            radius: 16.0,
+            hardness: 1.0,
+            color: [0.02, 0.08, 0.85, 1.0],
+            flow: 0.5,
+            wetness: 1.0,
+            impasto: 0.4,
+            pickup_mix: 0.7,
+        };
+
+        let touched = pipe.dispatch_dabs(&device, &queue, &mut grid, &[red_dab]);
+        pipe.dispatch_dabs(&device, &queue, &mut grid, &[blue_dab]);
+        pipe.readback_tiles(&device, &queue, &mut grid, &touched);
+
+        let tile = grid.get_tile(TileCoord { x: 0, y: 0 }).unwrap();
+        let px = tile.get_pixel(64, 64).unwrap();
+        let chroma = px[0].max(px[1]).max(px[2]) - px[0].min(px[1]).min(px[2]);
+        assert!(
+            px[0] > px[1] && px[2] > px[1] && chroma > 0.15,
+            "expected vivid purple (not dark teal/grey): {px:?}, chroma={chroma}"
+        );
+    }
+
+    #[test]
+    fn headless_gpu_coral_and_sky_blue_over_transparent_stay_vivid() {
+        let Some((_gpu_guard, device, queue)) = create_headless_gpu() else {
+            return;
+        };
+
+        let mut pipe = PaintGpuPipeline::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            800,
+            600,
+            1024,
+            1024,
+        );
+        let mut grid = TileGrid::new();
+        // Also seed a near-transparent black fringe pixel at (64, 64) to verify dst.a<=0.01 guard.
+        grid.set_pixel(64, 64, [0.0, 0.0, 0.0, 0.005]);
+
+        let coral_dab = BrushDabGpu {
+            pos: [64.5, 64.5],
+            radius: 16.0,
+            hardness: 0.7,
+            color: [1.0, 0.16, 0.14, 0.9],
+            flow: 0.5,
+            wetness: 0.8,
+            impasto: 0.3,
+            pickup_mix: 0.6,
+        };
+        let sky_dab = BrushDabGpu {
+            pos: [64.5, 64.5],
+            radius: 16.0,
+            hardness: 0.7,
+            color: [0.04, 0.48, 1.0, 0.75],
+            flow: 0.65,
+            wetness: 0.8,
+            impasto: 0.3,
+            pickup_mix: 0.6,
+        };
+
+        let touched = pipe.dispatch_dabs(&device, &queue, &mut grid, &[coral_dab]);
+        pipe.dispatch_dabs(&device, &queue, &mut grid, &[sky_dab]);
+        pipe.readback_tiles(&device, &queue, &mut grid, &touched);
+
+        let tile = grid.get_tile(TileCoord { x: 0, y: 0 }).unwrap();
+        let px = tile.get_pixel(64, 64).unwrap();
+        let luma = 0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2];
+        assert!(luma > 0.25, "coral+sky mix collapsed dark grey: {px:?}");
+    }
+
+    #[test]
+    fn headless_gpu_external_onion_frames_do_not_collide_with_layer_ids() {
+        let Some((_gpu_guard, device, queue)) = create_headless_gpu() else {
+            return;
+        };
+        let mut pipe = PaintGpuPipeline::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            512,
+            512,
+            256,
+            256,
+        );
+        let mut frame0 = Document::new(256, 256).unwrap();
+        let mut frame1 = Document::new(256, 256).unwrap();
+        // Both frames allocate LayerId(1), with distinct content at pixel (16, 16).
+        if let Some(LayerKind::Raster(g)) = frame0.find_layer_mut(frame0.active_layer).map(|l| &mut l.kind) {
+            g.set_pixel(16, 16, [0.9, 0.1, 0.1, 1.0]);
+        }
+        if let Some(LayerKind::Raster(g)) = frame1.find_layer_mut(frame1.active_layer).map(|l| &mut l.kind) {
+            g.set_pixel(16, 16, [0.1, 0.2, 0.9, 1.0]);
+        }
+        let ghost_ids = pipe.sync_external_onion_layers(&device, &queue, 0, &mut frame0.layers);
+        assert_eq!(ghost_ids.len(), 1);
+        assert_ne!(ghost_ids[0], frame1.active_layer);
+
+        let slice = anim_timeline::OnionSlice {
+            frame: 0,
+            offset: -1,
+            layer_ids: ghost_ids,
+            opacity: 0.5,
+            tint: paint_pigment::LinearRgba {
+                r: 0.9,
+                g: 0.1,
+                b: 0.1,
+                a: 1.0,
+            },
+            tint_strength: 0.35,
+        };
+        pipe.recomposite_document_with_onion(&device, &queue, &mut frame1, None, &[slice], true);
+        // Active document's LayerId(1) remains intact in CPU grid and distinct GPU key.
+        let tile = frame1
+            .find_layer(frame1.active_layer)
+            .and_then(|l| match &l.kind {
+                LayerKind::Raster(g) => g.get_tile(TileCoord { x: 0, y: 0 }),
+                _ => None,
+            })
+            .unwrap();
+        let px = tile.get_pixel(16, 16).unwrap();
+        assert!((px[2] - 0.9).abs() < 1e-4);
+    }
+
+    #[test]
+    fn headless_gpu_undo_of_newly_created_tile_clears_composed_gpu_buffer() {
+        let Some((_gpu_guard, device, queue)) = create_headless_gpu() else {
+            return;
+        };
+        let mut pipe = PaintGpuPipeline::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            512,
+            512,
+            256,
+            256,
+        );
+        let mut doc = Document::new(256, 256).unwrap();
+        let coord = TileCoord { x: 0, y: 0 };
+        let layer_id = doc.active_layer;
+
+        // Paint on previously empty tile, then recomposite.
+        if let Some(grid) = doc.active_raster_mut() {
+            grid.set_pixel(12, 12, [0.9, 0.2, 0.1, 1.0]);
+        }
+        pipe.recomposite_document(&device, &queue, &mut doc, Some(&[coord]));
+        assert!(pipe.layer_tiles.contains_key(&(layer_id, coord)));
+
+        // Undo removes the tile from CPU `TileGrid` (`before == None`).
+        if let Some(grid) = doc.active_raster_mut() {
+            grid.tiles_mut().remove(&coord);
+        }
+        pipe.recomposite_document(&device, &queue, &mut doc, Some(&[coord]));
+        assert!(!pipe.layer_tiles.contains_key(&(layer_id, coord)));
+
+        // Verify composed GPU pixel buffer at (12, 12) was cleared back to 0 alpha.
+        let composed = pipe.composed_tiles.get(&coord).unwrap();
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("undo_test_readback"),
+            size: TILE_BUFFER_BYTES,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("undo_test_readback_enc"),
+        });
+        encoder.copy_buffer_to_buffer(&composed.pixel_buf, 0, &staging, 0, TILE_BUFFER_BYTES);
+        queue.submit([encoder.finish()]);
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let view = slice.get_mapped_range().unwrap();
+        let floats: &[[f32; 4]] = bytemuck::cast_slice(&view);
+        let px = floats[(12 * TILE_SIZE + 12) as usize];
+        assert!(px[3] <= 1e-5, "expected cleared alpha after undo, got {px:?}");
+    }
+}

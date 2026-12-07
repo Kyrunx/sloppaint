@@ -1,4 +1,12 @@
-//! Placeholder crate for the `layer_psd` component of the painting application.
-//!
-//! The public API surface is intentionally empty in Phase 0; later phases
-//! will populate this crate.
+//! Document layer stack, blend modes, value/color correction adjustments,
+//! and pure-Rust `.psd` import/export.
+
+pub mod adjustments;
+pub mod blend;
+pub mod document;
+pub mod psd;
+
+pub use adjustments::{ValueCorrection, apply_correction, apply_correction_to_grid};
+pub use blend::{BlendMode, blend_pixel};
+pub use document::{Document, Layer, LayerError, LayerId, LayerKind};
+pub use psd::{PsdError, export_psd, import_psd};

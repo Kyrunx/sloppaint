@@ -1,25 +1,39 @@
-//! Cross-platform application shell: winit event loop hosting the wgpu
-//! checkerboard renderer (Phase 0 smoke test).
+//! Cross-platform application shell: `winit` event loop + `wgpu` wet-paint
+//! renderer + `egui` UI overlay.
 //!
-//! Desktop entry point: [`run_desktop`]. Mobile (Android/iOS) entry points
-//! are typed stubs until Phase 1 (see [`mobile_stubs`]).
+//! Desktop entry point: [`run_desktop`].
+//! Mobile entry points: [`mobile_stubs::android_main`] (Android) and
+//! [`mobile_stubs::run_ios`] (iOS).
 
 pub mod mobile_stubs;
+pub mod native_dialog;
+pub mod paint_gpu;
+pub mod profiling;
+pub mod ref_3d_gpu;
 pub mod renderer;
+pub mod ui;
 
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Instant;
+
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, WindowEvent};
+use winit::event::{
+    ElementState, Force, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
+};
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
+use crate::mobile_stubs::{
+    GestureOutput, TouchGestureRecognizer, normalize_touch_force,
+};
 use crate::renderer::Renderer;
 
 /// Typed errors for the application shell.
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
-    /// Window creation failed (platform denied the request, etc.).
+    /// Window creation failed.
     #[error("failed to create window: {0}")]
     Window(#[from] winit::error::OsError),
 
@@ -31,11 +45,11 @@ pub enum AppError {
     #[error("failed to create GPU surface: {0}")]
     Surface(#[from] wgpu::CreateSurfaceError),
 
-    /// No GPU adapter compatible with the surface was found.
+    /// No compatible GPU adapter was found.
     #[error("no compatible GPU adapter found")]
     NoAdapter,
 
-    /// Device creation failed (requested features/limits unsupported, etc.).
+    /// Device creation failed.
     #[error("failed to request GPU device: {0}")]
     Device(#[from] wgpu::RequestDeviceError),
 
@@ -43,7 +57,7 @@ pub enum AppError {
     #[error("surface has no usable texture format")]
     NoSurfaceFormat,
 
-    /// The GPU surface was lost (device reset, etc.); the app should exit.
+    /// The GPU surface was lost.
     #[error("GPU surface was lost")]
     SurfaceLost,
 
@@ -51,42 +65,103 @@ pub enum AppError {
     #[error("GPU surface failed validation")]
     SurfaceValidation,
 
-    /// Mobile platforms are stubbed out until Phase 1.
-    #[error("mobile platforms are stubbed out until Phase 1")]
+    /// Requested mobile entrypoint is only active on that mobile OS target.
+    #[error("mobile entrypoint unavailable on this host OS")]
     MobileUnsupported,
 }
 
-/// Desktop entry point: runs the winit event loop until the window is
-/// closed (or Escape is pressed).
+/// Desktop entry point: runs the winit event loop until closed.
 ///
 /// # Errors
 ///
-/// Returns [`AppError::EventLoop`] if the event loop cannot be created or
-/// fails, and [`AppError::Window`] if window creation fails. Renderer init
-/// failures are logged and terminate the loop rather than being propagated.
+/// Returns [`AppError::EventLoop`] if event loop creation or execution fails.
 pub fn run_desktop() -> Result<(), AppError> {
     let event_loop = winit::event_loop::EventLoop::new()?;
-    let mut app = App::default();
+    let mut app = App::new();
     event_loop.run_app(&mut app)?;
     Ok(())
 }
 
-/// winit application state. The window is kept in an `Arc` so the wgpu
-/// surface can own a reference to it (the surface target keeps the window
-/// alive for as long as the surface exists).
-#[derive(Default)]
-struct App {
-    window: Option<Arc<Window>>,
+/// Shared cross-platform `winit` application handler used by desktop, Android, and iOS.
+pub(crate) struct App {
+    // Drop GPU/egui state before the backing Window handle on shutdown.
     renderer: Option<Renderer>,
+    egui_state: Option<egui_winit::State>,
+    window: Option<Arc<Window>>,
+    start_time: Instant,
+    pointer_pos: [f32; 2],
+    painting: bool,
+    panning: bool,
+    space_held: bool,
+    suspended: bool,
+    modifiers: winit::keyboard::ModifiersState,
+    gesture: TouchGestureRecognizer,
+    ui_touch_ids: HashSet<u64>,
+}
+
+impl Default for App {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl App {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            window: None,
+            renderer: None,
+            egui_state: None,
+            start_time: Instant::now(),
+            pointer_pos: [0.0, 0.0],
+            painting: false,
+            panning: false,
+            space_held: false,
+            suspended: false,
+            modifiers: winit::keyboard::ModifiersState::empty(),
+            gesture: TouchGestureRecognizer::default(),
+            ui_touch_ids: HashSet::new(),
+        }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        self.start_time.elapsed().as_millis() as u64
+    }
+
+    fn recover_window_surface(&mut self, window: &Arc<Window>) {
+        let Some(renderer) = &mut self.renderer else {
+            return;
+        };
+        if let Err(err) = renderer.recreate_surface(Arc::clone(window)) {
+            log::warn!("surface recreation failed ({err}); rebuilding GPU pipelines");
+            if let Err(rebuild_err) = renderer.rebuild_gpu_for_window(Arc::clone(window)) {
+                log::error!("GPU recovery failed: {rebuild_err}");
+                return;
+            }
+            let egui_ctx = egui::Context::default();
+            self.egui_state = Some(egui_winit::State::new(
+                egui_ctx,
+                egui::ViewportId::ROOT,
+                window,
+                Some(window.scale_factor() as f32),
+                None,
+                None,
+            ));
+        }
+        window.request_redraw();
+    }
 }
 
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
+        self.suspended = false;
+        if let Some(window) = self.window.clone() {
+            // Mobile & desktop wake/resume: recreate swapchain surface (or rebuild GPU if device lost).
+            self.recover_window_surface(&window);
             return;
         }
 
-        let attributes = Window::default_attributes().with_title("Paint Program — Checkerboard");
+        let attributes = Window::default_attributes().with_title("sloppaint");
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
             Err(err) => {
@@ -96,15 +171,59 @@ impl ApplicationHandler for App {
             }
         };
 
+        let egui_ctx = egui::Context::default();
+        let egui_state = egui_winit::State::new(
+            egui_ctx,
+            egui::ViewportId::ROOT,
+            &window,
+            Some(window.scale_factor() as f32),
+            None,
+            None,
+        );
+
         match Renderer::new(Arc::clone(&window)) {
             Ok(renderer) => {
                 window.request_redraw();
                 self.renderer = Some(renderer);
+                self.egui_state = Some(egui_state);
                 self.window = Some(window);
             }
             Err(err) => {
                 log::error!("renderer initialization failed: {err}");
                 event_loop.exit();
+            }
+        }
+    }
+
+    fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        self.suspended = true;
+        self.painting = false;
+        self.panning = false;
+        self.space_held = false;
+        self.gesture.reset();
+        self.ui_touch_ids.clear();
+        if let Some(renderer) = &mut self.renderer {
+            renderer.cancel_or_end_active_input();
+            renderer.save_background_session();
+            renderer.suspend_surface();
+        }
+        event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
+    }
+
+    fn memory_warning(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(renderer) = &mut self.renderer {
+            renderer.save_background_session();
+        }
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(renderer) = &mut self.renderer {
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            renderer.save_background_session();
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                let _ = renderer.flush_autosave_if_dirty();
+                renderer.clear_session_restore_flag();
             }
         }
     }
@@ -115,37 +234,444 @@ impl ApplicationHandler for App {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        let is_pointer_release = matches!(
+            event,
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                ..
+            } | WindowEvent::Touch(winit::event::Touch {
+                phase: TouchPhase::Ended | TouchPhase::Cancelled,
+                ..
+            })
+        );
+        let is_pointer_press_or_wheel = matches!(
+            event,
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                ..
+            } | WindowEvent::MouseWheel { .. }
+                | WindowEvent::Touch(winit::event::Touch {
+                    phase: TouchPhase::Started,
+                    ..
+                })
+        );
+        let active_canvas_drag = self.painting || self.panning || self.gesture.is_dragging();
+        let never_swallow = matches!(
+            event,
+            WindowEvent::RedrawRequested
+                | WindowEvent::Resized(_)
+                | WindowEvent::DroppedFile(_)
+                | WindowEvent::HoveredFile(_)
+                | WindowEvent::HoveredFileCancelled
+        );
+        let modal_open = self.renderer.as_ref().is_some_and(Renderer::is_modal_open);
+        let is_modal_blocked_input = modal_open
+            && matches!(
+                event,
+                WindowEvent::MouseInput { .. }
+                    | WindowEvent::CursorMoved { .. }
+                    | WindowEvent::MouseWheel { .. }
+                    | WindowEvent::Touch(_)
+            );
+
+        if should_forward_to_egui(active_canvas_drag, is_pointer_release)
+            && let (Some(window), Some(egui_state)) = (&self.window, &mut self.egui_state)
+        {
+            let response = egui_state.on_window_event(window, &event);
+            if response.repaint {
+                window.request_redraw();
+            }
+            if is_modal_blocked_input {
+                if let WindowEvent::Touch(ref touch) = event
+                    && matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled)
+                {
+                    self.ui_touch_ids.remove(&touch.id);
+                }
+                return;
+            }
+            let ctx = egui_state.egui_ctx();
+            let ppp = ctx.pixels_per_point().max(1.0);
+            let mut touch_hit_ui = false;
+            let event_pos_pt = match &event {
+                WindowEvent::Touch(touch) => Some(egui::pos2(
+                    touch.location.x as f32 / ppp,
+                    touch.location.y as f32 / ppp,
+                )),
+                WindowEvent::MouseInput { .. }
+                | WindowEvent::MouseWheel { .. }
+                | WindowEvent::CursorMoved { .. } => {
+                    Some(egui::pos2(self.pointer_pos[0] / ppp, self.pointer_pos[1] / ppp))
+                }
+                _ => None,
+            };
+            let pos_over_ui = event_pos_pt.is_some_and(|p| is_pos_over_egui(ctx, p));
+            if let WindowEvent::Touch(touch) = &event {
+                if touch.phase == TouchPhase::Started {
+                    if pos_over_ui || ctx.egui_wants_pointer_input() {
+                        self.ui_touch_ids.insert(touch.id);
+                    }
+                    touch_hit_ui = self.ui_touch_ids.contains(&touch.id);
+                } else if matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+                    touch_hit_ui = self.ui_touch_ids.remove(&touch.id);
+                } else {
+                    touch_hit_ui = self.ui_touch_ids.contains(&touch.id);
+                }
+            }
+            let over_ui_area =
+                ctx.is_pointer_over_egui() || ctx.egui_wants_pointer_input() || pos_over_ui;
+            if should_swallow_for_ui(
+                active_canvas_drag,
+                never_swallow,
+                is_pointer_press_or_wheel,
+                response.consumed || touch_hit_ui,
+                over_ui_area,
+            ) {
+                return;
+            }
+        } else if is_modal_blocked_input {
+            return;
+        }
+
+        let ts = self.elapsed_ms();
+        let Some(renderer) = &mut self.renderer else {
+            return;
+        };
+
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                renderer.clear_session_restore_flag();
+                event_loop.exit();
+            }
 
             WindowEvent::RedrawRequested => {
-                if let Some(renderer) = &mut self.renderer
-                    && let Err(err) = renderer.render()
+                if self.suspended {
+                    return;
+                }
+                if let (Some(window), Some(egui_state)) = (self.window.clone(), &mut self.egui_state)
+                    && let Err(err) = renderer.render(&window, egui_state)
                 {
                     log::error!("render failed: {err}");
-                    if matches!(err, AppError::SurfaceLost) {
-                        event_loop.exit();
+                    if matches!(err, AppError::SurfaceLost | AppError::SurfaceValidation) {
+                        self.recover_window_surface(&window);
                     }
                 }
             }
 
             WindowEvent::Resized(size) => {
-                if let Some(renderer) = &mut self.renderer {
+                if !self.suspended {
                     renderer.resize(size.width, size.height);
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                }
+            }
+
+            WindowEvent::Focused(true) => {
+                if !self.suspended
+                    && let Some(window) = &self.window
+                {
+                    window.request_redraw();
+                }
+            }
+
+            WindowEvent::HoveredFile(path) => {
+                renderer.set_hovered_drop(Some(path));
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+
+            WindowEvent::HoveredFileCancelled => {
+                renderer.set_hovered_drop(None);
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+
+            WindowEvent::DroppedFile(path) => {
+                renderer.set_hovered_drop(None);
+                renderer.import_dropped_file(&path);
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+
+            WindowEvent::ModifiersChanged(new_mods) => {
+                self.modifiers = new_mods.state();
+            }
+
+            WindowEvent::KeyboardInput { event, .. } => {
+                if matches!(event.logical_key, Key::Named(NamedKey::Space))
+                    || event.logical_key == Key::Character(" ".into())
+                {
+                    self.space_held = event.state == ElementState::Pressed;
+                } else if event.state == ElementState::Pressed {
+                    let ctrl = self.modifiers.control_key() || self.modifiers.super_key();
+                    match &event.logical_key {
+                        Key::Character(s) if ctrl && s.eq_ignore_ascii_case("z") => {
+                            if self.modifiers.shift_key() {
+                                renderer.redo();
+                            } else {
+                                renderer.undo();
+                            }
+                        }
+                        Key::Character(s) if ctrl && s.eq_ignore_ascii_case("y") => {
+                            renderer.redo();
+                        }
+                        Key::Character(s) if ctrl && s.eq_ignore_ascii_case("c") => {
+                            renderer.copy_canvas();
+                        }
+                        Key::Character(s) if ctrl && s.eq_ignore_ascii_case("x") => {
+                            renderer.cut_canvas();
+                        }
+                        Key::Character(s) if ctrl && s.eq_ignore_ascii_case("v") => {
+                            renderer.paste_canvas(self.modifiers.shift_key());
+                        }
+                        Key::Character(s) if ctrl && s.eq_ignore_ascii_case("a") => {
+                            renderer.select_all();
+                        }
+                        Key::Character(s) if ctrl && s.eq_ignore_ascii_case("d") => {
+                            renderer.clear_selection();
+                        }
+                        Key::Character(s)
+                            if ctrl
+                                && self.modifiers.shift_key()
+                                && s.eq_ignore_ascii_case("i") =>
+                        {
+                            renderer.invert_selection();
+                        }
+                        Key::Character(s) if !ctrl && s.eq_ignore_ascii_case("b") => {
+                            renderer.set_active_tool(tools_engine::ToolKind::Brush);
+                        }
+                        Key::Character(s) if !ctrl && s.eq_ignore_ascii_case("e") => {
+                            renderer.set_active_tool(tools_engine::ToolKind::Eraser);
+                        }
+                        Key::Character(s) if !ctrl && s.eq_ignore_ascii_case("s") => {
+                            renderer.set_active_tool(tools_engine::ToolKind::Smudge);
+                        }
+                        Key::Character(s) if !ctrl && s.eq_ignore_ascii_case("u") => {
+                            renderer.set_active_tool(tools_engine::ToolKind::Blur);
+                        }
+                        Key::Character(s) if !ctrl && s.eq_ignore_ascii_case("q") => {
+                            renderer.set_active_tool(tools_engine::ToolKind::Liquify);
+                        }
+                        Key::Character(s) if !ctrl && s.eq_ignore_ascii_case("l") => {
+                            renderer.set_active_tool(tools_engine::ToolKind::LassoFill);
+                        }
+                        Key::Character(s) if !ctrl && s.eq_ignore_ascii_case("m") => {
+                            renderer.set_active_tool(tools_engine::ToolKind::Select);
+                        }
+                        Key::Character(s) if !ctrl && s.eq_ignore_ascii_case("t") => {
+                            renderer.set_active_tool(tools_engine::ToolKind::Transform);
+                        }
+                        Key::Character(s) if !ctrl && s.eq_ignore_ascii_case("i") => {
+                            renderer.set_active_tool(tools_engine::ToolKind::Eyedropper);
+                        }
+                        Key::Character(s) if !ctrl && s.eq_ignore_ascii_case("g") => {
+                            renderer.set_active_tool(tools_engine::ToolKind::BucketFill);
+                        }
+                        Key::Named(NamedKey::Enter) => {
+                            renderer.commit_transform_session();
+                        }
+                        Key::Named(NamedKey::Delete | NamedKey::Backspace) => {
+                            renderer.delete_selected_pixels();
+                        }
+                        Key::Named(NamedKey::Escape) if !renderer.handle_escape() => {
+                            event_loop.exit();
+                        }
+                        _ => {}
+                    }
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                }
+            }
+
+            WindowEvent::CursorMoved { position, .. } => {
+                let prev = self.pointer_pos;
+                let curr = [position.x as f32, position.y as f32];
+                self.pointer_pos = curr;
+                renderer.set_cursor_pos(curr);
+
+                if self.panning {
+                    renderer.pan_by(curr[0] - prev[0], curr[1] - prev[1]);
+                } else if self.painting {
+                    renderer.move_stroke(curr, 1.0, ts);
                 }
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }
             }
 
-            WindowEvent::KeyboardInput { event, .. }
-                if event.state == ElementState::Pressed
-                    && matches!(event.logical_key, Key::Named(NamedKey::Escape)) =>
-            {
-                event_loop.exit();
+            WindowEvent::MouseInput { state, button, .. } => {
+                match (button, state) {
+                    (MouseButton::Left, ElementState::Pressed) if !self.space_held => {
+                        self.painting = true;
+                        renderer.begin_stroke(self.pointer_pos, 1.0, ts);
+                    }
+                    (MouseButton::Left, ElementState::Pressed) if self.space_held => {
+                        self.panning = true;
+                    }
+                    (MouseButton::Middle, ElementState::Pressed) => {
+                        self.panning = true;
+                    }
+                    (MouseButton::Left | MouseButton::Middle, ElementState::Released) => {
+                        if self.painting {
+                            renderer.end_stroke();
+                        }
+                        self.painting = false;
+                        self.panning = false;
+                    }
+                    _ => {}
+                }
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+
+            WindowEvent::MouseWheel { delta, .. } => {
+                let scroll_y = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y * 40.0,
+                    MouseScrollDelta::PixelDelta(pos) => pos.y as f32,
+                };
+                let factor = (1.0 + scroll_y * 0.0025).clamp(0.5, 2.0);
+                renderer.zoom_at(self.pointer_pos[0], self.pointer_pos[1], factor);
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+
+            WindowEvent::Touch(touch) => {
+                self.gesture.palm_rejection = renderer.palm_rejection_enabled();
+                match self.gesture.on_touch(&touch, ts) {
+                    GestureOutput::None => {}
+                    GestureOutput::BeginStroke { pos, stylus } => {
+                        self.painting = true;
+                        renderer.begin_stroke_with_tilt(
+                            pos,
+                            stylus.pressure,
+                            [stylus.tilt_x, stylus.tilt_y],
+                            ts,
+                        );
+                    }
+                    GestureOutput::MoveStroke { pos, stylus } => {
+                        renderer.move_stroke_with_tilt(
+                            pos,
+                            stylus.pressure,
+                            [stylus.tilt_x, stylus.tilt_y],
+                            ts,
+                        );
+                    }
+                    GestureOutput::EndStroke => {
+                        self.painting = false;
+                        renderer.end_stroke();
+                    }
+                    GestureOutput::CancelStrokeForGesture => {
+                        self.painting = false;
+                        renderer.cancel_stroke();
+                    }
+                    GestureOutput::ViewportTransform {
+                        pan,
+                        pivot,
+                        zoom_factor,
+                        rotate_rad,
+                    } => {
+                        renderer.pan_by(pan[0], pan[1]);
+                        renderer.zoom_at(pivot[0], pivot[1], zoom_factor);
+                        renderer.rotate_at(pivot[0], pivot[1], rotate_rad);
+                    }
+                    GestureOutput::TwoFingerTapUndo => {
+                        self.painting = false;
+                        renderer.undo();
+                        renderer.set_status("2-Finger Tap: Undo".to_string());
+                    }
+                    GestureOutput::ThreeFingerTapRedo => {
+                        self.painting = false;
+                        renderer.redo();
+                        renderer.set_status("3-Finger Tap: Redo".to_string());
+                    }
+                }
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
             }
 
             _ => {}
         }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.suspended {
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
+            return;
+        }
+        if let (Some(window), Some(renderer)) = (&self.window, &mut self.renderer) {
+            let dialog_done = renderer.poll_file_dialog();
+            let autosaved = renderer.maybe_autosave();
+            if dialog_done || autosaved || renderer.is_anim_playing() {
+                window.request_redraw();
+            }
+            if let Some(deadline) = renderer.next_autosave_deadline() {
+                event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(deadline));
+            } else {
+                event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
+            }
+        }
+    }
+}
+
+fn is_pos_over_egui(ctx: &egui::Context, pos_pt: egui::Pos2) -> bool {
+    let Some(layer) = ctx.layer_id_at(pos_pt) else {
+        return false;
+    };
+    if layer.order == egui::Order::Background {
+        let central: Option<egui::Rect> =
+            ctx.data(|d| d.get_temp(egui::Id::unique("sloppaint_central_rect")));
+        central.is_some_and(|r| !r.contains(pos_pt))
+    } else {
+        true
+    }
+}
+
+fn should_forward_to_egui(active_canvas_drag: bool, is_pointer_release: bool) -> bool {
+    !active_canvas_drag || is_pointer_release
+}
+
+fn should_swallow_for_ui(
+    active_canvas_drag: bool,
+    is_redraw_or_resize: bool,
+    is_pointer_press_or_wheel: bool,
+    egui_consumed: bool,
+    over_ui_area: bool,
+) -> bool {
+    !active_canvas_drag
+        && !is_redraw_or_resize
+        && (egui_consumed || (is_pointer_press_or_wheel && over_ui_area))
+}
+
+/// Normalizes a `winit::event::Force` reading into `[0.05, 1.0]`.
+#[must_use]
+pub fn force_to_pressure(force: Force) -> f32 {
+    normalize_touch_force(force)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pointer_release_reaches_egui_without_blocking_canvas_end_stroke() {
+        assert!(should_forward_to_egui(true, true));
+        assert!(!should_forward_to_egui(true, false));
+        // Even if egui consumed the release event, canvas must still receive it to finish the drag.
+        assert!(!should_swallow_for_ui(true, false, false, true, true));
+    }
+
+    #[test]
+    fn pointer_press_over_ui_swallows_canvas_tool() {
+        assert!(should_swallow_for_ui(false, false, true, false, true));
+        assert!(should_swallow_for_ui(false, false, true, true, false));
+        assert!(!should_swallow_for_ui(false, false, true, false, false));
+        assert!(!should_swallow_for_ui(false, true, true, true, true));
     }
 }

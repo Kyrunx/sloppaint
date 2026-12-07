@@ -7,6 +7,9 @@ repository.workspace = true
 
 [dependencies]
 thiserror = { workspace = true }
+glam = { workspace = true }
+bytemuck = { workspace = true }
+paint_pigment = { path = "../paint_pigment" }
 
 [lints]
 workspace = true

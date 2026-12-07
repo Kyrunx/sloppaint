@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
+
+export PATH="$HOME/.cargo/bin:$PATH"
+
+if ! command -v cargo-ndk >/dev/null 2>&1; then
+    echo "Error: cargo-ndk not found on PATH or in ~/.cargo/bin" >&2
+    exit 1
+fi
+
+NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+if [[ -z "$NDK_DIR" ]] && [[ -d "$SDK_DIR/ndk" ]]; then
+    NDK_DIR="$(ls -1d "$SDK_DIR/ndk"/* 2>/dev/null | sort -V | tail -n 1 || true)"
+fi
+if [[ -z "$NDK_DIR" ]] || [[ ! -d "$NDK_DIR" ]]; then
+    echo "Error: Android NDK not installed. Set ANDROID_NDK_HOME or install NDK inside $SDK_DIR/ndk (e.g. Android Studio -> SDK Manager -> SDK Tools -> NDK)." >&2
+    exit 1
+fi
+export ANDROID_NDK_HOME="$NDK_DIR"
+
+BUILD_TOOLS_DIR="$(ls -1d "$SDK_DIR/build-tools"/* 2>/dev/null | sort -V | tail -n 1 || true)"
+PLATFORM_JAR="$(ls -1d "$SDK_DIR/platforms"/android-*/android.jar 2>/dev/null | sort -V | tail -n 1 || true)"
+if [[ -z "$BUILD_TOOLS_DIR" ]] || [[ -z "$PLATFORM_JAR" ]]; then
+    echo "Error: Missing Android build-tools or platform android.jar in $SDK_DIR" >&2
+    exit 1
+fi
+
+AAPT2="$BUILD_TOOLS_DIR/aapt2"
+ZIPALIGN="$BUILD_TOOLS_DIR/zipalign"
+APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
+
+STAGE="$ROOT_DIR/target/android/stage"
+OUT_APK="$ROOT_DIR/target/android/sloppaint.apk"
+rm -rf "$STAGE"
+mkdir -p "$STAGE/jniLibs" "$STAGE/compiled_res"
+
+echo "==> Building libapp_shell.so (arm64-v8a) via cargo-ndk..."
+(cd "$ROOT_DIR" && cargo ndk -t arm64-v8a -P 26 -o "$STAGE/jniLibs" build --release -p app_shell)
+
+echo "==> Compiling resources and manifest with aapt2..."
+"$AAPT2" compile --dir "$ROOT_DIR/android/res" -o "$STAGE/res.flata"
+"$AAPT2" link \
+    -o "$STAGE/base.apk" \
+    --manifest "$ROOT_DIR/android/AndroidManifest.xml" \
+    -I "$PLATFORM_JAR" \
+    -R "$STAGE/res.flata" \
+    --auto-add-overlay
+
+echo "==> Packaging native library into APK..."
+mkdir -p "$STAGE/apk_contents/lib/arm64-v8a"
+cp "$STAGE/jniLibs/arm64-v8a/libapp_shell.so" "$STAGE/apk_contents/lib/arm64-v8a/"
+cp "$STAGE/base.apk" "$STAGE/unaligned.apk"
+(cd "$STAGE/apk_contents" && python3 -c '
+import zipfile, pathlib
+with zipfile.ZipFile("../unaligned.apk", "a", compression=zipfile.ZIP_STORED) as zf:
+    zf.write("lib/arm64-v8a/libapp_shell.so")
+')
+
+echo "==> Aligning and signing APK..."
+"$ZIPALIGN" -f 4 "$STAGE/unaligned.apk" "$STAGE/aligned.apk"
+
+KEYSTORE="$ROOT_DIR/target/android/debug.keystore"
+if [[ ! -f "$KEYSTORE" ]]; then
+    mkdir -p "$ROOT_DIR/target/android"
+    keytool -genkey -v -keystore "$KEYSTORE" -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+fi
+
+"$APKSIGNER" sign \
+    --ks "$KEYSTORE" \
+    --ks-pass pass:android \
+    --out "$OUT_APK" \
+    "$STAGE/aligned.apk"
+
+echo "Built APK: $OUT_APK"

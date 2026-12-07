@@ -5,5 +5,11 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[dependencies]
+thiserror = { workspace = true }
+paint_core = { path = "../paint_core" }
+png = "0.18.1"
+flate2 = "1.1.11"
+
 [lints]
 workspace = true

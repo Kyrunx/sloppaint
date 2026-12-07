@@ -5,5 +5,11 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[dependencies]
+thiserror = { workspace = true }
+glam = { workspace = true }
+paint_core = { path = "../paint_core" }
+paint_pigment = { path = "../paint_pigment" }
+
 [lints]
 workspace = true

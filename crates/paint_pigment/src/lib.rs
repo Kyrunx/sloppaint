@@ -4,6 +4,17 @@
 //! with sRGB transfer helpers), and the [`ColorMixer`] trait defines the
 //! contract that both the realistic brush engine (Phase 1) and the
 //! "pick in-between color" picker will build on.
+//!
+//! Phase 1 adds:
+//! - [`kubelka_munk`]: an 8-band Kubelka-Munk spectral pigment model so
+//!   `MixMode::Pigment` produces physically plausible subtractive mixes
+//!   (blue + yellow -> vibrant green, not gray).
+//! - [`picker`]: the interactive [`picker::BetweenColorPicker`] state.
+
+pub mod kubelka_munk;
+pub mod picker;
+
+pub use picker::BetweenColorPicker;
 
 /// Linear-light RGBA color, suitable for GPU uniform/storage buffers.
 #[repr(C)]
@@ -76,8 +87,8 @@ fn linear_to_srgb_u8(c: f32) -> u8 {
 pub enum MixMode {
     /// Perceptually uniform Oklab interpolation (Bjorn Ottosson).
     Oklab,
-    /// Subtractive pigment mixing. Placeholder until Phase 1 lands a
-    /// Kubelka-Munk spectral LUT.
+    /// Subtractive pigment mixing via the 8-band Kubelka-Munk spectral
+    /// model implemented in [`crate::kubelka_munk`].
     Pigment,
 }
 
@@ -97,8 +108,8 @@ pub trait ColorMixer {
     }
 }
 
-/// Default mixer: Oklab for [`MixMode::Oklab`]; pigment temporarily
-/// delegates to Oklab until the Kubelka-Munk pipeline lands.
+/// Default mixer: Oklab for [`MixMode::Oklab`]; the Kubelka-Munk spectral
+/// solver for [`MixMode::Pigment`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DefaultColorMixer;
 
@@ -107,12 +118,7 @@ impl ColorMixer for DefaultColorMixer {
         let t = t.clamp(0.0, 1.0);
         match mode {
             MixMode::Oklab => mix_oklab(a, b, t),
-            MixMode::Pigment => {
-                // TODO(Phase 1): Replace with Kubelka-Munk spectral LUT
-                // (concentrations, absorption/scattering per pigment,
-                // illuminant whitening) instead of perceptual Oklab lerp.
-                mix_oklab(a, b, t)
-            }
+            MixMode::Pigment => crate::kubelka_munk::mix_pigment(a, b, t),
         }
     }
 }
@@ -136,7 +142,7 @@ fn mix_oklab(a: LinearRgba, b: LinearRgba, t: f32) -> LinearRgba {
 
 /// Linear RGB -> Oklab using Bjorn Ottosson's standard matrices.
 #[allow(clippy::excessive_precision)] // Published Oklab constants; truncating would shift color accuracy.
-fn linear_to_oklab(rgb: [f32; 3]) -> [f32; 3] {
+pub(crate) fn linear_to_oklab(rgb: [f32; 3]) -> [f32; 3] {
     let [r, g, b] = rgb;
     let l = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b;
     let m = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b;
@@ -155,7 +161,7 @@ fn linear_to_oklab(rgb: [f32; 3]) -> [f32; 3] {
 
 /// Oklab -> linear RGB (inverse of [`linear_to_oklab`]).
 #[allow(clippy::excessive_precision)] // Published Oklab constants; truncating would shift color accuracy.
-fn oklab_to_linear(ok: [f32; 3]) -> [f32; 3] {
+pub(crate) fn oklab_to_linear(ok: [f32; 3]) -> [f32; 3] {
     let [l_o, a_o, b_o] = ok;
     let l_ = l_o + 0.3963377774 * a_o + 0.2158037573 * b_o;
     let m_ = l_o - 0.1055613458 * a_o - 0.0638541728 * b_o;
