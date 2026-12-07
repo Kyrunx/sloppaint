@@ -310,4 +310,41 @@ mod tests {
         assert_eq!(sheets[0].sheet.height, sheets[1].sheet.height);
         assert_eq!(sheets[0].sheet.manifest.frames, sheets[1].sheet.manifest.frames);
     }
+
+    #[test]
+    fn sprite_sheet_custom_grid_columns_and_rows_work() {
+        let doc = Document::new(10, 8).unwrap();
+        let tl = Timeline::new(5, 24.0).unwrap();
+        let frames = render_animation_frames(&tl, &doc, None).unwrap();
+
+        // Explicit W=4, H=3 holds all 5 frames inside 4x3 cells of (10x8) with pad=0.
+        let cfg_wh = SpriteSheetConfig {
+            layout: SpriteSheetLayout::Grid {
+                columns: Some(4),
+                rows: Some(3),
+            },
+            padding_px: 0,
+            power_of_two: false,
+            frame_range: None,
+            trim_transparent: false,
+        };
+        let sheet_wh = build_sprite_sheet(&tl, &frames, &cfg_wh).unwrap();
+        assert_eq!(sheet_wh.width, 40);
+        assert_eq!(sheet_wh.height, 24);
+
+        // Explicit H=2 with Auto W chooses ceil(5/2) = 3 columns x 2 rows.
+        let cfg_h = SpriteSheetConfig {
+            layout: SpriteSheetLayout::Grid {
+                columns: None,
+                rows: Some(2),
+            },
+            padding_px: 0,
+            power_of_two: false,
+            frame_range: None,
+            trim_transparent: false,
+        };
+        let sheet_h = build_sprite_sheet(&tl, &frames, &cfg_h).unwrap();
+        assert_eq!(sheet_h.width, 30);
+        assert_eq!(sheet_h.height, 16);
+    }
 }

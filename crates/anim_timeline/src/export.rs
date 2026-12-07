@@ -13,8 +13,11 @@ use crate::timeline::{AnimError, FrameTag, Timeline};
 /// Packing strategy for sprite sheet atlas generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpriteSheetLayout {
-    /// Grid with optional explicit column count (`None` picks near-square `ceil(sqrt(n))`).
-    Grid { columns: Option<u32> },
+    /// Grid with optional explicit column/row counts (`None` picks near-square / auto fit).
+    Grid {
+        columns: Option<u32>,
+        rows: Option<u32>,
+    },
     /// Single horizontal strip (`N x 1`).
     HorizontalStrip,
     /// Single vertical strip (`1 x N`).
@@ -25,7 +28,10 @@ pub enum SpriteSheetLayout {
 
 impl Default for SpriteSheetLayout {
     fn default() -> Self {
-        Self::Grid { columns: None }
+        Self::Grid {
+            columns: None,
+            rows: None,
+        }
     }
 }
 
@@ -341,12 +347,17 @@ fn build_sprite_sheet_with_crops(
             }
             (max_w.saturating_add(pad.saturating_mul(2)), y.max(1))
         }
-        SpriteSheetLayout::Grid { columns } => {
-            let n = prepared.len() as u32;
-            let cols = columns.unwrap_or_else(|| (n as f32).sqrt().ceil() as u32).max(1);
+        SpriteSheetLayout::Grid { columns, rows } => {
+            let n = (prepared.len() as u32).max(1);
+            let cols = match (columns, rows) {
+                (Some(c), _) => c.max(1),
+                (None, Some(r)) => n.div_ceil(r.max(1)).max(1),
+                (None, None) => (n as f32).sqrt().ceil().max(1.0) as u32,
+            };
             let cell_w = prepared.iter().map(|p| p.crop_w).max().unwrap_or(1);
             let cell_h = prepared.iter().map(|p| p.crop_h).max().unwrap_or(1);
-            let rows = n.div_ceil(cols);
+            let min_rows = n.div_ceil(cols).max(1);
+            let rows = rows.map_or(min_rows, |r| r.max(min_rows));
             let stride_x = cell_w.checked_add(pad).ok_or(AnimError::Overflow("sheet stride x"))?;
             let stride_y = cell_h.checked_add(pad).ok_or(AnimError::Overflow("sheet stride y"))?;
             for idx in 0..prepared.len() {

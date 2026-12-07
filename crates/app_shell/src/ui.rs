@@ -192,6 +192,7 @@ pub struct StudioState {
     pub layer_context_menu: Option<(LayerId, [f32; 2], u64)>,
     pub layer_rename_target: Option<(LayerId, String)>,
     pub layer_drag_source: Option<LayerId>,
+    pub palette_context_menu: Option<(usize, Option<usize>, [f32; 2], u64)>,
 }
 
 /// Maximum number of color swatches stored in a single palette.
@@ -680,6 +681,7 @@ impl Default for StudioState {
             layer_context_menu: None,
             layer_rename_target: None,
             layer_drag_source: None,
+            palette_context_menu: None,
         }
     }
 }
@@ -862,11 +864,16 @@ impl StudioState {
 
     /// Grabs the swatch color at `slot` of the active palette into the current picker endpoint.
     pub fn grab_palette_slot(&mut self, slot: usize) -> Option<[u8; 4]> {
+        self.grab_palette_slot_as(slot, self.edit_secondary_swatch)
+    }
+
+    /// Grabs the swatch color at `slot` explicitly into either Primary (`false`) or Secondary (`true`).
+    pub fn grab_palette_slot_as(&mut self, slot: usize, secondary: bool) -> Option<[u8; 4]> {
         self.ensure_valid_palette_index();
         let pal_idx = self.active_palette;
         let rgba = *self.palettes.get(pal_idx)?.colors.get(slot)?;
         let lin = LinearRgba::from_srgb_u8(rgba[0], rgba[1], rgba[2], rgba[3]);
-        if self.edit_secondary_swatch {
+        if secondary {
             self.picker.secondary = lin;
             self.picker.set_bridge_t(1.0);
         } else {
@@ -874,14 +881,121 @@ impl StudioState {
             self.picker.set_bridge_t(0.0);
         }
         self.palette_selected_slot = Some(slot);
+        let role = if secondary { "Secondary" } else { "Primary" };
         self.status_message = Some(format!(
-            "Picked #{:02X}{:02X}{:02X} (slot {})",
+            "Picked #{:02X}{:02X}{:02X} as {role} (slot {})",
             rgba[0],
             rgba[1],
             rgba[2],
             slot + 1
         ));
         Some(rgba)
+    }
+
+    /// Inserts the current picked color before `slot` when under [`MAX_PALETTE_COLORS`].
+    pub fn insert_palette_slot(&mut self, slot: usize) -> bool {
+        self.ensure_valid_palette_index();
+        let rgba = self.picker.picked_color().to_srgb_u8();
+        let Some(pal) = self.palettes.get_mut(self.active_palette) else {
+            return false;
+        };
+        if pal.colors.len() >= MAX_PALETTE_COLORS {
+            self.status_message = Some(format!("Palette is at {MAX_PALETTE_COLORS}/{MAX_PALETTE_COLORS} colors"));
+            return false;
+        }
+        let pos = slot.min(pal.colors.len());
+        pal.colors.insert(pos, rgba);
+        self.palette_grad_anchor = None;
+        self.palette_selected_slot = Some(pos);
+        true
+    }
+
+    /// Duplicates `slot` directly next to itself when under [`MAX_PALETTE_COLORS`].
+    pub fn duplicate_palette_slot(&mut self, slot: usize) -> Option<usize> {
+        self.ensure_valid_palette_index();
+        let pal = self.palettes.get_mut(self.active_palette)?;
+        if pal.colors.len() >= MAX_PALETTE_COLORS || slot >= pal.colors.len() {
+            return None;
+        }
+        let color = pal.colors[slot];
+        let dest = slot + 1;
+        pal.colors.insert(dest, color);
+        self.palette_grad_anchor = None;
+        self.palette_selected_slot = Some(dest);
+        Some(dest)
+    }
+
+    /// Moves swatch at `slot` left (`-1`) or right (`+1`) within the active palette.
+    pub fn move_palette_slot(&mut self, slot: usize, delta: isize) -> Option<usize> {
+        self.ensure_valid_palette_index();
+        let pal = self.palettes.get_mut(self.active_palette)?;
+        if slot >= pal.colors.len() {
+            return None;
+        }
+        let next = (slot as isize + delta).clamp(0, pal.colors.len().saturating_sub(1) as isize) as usize;
+        if next == slot {
+            return None;
+        }
+        pal.colors.swap(slot, next);
+        self.palette_grad_anchor = None;
+        self.palette_selected_slot = Some(next);
+        Some(next)
+    }
+
+    /// Sorts the active palette swatches either by Rec.709 luminance or HSV hue.
+    pub fn sort_active_palette(&mut self, by_luma: bool) -> bool {
+        self.ensure_valid_palette_index();
+        let Some(pal) = self.palettes.get_mut(self.active_palette) else {
+            return false;
+        };
+        if pal.colors.len() <= 1 {
+            return false;
+        }
+        pal.colors.sort_by(|&a, &b| {
+            let luma = |c: [u8; 4]| {
+                0.2126 * f32::from(c[0]) + 0.7152 * f32::from(c[1]) + 0.0722 * f32::from(c[2])
+            };
+            if by_luma {
+                luma(a).total_cmp(&luma(b))
+            } else {
+                let [ha, sa, va] = linear_to_hsv(LinearRgba::from_srgb_u8(a[0], a[1], a[2], a[3]));
+                let [hb, sb, vb] = linear_to_hsv(LinearRgba::from_srgb_u8(b[0], b[1], b[2], b[3]));
+                // Keep near-neutral grays grouped cleanly at the end by value.
+                let gray_a = sa < 0.08;
+                let gray_b = sb < 0.08;
+                gray_a
+                    .cmp(&gray_b)
+                    .then_with(|| if gray_a { va.total_cmp(&vb) } else { ha.total_cmp(&hb) })
+                    .then_with(|| sa.total_cmp(&sb))
+                    .then_with(|| va.total_cmp(&vb))
+            }
+        });
+        self.palette_grad_anchor = None;
+        self.palette_selected_slot = None;
+        self.status_message = Some(if by_luma {
+            "Sorted palette by brightness".to_string()
+        } else {
+            "Sorted palette by hue".to_string()
+        });
+        true
+    }
+
+    /// Removes duplicate RGBA colors in the active palette while keeping first-seen order.
+    pub fn deduplicate_active_palette(&mut self) -> usize {
+        self.ensure_valid_palette_index();
+        let Some(pal) = self.palettes.get_mut(self.active_palette) else {
+            return 0;
+        };
+        let mut seen = HashSet::new();
+        let before = pal.colors.len();
+        pal.colors.retain(|c| seen.insert(*c));
+        let removed = before.saturating_sub(pal.colors.len());
+        if removed > 0 {
+            self.palette_grad_anchor = None;
+            self.palette_selected_slot = None;
+            self.status_message = Some(format!("Removed {removed} duplicate swatch(es)"));
+        }
+        removed
     }
 
     /// Replaces `slot` in the active palette with the current picked brush color.
@@ -1164,6 +1278,9 @@ pub fn draw_studio_ui(
     }
     if state.layer_context_menu.is_some() {
         draw_layer_context_menu(&ctx, state, doc, &mut actions);
+    }
+    if state.palette_context_menu.is_some() {
+        draw_palette_context_menu(&ctx, state, &mut actions);
     }
     if state.show_export_menu {
         draw_export_menu_popup(&ctx, state, &mut actions);
@@ -2574,7 +2691,7 @@ fn draw_palettes_contents(
         });
     } else {
         ui.small(
-            egui::RichText::new("Tap: Grab • Hold: Replace • Double-tap x2: Blend gradient")
+            egui::RichText::new("Click: Grab • Hold: Replace • 2x Click: Blend • Right-Click: Menu")
                 .color(TEXT_MUTED),
         );
     }
@@ -2609,6 +2726,7 @@ fn draw_palettes_contents(
     let mut grab_slot: Option<usize> = None;
     let mut replace_slot: Option<usize> = None;
     let mut double_tap_slot: Option<usize> = None;
+    let mut open_context: Option<(Option<usize>, [f32; 2])> = None;
     let mut append_new = false;
 
     for r in 0..rows {
@@ -2657,7 +2775,7 @@ fn draw_palettes_contents(
                     }
 
                     let resp = resp.on_hover_text(format!(
-                        "#{cr:02X}{cg:02X}{cb:02X} • Tap: Grab • Hold: Replace • 2x Tap: Gradient"
+                        "#{cr:02X}{cg:02X}{cb:02X} • Click: Grab • 2x Click: Gradient • Right-Click: Menu"
                     ));
 
                     let mut suppress_click = false;
@@ -2700,7 +2818,10 @@ fn draw_palettes_contents(
                     } else if resp.clicked() && !suppress_click {
                         grab_slot = Some(idx);
                     } else if resp.secondary_clicked() {
-                        replace_slot = Some(idx);
+                        let pos = resp
+                            .interact_pointer_pos()
+                            .unwrap_or_else(|| rect.right_bottom());
+                        open_context = Some((Some(idx), [pos.x, pos.y]));
                     }
                 } else {
                     let (rect, resp) = ui.allocate_exact_size(
@@ -2724,8 +2845,14 @@ fn draw_palettes_contents(
                             TEXT_MUTED,
                         );
                     }
-                    if resp.on_hover_text("Add active color to palette").clicked() {
+                    let resp = resp.on_hover_text("Add active color to palette • Right-Click: Menu");
+                    if resp.clicked() {
                         append_new = true;
+                    } else if resp.secondary_clicked() {
+                        let pos = resp
+                            .interact_pointer_pos()
+                            .unwrap_or_else(|| rect.right_bottom());
+                        open_context = Some((None, [pos.x, pos.y]));
                     }
                 }
             }
@@ -2734,7 +2861,13 @@ fn draw_palettes_contents(
 
     ui.ctx().data_mut(|d| d.insert_temp(hold_id, hold_state));
 
-    if let Some(slot) = double_tap_slot {
+    if let Some((slot_opt, pos)) = open_context {
+        state.palette_context_menu =
+            Some((active_pal_idx, slot_opt, pos, ui.ctx().cumulative_frame_nr()));
+        if let Some(slot) = slot_opt {
+            state.palette_selected_slot = Some(slot);
+        }
+    } else if let Some(slot) = double_tap_slot {
         if state.double_tap_palette_slot(slot).is_some() {
             actions.palettes_changed = true;
         }
@@ -3579,6 +3712,266 @@ fn draw_layer_context_menu(
     }
 }
 
+fn draw_palette_context_menu(
+    ctx: &egui::Context,
+    state: &mut StudioState,
+    actions: &mut UiActions,
+) {
+    let Some((pal_idx, slot_opt, anchor_xy, opened_frame)) = state.palette_context_menu else {
+        return;
+    };
+    state.ensure_valid_palette_index();
+    let Some(pal_snap) = state.palettes.get(pal_idx).cloned() else {
+        state.palette_context_menu = None;
+        return;
+    };
+    let valid_slot = slot_opt.filter(|&s| s < pal_snap.colors.len());
+    let has_slot = valid_slot.is_some();
+    let can_add = pal_snap.colors.len() < MAX_PALETTE_COLORS;
+
+    let screen = ctx.content_rect();
+    let menu_w = 212.0f32;
+    let menu_h = if has_slot { 360.0f32 } else { 205.0f32 };
+    let x = anchor_xy[0].clamp(screen.left() + 8.0, (screen.right() - menu_w - 8.0).max(8.0));
+    let y = anchor_xy[1].clamp(screen.top() + 8.0, (screen.bottom() - menu_h - 8.0).max(8.0));
+
+    let mut close_menu = false;
+    let resp = egui::Area::new(egui::Id::unique("sloppaint_palette_context_menu"))
+        .fixed_pos(egui::pos2(x, y))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            glass_card_frame().show(ui, |ui| {
+                ui.set_width(menu_w - 16.0);
+                ui.horizontal(|ui| {
+                    if let Some(slot) = valid_slot {
+                        let [r, g, b, _] = pal_snap.colors[slot];
+                        let (sr, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                        ui.painter()
+                            .rect_filled(sr, 3.0, egui::Color32::from_rgb(r, g, b));
+                        ui.strong(format!("#{r:02X}{g:02X}{b:02X} • Slot {}", slot + 1));
+                    } else {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(&pal_snap.name).strong().size(12.5))
+                                .truncate(),
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("x").clicked() {
+                            close_menu = true;
+                        }
+                    });
+                });
+                ui.separator();
+
+                let btn_w = ui.available_width();
+                if let Some(slot) = valid_slot {
+                    let [r, g, b, _] = pal_snap.colors[slot];
+                    let hex = format!("#{r:02X}{g:02X}{b:02X}");
+
+                    if ui.add_sized([btn_w, 22.0], egui::Button::new("Set as Primary")).clicked() {
+                        state.active_palette = pal_idx;
+                        let _ = state.grab_palette_slot_as(slot, false);
+                        close_menu = true;
+                    }
+                    if ui.add_sized([btn_w, 22.0], egui::Button::new("Set as Secondary")).clicked() {
+                        state.active_palette = pal_idx;
+                        let _ = state.grab_palette_slot_as(slot, true);
+                        close_menu = true;
+                    }
+                    if ui
+                        .add_sized([btn_w, 22.0], egui::Button::new(format!("Copy Hex ({hex})")))
+                        .clicked()
+                    {
+                        ctx.copy_text(hex.clone());
+                        state.status_message = Some(format!("Copied {hex} to clipboard"));
+                        close_menu = true;
+                    }
+                    ui.separator();
+
+                    if ui
+                        .add_sized([btn_w, 22.0], egui::Button::new("Replace with Active"))
+                        .clicked()
+                    {
+                        state.active_palette = pal_idx;
+                        if state.replace_palette_slot(slot) {
+                            actions.palettes_changed = true;
+                        }
+                        close_menu = true;
+                    }
+                    if ui
+                        .add_enabled(can_add, egui::Button::new("Insert Active Color Here").min_size(egui::vec2(btn_w, 22.0)))
+                        .clicked()
+                    {
+                        state.active_palette = pal_idx;
+                        if state.insert_palette_slot(slot) {
+                            actions.palettes_changed = true;
+                        }
+                        close_menu = true;
+                    }
+                    if ui
+                        .add_enabled(can_add, egui::Button::new("Duplicate Swatch").min_size(egui::vec2(btn_w, 22.0)))
+                        .clicked()
+                    {
+                        state.active_palette = pal_idx;
+                        if state.duplicate_palette_slot(slot).is_some() {
+                            actions.palettes_changed = true;
+                        }
+                        close_menu = true;
+                    }
+                    ui.horizontal(|ui| {
+                        let half = (btn_w - 4.0) * 0.5;
+                        if ui
+                            .add_enabled(slot > 0, egui::Button::new("<- Move").min_size(egui::vec2(half, 22.0)))
+                            .clicked()
+                        {
+                            state.active_palette = pal_idx;
+                            if state.move_palette_slot(slot, -1).is_some() {
+                                actions.palettes_changed = true;
+                            }
+                            close_menu = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                slot + 1 < pal_snap.colors.len(),
+                                egui::Button::new("Move ->").min_size(egui::vec2(half, 22.0)),
+                            )
+                            .clicked()
+                        {
+                            state.active_palette = pal_idx;
+                            if state.move_palette_slot(slot, 1).is_some() {
+                                actions.palettes_changed = true;
+                            }
+                            close_menu = true;
+                        }
+                    });
+                    let grad_label = match state.palette_grad_anchor {
+                        Some((a_pal, a_slot)) if a_pal == pal_idx && a_slot == slot => {
+                            "Clear Gradient Start".to_string()
+                        }
+                        Some((a_pal, a_slot)) if a_pal == pal_idx => {
+                            format!("Blend Gradient from #{}", a_slot + 1)
+                        }
+                        _ => "Set Gradient Start".to_string(),
+                    };
+                    if ui.add_sized([btn_w, 22.0], egui::Button::new(grad_label)).clicked() {
+                        state.active_palette = pal_idx;
+                        if state.double_tap_palette_slot(slot).is_some() {
+                            actions.palettes_changed = true;
+                        }
+                        close_menu = true;
+                    }
+                    if ui.add_sized([btn_w, 22.0], egui::Button::new("Delete Swatch")).clicked() {
+                        state.active_palette = pal_idx;
+                        if state.remove_palette_slot(slot) {
+                            actions.palettes_changed = true;
+                        }
+                        close_menu = true;
+                    }
+                    ui.separator();
+                } else if ui
+                    .add_enabled(can_add, egui::Button::new("Add Active Color").min_size(egui::vec2(btn_w, 22.0)))
+                    .clicked()
+                {
+                    state.active_palette = pal_idx;
+                    if state.add_active_color_to_palette().is_some() {
+                        actions.palettes_changed = true;
+                    }
+                    close_menu = true;
+                }
+
+                ui.horizontal(|ui| {
+                    let half = (btn_w - 4.0) * 0.5;
+                    if ui
+                        .add_enabled(
+                            pal_snap.colors.len() > 1,
+                            egui::Button::new("Sort Hue").min_size(egui::vec2(half, 22.0)),
+                        )
+                        .clicked()
+                    {
+                        state.active_palette = pal_idx;
+                        if state.sort_active_palette(false) {
+                            actions.palettes_changed = true;
+                        }
+                        close_menu = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            pal_snap.colors.len() > 1,
+                            egui::Button::new("Sort Luma").min_size(egui::vec2(half, 22.0)),
+                        )
+                        .clicked()
+                    {
+                        state.active_palette = pal_idx;
+                        if state.sort_active_palette(true) {
+                            actions.palettes_changed = true;
+                        }
+                        close_menu = true;
+                    }
+                });
+                if ui
+                    .add_enabled(
+                        pal_snap.colors.len() > 1,
+                        egui::Button::new("Remove Duplicates").min_size(egui::vec2(btn_w, 22.0)),
+                    )
+                    .clicked()
+                {
+                    state.active_palette = pal_idx;
+                    if state.deduplicate_active_palette() > 0 {
+                        actions.palettes_changed = true;
+                    }
+                    close_menu = true;
+                }
+                ui.horizontal(|ui| {
+                    let half = (btn_w - 4.0) * 0.5;
+                    if ui
+                        .add_sized([half, 22.0], egui::Button::new("New Palette"))
+                        .clicked()
+                    {
+                        state.create_new_palette();
+                        actions.palettes_changed = true;
+                        close_menu = true;
+                    }
+                    if ui
+                        .add_sized([half, 22.0], egui::Button::new("Dup Palette"))
+                        .clicked()
+                    {
+                        state.active_palette = pal_idx;
+                        if state.duplicate_active_palette().is_some() {
+                            actions.palettes_changed = true;
+                        }
+                        close_menu = true;
+                    }
+                });
+                if state.palettes.len() > 1
+                    && ui
+                        .add_sized([btn_w, 22.0], egui::Button::new("Delete Palette"))
+                        .clicked()
+                {
+                    state.active_palette = pal_idx;
+                    if state.delete_active_palette() {
+                        actions.palettes_changed = true;
+                    }
+                    close_menu = true;
+                }
+            });
+        });
+
+    if ctx.cumulative_frame_nr() > opened_frame {
+        let clicked_outside = ctx.input(|i| {
+            i.pointer.any_pressed()
+                && i.pointer
+                    .interact_pos()
+                    .is_some_and(|p| !resp.response.rect.contains(p))
+        });
+        if clicked_outside {
+            close_menu = true;
+        }
+    }
+    if close_menu {
+        state.palette_context_menu = None;
+    }
+}
+
 fn draw_export_menu_popup(
     ctx: &egui::Context,
     state: &mut StudioState,
@@ -3659,8 +4052,14 @@ fn draw_export_menu_popup(
                     });
 
                     ui.horizontal_wrapped(|ui| {
+                        let is_grid = matches!(state.anim_sheet_cfg.layout, SpriteSheetLayout::Grid { .. });
+                        if ui.selectable_label(is_grid, "Grid").clicked() && !is_grid {
+                            state.anim_sheet_cfg.layout = SpriteSheetLayout::Grid {
+                                columns: None,
+                                rows: None,
+                            };
+                        }
                         for (layout, label) in [
-                            (SpriteSheetLayout::Grid { columns: None }, "Grid"),
                             (SpriteSheetLayout::HorizontalStrip, "H-Strip"),
                             (SpriteSheetLayout::VerticalStrip, "V-Strip"),
                             (SpriteSheetLayout::PackedShelf, "Packed"),
@@ -3673,6 +4072,31 @@ fn draw_export_menu_popup(
                             }
                         }
                     });
+
+                    if let SpriteSheetLayout::Grid { columns, rows } = &mut state.anim_sheet_cfg.layout {
+                        let mut grid_w = columns.unwrap_or(0);
+                        let mut grid_h = rows.unwrap_or(0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Grid W")
+                                .on_hover_text("Sprites per row (0 = Auto)");
+                            if ui
+                                .add(egui::DragValue::new(&mut grid_w).range(0..=64).speed(0.2))
+                                .on_hover_text("Horizontal sprite count (0 = Auto)")
+                                .changed()
+                            {
+                                *columns = (grid_w > 0).then_some(grid_w);
+                            }
+                            ui.label("Grid H")
+                                .on_hover_text("Minimum sprite rows (0 = Auto)");
+                            if ui
+                                .add(egui::DragValue::new(&mut grid_h).range(0..=64).speed(0.2))
+                                .on_hover_text("Vertical sprite count (0 = Auto)")
+                                .changed()
+                            {
+                                *rows = (grid_h > 0).then_some(grid_h);
+                            }
+                        });
+                    }
 
                     ui.horizontal_wrapped(|ui| {
                         ui.label("Pad");
@@ -6994,5 +7418,45 @@ mod tests {
         assert_eq!(classify_layer_drop_zone(r, 104.0, tid), LayerDropZone::Above(tid));
         assert_eq!(classify_layer_drop_zone(r, 120.0, tid), LayerDropZone::GroupOnto(tid));
         assert_eq!(classify_layer_drop_zone(r, 136.0, tid), LayerDropZone::Below(tid));
+    }
+
+    #[test]
+    fn palette_context_menu_actions_insert_move_sort_and_dedup_work() {
+        let mut s = StudioState {
+            palettes: vec![ColorPalette {
+                name: "Deck".to_string(),
+                colors: vec![
+                    [255, 255, 255, 255],
+                    [255, 0, 0, 255],
+                    [255, 0, 0, 255],
+                    [10, 10, 10, 255],
+                ],
+            }],
+            active_palette: 0,
+            ..Default::default()
+        };
+
+        // Deduplicate preserves first-seen order and drops exact repeats.
+        assert_eq!(s.deduplicate_active_palette(), 1);
+        assert_eq!(s.palettes[0].colors.len(), 3);
+
+        // Sort by luma puts darkest first and white last.
+        assert!(s.sort_active_palette(true));
+        assert_eq!(s.palettes[0].colors[0], [10, 10, 10, 255]);
+        assert_eq!(s.palettes[0].colors[2], [255, 255, 255, 255]);
+
+        // Duplicate & move swatch cleanly.
+        assert_eq!(s.duplicate_palette_slot(0), Some(1));
+        assert_eq!(s.palettes[0].colors[1], [10, 10, 10, 255]);
+        assert_eq!(s.move_palette_slot(2, 1), Some(3));
+        assert_eq!(s.palettes[0].colors[3], [255, 0, 0, 255]);
+
+        // Insert active picker color explicitly into Secondary grab test.
+        s.picker.primary = LinearRgba::from_srgb_u8(0, 180, 90, 255);
+        s.picker.set_bridge_t(0.0);
+        assert!(s.insert_palette_slot(0));
+        assert_eq!(s.palettes[0].colors[0], [0, 180, 90, 255]);
+        assert_eq!(s.grab_palette_slot_as(0, true), Some([0, 180, 90, 255]));
+        assert_eq!(s.picker.secondary.to_srgb_u8(), [0, 180, 90, 255]);
     }
 }

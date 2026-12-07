@@ -1713,6 +1713,7 @@ impl Renderer {
         }
         if self.studio.layer_context_menu.take().is_some()
             || self.studio.layer_rename_target.take().is_some()
+            || self.studio.palette_context_menu.take().is_some()
         {
             return true;
         }
