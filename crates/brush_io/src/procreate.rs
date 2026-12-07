@@ -681,11 +681,17 @@ fn parse_bplist(bytes: &[u8]) -> Result<PlistVal, BrushIoError> {
     let top_object = u64::from_be_bytes(trailer[16..24].try_into().unwrap_or([0; 8])) as usize;
     let offset_table_off = u64::from_be_bytes(trailer[24..32].try_into().unwrap_or([0; 8])) as usize;
 
+    let max_table_end = bytes.len().saturating_sub(32);
+    let table_bytes = num_objects
+        .checked_mul(offset_int_size)
+        .ok_or_else(|| BrushIoError::MalformedProcreate("bplist object table overflow".to_string()))?;
+
     if !(1..=8).contains(&offset_int_size)
         || !(1..=8).contains(&object_ref_size)
         || num_objects == 0
+        || num_objects > 1_000_000
         || top_object >= num_objects
-        || offset_table_off.saturating_add(num_objects * offset_int_size) > bytes.len() - 32
+        || offset_table_off.checked_add(table_bytes).is_none_or(|end| end > max_table_end)
     {
         return Err(BrushIoError::MalformedProcreate(
             "corrupt bplist00 trailer offsets".to_string(),

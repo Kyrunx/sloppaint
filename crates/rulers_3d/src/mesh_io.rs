@@ -440,10 +440,15 @@ fn read_fbx_prop(bytes: &[u8], pos: &mut usize) -> Result<FbxProp, Ruler3dError>
             *pos = end;
 
             let raw: Vec<u8> = if encoding == 1 {
-                let mut dec = ZlibDecoder::new(payload);
+                let mut dec = ZlibDecoder::new(payload).take(64 * 1024 * 1024 + 1);
                 let mut buf = Vec::new();
                 dec.read_to_end(&mut buf)
                     .map_err(|e| Ruler3dError::MalformedFbx(format!("zlib decode: {e}")))?;
+                if buf.len() > 64 * 1024 * 1024 {
+                    return Err(Ruler3dError::MalformedFbx(
+                        "FBX decompressed array exceeds 64 MiB limit".to_string(),
+                    ));
+                }
                 buf
             } else {
                 payload.to_vec()
@@ -451,29 +456,33 @@ fn read_fbx_prop(bytes: &[u8], pos: &mut usize) -> Result<FbxProp, Ruler3dError>
 
             match code {
                 b'f' => {
-                    let mut out = Vec::with_capacity(elem_count);
-                    for chunk in raw.as_chunks::<4>().0.iter().take(elem_count) {
+                    let count = elem_count.min(raw.len() / 4);
+                    let mut out = Vec::with_capacity(count);
+                    for chunk in raw.as_chunks::<4>().0.iter().take(count) {
                         out.push(f64::from(f32::from_le_bytes(*chunk)));
                     }
                     Ok(FbxProp::FloatArray(out))
                 }
                 b'd' => {
-                    let mut out = Vec::with_capacity(elem_count);
-                    for chunk in raw.as_chunks::<8>().0.iter().take(elem_count) {
+                    let count = elem_count.min(raw.len() / 8);
+                    let mut out = Vec::with_capacity(count);
+                    for chunk in raw.as_chunks::<8>().0.iter().take(count) {
                         out.push(f64::from_le_bytes(*chunk));
                     }
                     Ok(FbxProp::FloatArray(out))
                 }
                 b'i' => {
-                    let mut out = Vec::with_capacity(elem_count);
-                    for chunk in raw.as_chunks::<4>().0.iter().take(elem_count) {
+                    let count = elem_count.min(raw.len() / 4);
+                    let mut out = Vec::with_capacity(count);
+                    for chunk in raw.as_chunks::<4>().0.iter().take(count) {
                         out.push(i64::from(i32::from_le_bytes(*chunk)));
                     }
                     Ok(FbxProp::IntArray(out))
                 }
                 b'l' => {
-                    let mut out = Vec::with_capacity(elem_count);
-                    for chunk in raw.as_chunks::<8>().0.iter().take(elem_count) {
+                    let count = elem_count.min(raw.len() / 8);
+                    let mut out = Vec::with_capacity(count);
+                    for chunk in raw.as_chunks::<8>().0.iter().take(count) {
                         out.push(i64::from_le_bytes(*chunk));
                     }
                     Ok(FbxProp::IntArray(out))
@@ -906,5 +915,29 @@ Objects:  {
         assert_eq!(m.indices, vec![0, 1, 2]);
 
         assert!(parse_fbx_bytes("Bad", b"not fbx").is_err());
+
+        // Crafted binary FBX claiming huge array element count must reject cleanly without OOM.
+        let mut fake_fbx = Vec::from(&b"Kaydara FBX Binary  \x00\x1a\x00"[..]);
+        fake_fbx.extend_from_slice(&7400u32.to_le_bytes());
+        fake_fbx.extend_from_slice(&60u32.to_le_bytes());
+        fake_fbx.extend_from_slice(&1u32.to_le_bytes());
+        fake_fbx.extend_from_slice(&20u32.to_le_bytes());
+        fake_fbx.push(1);
+        fake_fbx.push(b'X');
+        fake_fbx.push(b'f');
+        fake_fbx.extend_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
+        fake_fbx.extend_from_slice(&0u32.to_le_bytes());
+        fake_fbx.extend_from_slice(&0u32.to_le_bytes());
+        assert!(parse_fbx_bytes("CorruptArray", &fake_fbx).is_err());
+
+        // Missing referenced .mtl on disk falls back gracefully for .obj loading.
+        let tmp_dir = std::env::temp_dir().join("sloppaint_obj_missing_mtl");
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let obj_path = tmp_dir.join("missing_mtl.obj");
+        std::fs::write(&obj_path, "mtllib nonexistent.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")
+            .unwrap();
+        let obj_mesh = load_mesh_file(&obj_path).unwrap();
+        assert_eq!(obj_mesh.indices, vec![0, 1, 2]);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

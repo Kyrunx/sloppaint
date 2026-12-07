@@ -72,7 +72,16 @@ fn run_native_dialog(kind: DialogKind, default_name: &str) -> Result<Option<Path
     {
         run_macos_dialog(kind, default_name)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    #[cfg(target_os = "android")]
+    {
+        crate::mobile_stubs::run_android_native_dialog(kind, default_name)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "android"
+    )))]
     {
         let _ = (kind, default_name);
         Err("Native file explorer is unavailable on this platform; use drag & drop or path bar.".to_string())

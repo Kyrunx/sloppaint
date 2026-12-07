@@ -568,10 +568,13 @@ impl PaintGpuPipeline {
 
     /// Uploads an imported grayscale brush tip alpha mask (or clears back to procedural circle).
     pub fn set_brush_tip(&mut self, device: &wgpu::Device, tip: Option<&brush_io::TipBitmap>) {
+        let max_bytes = device.limits().max_storage_buffer_binding_size as usize;
         if let Some(bmp) = tip
             && bmp.width > 0
             && bmp.height > 0
+            && bmp.width.saturating_mul(bmp.height) as usize == bmp.alpha.len()
             && !bmp.alpha.is_empty()
+            && bmp.alpha.len().saturating_mul(4) <= max_bytes
         {
             self.tip_mask_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("brush_tip_mask"),
@@ -593,10 +596,13 @@ impl PaintGpuPipeline {
 
     /// Uploads an imported grayscale paper/grain texture (or restores procedural cold-press paper grain).
     pub fn set_brush_grain(&mut self, device: &wgpu::Device, grain: Option<&brush_io::TipBitmap>) {
+        let max_bytes = device.limits().max_storage_buffer_binding_size as usize;
         if let Some(bmp) = grain
             && bmp.width > 0
             && bmp.height > 0
+            && bmp.width.saturating_mul(bmp.height) as usize == bmp.alpha.len()
             && !bmp.alpha.is_empty()
+            && bmp.alpha.len().saturating_mul(4) <= max_bytes
         {
             self.grain_mask_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("brush_grain_mask"),

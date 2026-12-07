@@ -106,6 +106,22 @@ pub fn tiles_in_radius(center: Vec2, radius: f32) -> Vec<TileCoord> {
     out
 }
 
+/// Computes all [`TileCoord`]s intersecting the half-open canvas rect `[x0, x1) x [y0, y1)`.
+#[must_use]
+pub fn tiles_in_rect(x0: i32, y0: i32, x1: i32, y1: i32) -> Vec<TileCoord> {
+    if x1 <= x0 || y1 <= y0 {
+        return Vec::new();
+    }
+    let ts = TILE_SIZE as i32;
+    let mut out = Vec::new();
+    for ty in y0.div_euclid(ts)..=(y1 - 1).div_euclid(ts) {
+        for tx in x0.div_euclid(ts)..=(x1 - 1).div_euclid(ts) {
+            out.push(TileCoord { x: tx, y: ty });
+        }
+    }
+    out
+}
+
 fn dab_mask(dist: f32, radius: f32, hardness: f32) -> f32 {
     if radius <= 0.0 || dist >= radius {
         return 0.0;
@@ -366,17 +382,23 @@ pub fn apply_smudge_dab(
     center: Vec2,
     params: &ToolParams,
 ) -> Vec<TileCoord> {
-    if params.radius_px <= 0.0 || params.strength <= 0.0 {
+    if params.radius_px <= 0.0
+        || params.strength <= 0.0
+        || !prev_center.is_finite()
+        || !center.is_finite()
+    {
         return Vec::new();
     }
-    let delta = center - prev_center;
-    if delta.length_squared() < 1e-6 {
+    let raw_delta = center - prev_center;
+    if raw_delta.length_squared() < 1e-6 {
         return Vec::new();
     }
+    let max_pull_span = (params.radius_px * 2.0 + 32.0).min(256.0);
+    let delta = raw_delta.clamp_length_max(max_pull_span);
 
-    let r_ceil = params.radius_px.ceil() as i32 + 1;
-    let dx_pad = delta.x.abs().ceil() as i32 + 3;
-    let dy_pad = delta.y.abs().ceil() as i32 + 3;
+    let r_ceil = (params.radius_px.ceil() as i32 + 1).clamp(1, 512);
+    let dx_pad = (delta.x.abs().ceil() as i32 + 3).min(260);
+    let dy_pad = (delta.y.abs().ceil() as i32 + 3).min(260);
 
     let min_x = center.x.floor() as i32 - r_ceil;
     let max_x = center.x.ceil() as i32 + r_ceil + 1;
@@ -587,16 +609,21 @@ pub fn apply_liquify_dab(
     center: Vec2,
     params: &ToolParams,
 ) -> Vec<TileCoord> {
-    if params.radius_px <= 0.0 || params.strength <= 0.0 {
+    if params.radius_px <= 0.0
+        || params.strength <= 0.0
+        || !prev_center.is_finite()
+        || !center.is_finite()
+    {
         return Vec::new();
     }
-    let delta = center - prev_center;
-    if matches!(params.liquify_mode, LiquifyMode::Push) && delta.length_squared() < 1e-6 {
+    let raw_delta = center - prev_center;
+    if matches!(params.liquify_mode, LiquifyMode::Push) && raw_delta.length_squared() < 1e-6 {
         return Vec::new();
     }
+    let delta = raw_delta.clamp_length_max((params.radius_px * 1.5 + 24.0).min(256.0));
 
-    let r_ceil = params.radius_px.ceil() as i32 + 1;
-    let margin = (delta.length().ceil() as i32) + (params.radius_px * 0.4).ceil() as i32 + 4;
+    let r_ceil = (params.radius_px.ceil() as i32 + 1).clamp(1, 512);
+    let margin = ((delta.length().ceil() as i32) + (params.radius_px * 0.4).ceil() as i32 + 4).min(280);
     let min_x = center.x.floor() as i32 - r_ceil;
     let max_x = center.x.ceil() as i32 + r_ceil + 1;
     let min_y = center.y.floor() as i32 - r_ceil;
@@ -671,16 +698,22 @@ pub fn apply_lasso_fill(
     let mut min_y = f32::INFINITY;
     let mut max_y = f32::NEG_INFINITY;
     for pt in polygon {
+        if !pt.is_finite() {
+            continue;
+        }
         min_x = min_x.min(pt.x);
         max_x = max_x.max(pt.x);
         min_y = min_y.min(pt.y);
         max_y = max_y.max(pt.y);
     }
+    if !min_x.is_finite() || !max_x.is_finite() || !min_y.is_finite() || !max_y.is_finite() {
+        return Vec::new();
+    }
 
     let x0 = min_x.floor() as i32;
-    let x1 = max_x.ceil() as i32 + 1;
+    let x1 = (max_x.ceil() as i32 + 1).min(x0.saturating_add(8192));
     let y0 = min_y.floor() as i32;
-    let y1 = max_y.ceil() as i32 + 1;
+    let y1 = (max_y.ceil() as i32 + 1).min(y0.saturating_add(8192));
 
     let sub_offsets = [
         Vec2::new(0.25, 0.25),
@@ -784,7 +817,13 @@ pub fn apply_bucket_fill(
 
     let w = doc_width as usize;
     let h = doc_height as usize;
-    let mut visited = vec![false; w * h];
+    let Some(pixel_count) = w.checked_mul(h) else {
+        return Vec::new();
+    };
+    if pixel_count > 67_108_864 {
+        return Vec::new();
+    }
+    let mut visited = vec![false; pixel_count];
     let mut queue = VecDeque::new();
     queue.push_back(seed);
     visited[(seed.1 as usize) * w + (seed.0 as usize)] = true;
@@ -960,5 +999,44 @@ mod tests {
         let filled = pick_color(&grid, 8, 8).unwrap();
         assert!((filled.b - 0.9).abs() < 1e-5);
         assert!(pick_color(&grid, 2, 2).is_none());
+    }
+
+    #[test]
+    fn fast_drag_across_tile_boundary_snapshots_intermediate_tiles_for_undo() {
+        let mut grid = TileGrid::new();
+        // Paint across tiles (0,0), (1,0), and (2,0) across y=128.
+        for x in 240..540 {
+            grid.set_pixel(x, 128, [0.9, 0.2, 0.2, 1.0]);
+        }
+        let params = ToolParams {
+            radius_px: 12.0,
+            strength: 0.9,
+            ..Default::default()
+        };
+        let mut session = crate::ToolSession::begin(
+            ToolKind::Eraser,
+            params,
+            [1024, 512],
+            [0.0; 4],
+            1,
+            Vec2::new(240.0, 128.0),
+            &mut grid,
+        );
+        // Single high-speed jump spanning from tile 0 across tile 1 into tile 2!
+        let touched = session.move_to(Vec2::new(530.0, 128.0), &mut grid);
+        assert!(touched.contains(&TileCoord { x: 1, y: 0 }));
+
+        let (mid_c, mid_lx, mid_ly) = TileGrid::canvas_to_tile(384, 128);
+        let after_erase = grid.get_tile(mid_c).unwrap().get_pixel(mid_lx, mid_ly).unwrap();
+        assert!(after_erase[3] < 0.2);
+
+        let entry = session.end(&mut grid).history_entry.unwrap();
+        let mut history = crate::HistoryStack::default();
+        history.push(entry);
+        let undone = history.pop_undo().unwrap();
+        crate::HistoryStack::apply_entry(&mut grid, &undone, true);
+
+        let restored = grid.get_tile(mid_c).unwrap().get_pixel(mid_lx, mid_ly).unwrap();
+        assert!((restored[0] - 0.9).abs() < 1e-5 && restored[3] > 0.99);
     }
 }

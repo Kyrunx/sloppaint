@@ -326,15 +326,27 @@ pub fn build_sprite_sheet(
             let cell_w = prepared.iter().map(|p| p.crop_w).max().unwrap_or(1);
             let cell_h = prepared.iter().map(|p| p.crop_h).max().unwrap_or(1);
             let rows = n.div_ceil(cols);
+            let stride_x = cell_w.checked_add(pad).ok_or(AnimError::Overflow("sheet stride x"))?;
+            let stride_y = cell_h.checked_add(pad).ok_or(AnimError::Overflow("sheet stride y"))?;
             for idx in 0..prepared.len() {
                 let c = (idx as u32) % cols;
                 let r = (idx as u32) / cols;
-                let x = pad + c * (cell_w + pad);
-                let y = pad + r * (cell_h + pad);
+                let x = pad
+                    .checked_add(c.checked_mul(stride_x).ok_or(AnimError::Overflow("sheet cell x"))?)
+                    .ok_or(AnimError::Overflow("sheet cell x"))?;
+                let y = pad
+                    .checked_add(r.checked_mul(stride_y).ok_or(AnimError::Overflow("sheet cell y"))?)
+                    .ok_or(AnimError::Overflow("sheet cell y"))?;
                 placements.push((x, y));
             }
-            let w = cols * cell_w + (cols + 1) * pad;
-            let h = rows * cell_h + (rows + 1) * pad;
+            let w = cols
+                .checked_mul(cell_w)
+                .and_then(|cw| (cols + 1).checked_mul(pad).and_then(|pw| cw.checked_add(pw)))
+                .ok_or(AnimError::Overflow("sprite sheet width"))?;
+            let h = rows
+                .checked_mul(cell_h)
+                .and_then(|ch| (rows + 1).checked_mul(pad).and_then(|ph| ch.checked_add(ph)))
+                .ok_or(AnimError::Overflow("sprite sheet height"))?;
             (w.max(1), h.max(1))
         }
         SpriteSheetLayout::PackedShelf => {

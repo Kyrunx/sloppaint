@@ -192,26 +192,71 @@ impl Document {
         find_in_slice_mut(&mut self.layers, id)
     }
 
-    /// Removes a top-level layer by ID (refuses to delete the final layer).
+    /// Removes a layer anywhere in the hierarchy by ID (refuses to delete the final top-level layer).
     ///
     /// # Errors
     ///
     /// Returns [`LayerError::CannotRemoveLastLayer`] or [`LayerError::NotFound`].
     pub fn remove_layer(&mut self, id: LayerId) -> Result<Layer, LayerError> {
-        if self.layers.len() <= 1 {
+        if self.layers.len() <= 1 && self.layers.iter().any(|l| l.id == id) {
             return Err(LayerError::CannotRemoveLastLayer);
         }
-        let pos = self
-            .layers
-            .iter()
-            .position(|l| l.id == id)
-            .ok_or(LayerError::NotFound(id))?;
-        let removed = self.layers.remove(pos);
-        if self.active_layer == id {
-            let fallback = pos.min(self.layers.len() - 1);
-            self.active_layer = self.layers[fallback].id;
+        let removed = take_layer_in_slice(&mut self.layers, id).ok_or(LayerError::NotFound(id))?;
+        if (self.active_layer == id || self.find_layer(self.active_layer).is_none())
+            && let Some(first) = self.layers.first()
+        {
+            self.active_layer = first.id;
         }
         Ok(removed)
+    }
+
+    /// Returns `true` if `ancestor_id` equals `descendant_id` or contains it inside a nested group.
+    #[must_use]
+    pub fn layer_contains(&self, ancestor_id: LayerId, descendant_id: LayerId) -> bool {
+        self.find_layer(ancestor_id)
+            .is_some_and(|l| layer_subtree_contains(l, descendant_id))
+    }
+
+    /// Moves `source_id` directly above (`place_above = true`) or below (`place_above = false`)
+    /// `target_id` anywhere in the layer/group hierarchy.
+    pub fn move_layer_relative(
+        &mut self,
+        source_id: LayerId,
+        target_id: LayerId,
+        place_above: bool,
+    ) -> bool {
+        if source_id == target_id
+            || self.layer_contains(source_id, target_id)
+            || self.find_layer(target_id).is_none()
+        {
+            return false;
+        }
+        let Some(source) = take_layer_in_slice(&mut self.layers, source_id) else {
+            return false;
+        };
+        insert_relative_in_slice(&mut self.layers, target_id, source, place_above)
+    }
+
+    /// Groups `source_id` onto `target_id`: if `target_id` is already a group, moves `source_id`
+    /// inside it; otherwise wraps `[target, source]` into a new layer group in place.
+    pub fn group_layers(&mut self, source_id: LayerId, target_id: LayerId) -> bool {
+        if source_id == target_id
+            || self.layer_contains(source_id, target_id)
+            || self.layer_contains(target_id, source_id)
+            || self.find_layer(target_id).is_none()
+        {
+            return false;
+        }
+        let Some(source) = take_layer_in_slice(&mut self.layers, source_id) else {
+            return false;
+        };
+        let new_group_id = self.alloc_id();
+        if group_with_target_in_slice(&mut self.layers, target_id, source, new_group_id) {
+            self.active_layer = source_id;
+            true
+        } else {
+            false
+        }
     }
 
     /// Moves a top-level layer one slot toward the top of the stack.
@@ -415,6 +460,102 @@ fn render_layer_buffer(layer: &Layer, width: u32, height: u32) -> Vec<[f32; 4]> 
     buf
 }
 
+fn layer_subtree_contains(layer: &Layer, id: LayerId) -> bool {
+    if layer.id == id {
+        return true;
+    }
+    if let LayerKind::Group { children } = &layer.kind {
+        return children.iter().any(|c| layer_subtree_contains(c, id));
+    }
+    false
+}
+
+fn take_layer_in_slice(layers: &mut Vec<Layer>, id: LayerId) -> Option<Layer> {
+    if let Some(pos) = layers.iter().position(|l| l.id == id) {
+        return Some(layers.remove(pos));
+    }
+    for layer in layers {
+        if let LayerKind::Group { children } = &mut layer.kind
+            && let Some(found) = take_layer_in_slice(children, id)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn insert_relative_in_slice(
+    layers: &mut Vec<Layer>,
+    target_id: LayerId,
+    source: Layer,
+    place_above: bool,
+) -> bool {
+    let mut pending = Some(source);
+    insert_relative_rec(layers, target_id, &mut pending, place_above)
+}
+
+fn insert_relative_rec(
+    layers: &mut Vec<Layer>,
+    target_id: LayerId,
+    pending: &mut Option<Layer>,
+    place_above: bool,
+) -> bool {
+    if let Some(pos) = layers.iter().position(|l| l.id == target_id)
+        && let Some(src) = pending.take()
+    {
+        let idx = if place_above { pos + 1 } else { pos };
+        layers.insert(idx, src);
+        return true;
+    }
+    for layer in layers {
+        if let LayerKind::Group { children } = &mut layer.kind
+            && insert_relative_rec(children, target_id, pending, place_above)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn group_with_target_in_slice(
+    layers: &mut [Layer],
+    target_id: LayerId,
+    source: Layer,
+    new_group_id: LayerId,
+) -> bool {
+    let mut pending = Some(source);
+    group_with_target_rec(layers, target_id, &mut pending, new_group_id)
+}
+
+fn group_with_target_rec(
+    layers: &mut [Layer],
+    target_id: LayerId,
+    pending: &mut Option<Layer>,
+    new_group_id: LayerId,
+) -> bool {
+    if let Some(pos) = layers.iter().position(|l| l.id == target_id)
+        && let Some(src) = pending.take()
+    {
+        if let LayerKind::Group { children } = &mut layers[pos].kind {
+            children.push(src);
+        } else {
+            let placeholder = Layer::new_raster(new_group_id, String::new());
+            let target = std::mem::replace(&mut layers[pos], placeholder);
+            let group_name = format!("{} Group", target.name);
+            layers[pos] = Layer::new_group(new_group_id, group_name, vec![target, src]);
+        }
+        return true;
+    }
+    for layer in layers {
+        if let LayerKind::Group { children } = &mut layer.kind
+            && group_with_target_rec(children, target_id, pending, new_group_id)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,5 +608,48 @@ mod tests {
         assert!((flat[0][0] - 0.7152).abs() < 1e-4);
         assert_eq!(flat[0][0], flat[0][1]);
         assert_eq!(flat[0][1], flat[0][2]);
+    }
+
+    #[test]
+    fn layer_drag_reorder_grouping_and_nested_delete_work() {
+        let mut doc = Document::new(4, 4).unwrap();
+        let l1 = doc.active_layer;
+        let l2 = doc.add_raster_layer("Lineart");
+        let l3 = doc.add_raster_layer("Shading");
+        assert_eq!(
+            doc.layers.iter().map(|l| l.id).collect::<Vec<_>>(),
+            vec![l1, l2, l3]
+        );
+
+        // Move Shading (l3) below Base (l1).
+        assert!(doc.move_layer_relative(l3, l1, false));
+        assert_eq!(
+            doc.layers.iter().map(|l| l.id).collect::<Vec<_>>(),
+            vec![l3, l1, l2]
+        );
+
+        // Drop Lineart (l2) ON TOP of Base (l1) -> wraps into a Group [l1, l2].
+        assert!(doc.group_layers(l2, l1));
+        assert_eq!(doc.layers.len(), 2);
+        let grp_id = doc.layers[1].id;
+        assert!(doc.layer_contains(grp_id, l1));
+        assert!(doc.layer_contains(grp_id, l2));
+        // Grouping a group inside its own child must be rejected safely.
+        assert!(!doc.group_layers(grp_id, l1));
+        assert!(!doc.move_layer_relative(grp_id, l2, true));
+
+        // Drop Shading (l3) onto the Group -> moves inside Group children.
+        assert!(doc.group_layers(l3, grp_id));
+        assert_eq!(doc.layers.len(), 1);
+        assert!(doc.layer_contains(grp_id, l3));
+
+        // Removing a child inside the sole top-level Group must succeed.
+        assert!(doc.remove_layer(l2).is_ok());
+        assert!(!doc.layer_contains(grp_id, l2));
+        // Removing the sole top-level Group itself must still be rejected.
+        assert!(matches!(
+            doc.remove_layer(grp_id),
+            Err(LayerError::CannotRemoveLastLayer)
+        ));
     }
 }

@@ -29,13 +29,23 @@ if [[ -z "$BUILD_TOOLS_DIR" ]] || [[ -z "$PLATFORM_JAR" ]]; then
 fi
 
 AAPT2="$BUILD_TOOLS_DIR/aapt2"
+D8="$BUILD_TOOLS_DIR/d8"
 ZIPALIGN="$BUILD_TOOLS_DIR/zipalign"
 APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
 
 STAGE="$ROOT_DIR/target/android/stage"
 OUT_APK="$ROOT_DIR/target/android/sloppaint.apk"
 rm -rf "$STAGE"
-mkdir -p "$STAGE/jniLibs" "$STAGE/compiled_res"
+mkdir -p "$STAGE/jniLibs" "$STAGE/compiled_res" "$STAGE/java_classes" "$STAGE/apk_contents/lib/arm64-v8a"
+
+echo "==> Compiling Android Java activity bridge..."
+javac -source 11 -target 11 -Xlint:-options -classpath "$PLATFORM_JAR" -d "$STAGE/java_classes" \
+    "$ROOT_DIR/android/src/com/sloppaint/app/SlopPaintActivity.java"
+CLASS_FILES=()
+while IFS= read -r -d '' f; do
+    CLASS_FILES+=("$f")
+done < <(find "$STAGE/java_classes" -name '*.class' -print0)
+"$D8" --min-api 26 --lib "$PLATFORM_JAR" --output "$STAGE/apk_contents" "${CLASS_FILES[@]}"
 
 echo "==> Building libapp_shell.so (arm64-v8a) via cargo-ndk..."
 (cd "$ROOT_DIR" && cargo ndk -t arm64-v8a -P 26 -o "$STAGE/jniLibs" build --release -p app_shell)
@@ -49,14 +59,15 @@ echo "==> Compiling resources and manifest with aapt2..."
     -R "$STAGE/res.flata" \
     --auto-add-overlay
 
-echo "==> Packaging native library into APK..."
-mkdir -p "$STAGE/apk_contents/lib/arm64-v8a"
+echo "==> Packaging dex and native library into APK..."
 cp "$STAGE/jniLibs/arm64-v8a/libapp_shell.so" "$STAGE/apk_contents/lib/arm64-v8a/"
 cp "$STAGE/base.apk" "$STAGE/unaligned.apk"
 (cd "$STAGE/apk_contents" && python3 -c '
-import zipfile, pathlib
+import zipfile
 with zipfile.ZipFile("../unaligned.apk", "a", compression=zipfile.ZIP_STORED) as zf:
     zf.write("lib/arm64-v8a/libapp_shell.so")
+with zipfile.ZipFile("../unaligned.apk", "a", compression=zipfile.ZIP_DEFLATED) as zf:
+    zf.write("classes.dex")
 ')
 
 echo "==> Aligning and signing APK..."

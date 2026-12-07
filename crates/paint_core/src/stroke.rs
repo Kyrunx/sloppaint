@@ -22,6 +22,9 @@ const SAMPLES_PER_SEGMENT: usize = 24;
 /// centripetal Catmull-Rom parameterization from dividing by zero.
 const MIN_KNOT_STEP: f32 = 1e-4;
 
+/// Upper bound on dabs emitted per stroke to protect memory/FPS on extreme speed sweeps.
+const MAX_DABS_PER_STROKE: usize = 65_536;
+
 /// Builds the stroke's dab geometry from stylus samples.
 #[derive(Debug, Clone, Default)]
 pub struct StrokeEngine {
@@ -38,8 +41,11 @@ impl StrokeEngine {
         Self::default()
     }
 
-    /// Appends a stylus sample to the current stroke.
+    /// Appends a finite stylus sample to the current stroke.
     pub fn push_point(&mut self, point: StylusPoint) {
+        if !point.pos.is_finite() || !point.pressure.is_finite() {
+            return;
+        }
         self.points.push(point);
     }
 
@@ -144,10 +150,15 @@ impl StrokeEngine {
 
                     // Centripetal knots (alpha = 0.5).
                     let knots = CrKnots::new(c0, c1, c2, c3);
+                    let seg_len = c1.distance(c2);
+                    let steps = if seg_len > 256.0 {
+                        ((seg_len / 12.0).ceil() as usize).clamp(SAMPLES_PER_SEGMENT, 96)
+                    } else {
+                        SAMPLES_PER_SEGMENT
+                    };
 
-                    for k in 0..=SAMPLES_PER_SEGMENT {
-                        let u =
-                            knots.t1 + (knots.t2 - knots.t1) * (k as f32 / SAMPLES_PER_SEGMENT as f32);
+                    for k in 0..=steps {
+                        let u = knots.t1 + (knots.t2 - knots.t1) * (k as f32 / steps as f32);
                         let pos = cr_point(c0, c1, c2, c3, &knots, u);
                         let pressure = p1 + (p2 - p1) * ((u - knots.t1) / (knots.t2 - knots.t1));
                         out.push((pos, pressure));
@@ -231,11 +242,17 @@ fn resample_evenly(samples: &[(Vec2, f32)], spacing: f32) -> Vec<(Vec2, f32)> {
         return vec![samples[0]];
     }
 
-    let count = (total / spacing).floor() as usize;
+    let safe_spacing = spacing.max(0.25);
+    let count = ((total / safe_spacing).floor() as usize).min(MAX_DABS_PER_STROKE.saturating_sub(1));
+    let actual_spacing = if count > 0 {
+        (total / count as f32).max(safe_spacing)
+    } else {
+        safe_spacing
+    };
     let mut out = Vec::with_capacity(count + 1);
     let mut idx = 0usize;
     for k in 0..=count {
-        let target = k as f32 * spacing;
+        let target = (k as f32 * actual_spacing).min(total);
         // Advance the segment cursor until `target` falls in this segment.
         while idx + 2 < lengths.len() && lengths[idx + 1] < target {
             idx += 1;
@@ -445,5 +462,24 @@ mod tests {
         assert_eq!(resample_evenly(&flat, 1.0).len(), 1);
         // Empty input -> empty output.
         assert!(resample_evenly(&[], 1.0).is_empty());
+    }
+
+    #[test]
+    fn high_speed_and_non_finite_stroke_points_stay_bounded_and_safe() {
+        let mut engine = StrokeEngine::new();
+        engine.push_point(point(f32::NAN, 10.0, 1.0));
+        engine.push_point(point(0.0, 0.0, 1.0));
+        engine.push_point(point(4500.0, 1200.0, 0.9));
+        engine.push_point(point(9000.0, 100.0, 0.8));
+
+        let params = BrushPresetParams {
+            radius_px: 2.0,
+            spacing_ratio: 0.05,
+            ..Default::default()
+        };
+        let dabs = engine.dabs(&params, BLUE);
+        assert!(!dabs.is_empty());
+        assert!(dabs.len() <= MAX_DABS_PER_STROKE);
+        assert!(dabs.iter().all(|d| d.pos[0].is_finite() && d.pos[1].is_finite()));
     }
 }

@@ -582,6 +582,9 @@ impl<'a> SqliteDb<'a> {
 
                     let payload_size = usize::try_from(payload_len)
                         .map_err(|_| BrushIoError::Overflow("SQLite payload length"))?;
+                    if payload_size > self.bytes.len().saturating_mul(2).min(64 * 1024 * 1024) {
+                        return Err(BrushIoError::Overflow("SQLite cell payload exceeds database size"));
+                    }
                     let payload = if payload_size <= max_local {
                         page.get(p..p + payload_size).ok_or_else(|| {
                             BrushIoError::InvalidSqlite("inline cell payload out of bounds".to_string())

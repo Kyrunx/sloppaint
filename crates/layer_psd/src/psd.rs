@@ -145,7 +145,7 @@ pub fn import_psd(bytes: &[u8]) -> Result<Document, PsdError> {
     let depth = read_u16(&mut cur)?;
     let color_mode = read_u16(&mut cur)?;
 
-    if width == 0 || height == 0 {
+    if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
         return Err(PsdError::InvalidDimensions { width, height });
     }
     if depth != 8 {
@@ -163,6 +163,9 @@ pub fn import_psd(bytes: &[u8]) -> Result<Document, PsdError> {
 
     // Layer and Mask info
     let layer_mask_len = read_u32(&mut cur)?;
+    if (layer_mask_len as usize) > bytes.len() {
+        return Err(PsdError::Malformed("PSD layer mask length exceeds file size"));
+    }
     let mut doc = Document::new(width, height).map_err(|_| PsdError::InvalidDimensions {
         width,
         height,
@@ -446,6 +449,9 @@ fn parse_layer_mask_section(
     if layer_count == 0 {
         return Ok(Vec::new());
     }
+    if layer_count > 4096 {
+        return Err(PsdError::Malformed("excessive PSD layer count"));
+    }
 
     let mut records = Vec::with_capacity(layer_count);
     for _ in 0..layer_count {
@@ -454,6 +460,9 @@ fn parse_layer_mask_section(
         let bottom = read_i32(&mut cur)?;
         let right = read_i32(&mut cur)?;
         let num_channels = read_u16(&mut cur)? as usize;
+        if num_channels > 32 {
+            return Err(PsdError::Malformed("excessive PSD channel count"));
+        }
         let mut channels = Vec::with_capacity(num_channels);
         for _ in 0..num_channels {
             let ch_id = read_i16(&mut cur)?;
@@ -476,6 +485,9 @@ fn parse_layer_mask_section(
         let _filler = read_u8(&mut cur)?;
 
         let extra_len = read_u32(&mut cur)? as usize;
+        if extra_len > lm_buf.len().saturating_sub(cur.position() as usize) {
+            return Err(PsdError::Malformed("truncated PSD layer extra data"));
+        }
         let mut extra_buf = vec![0u8; extra_len];
         cur.read_exact(&mut extra_buf)?;
 
@@ -498,8 +510,11 @@ fn parse_layer_mask_section(
     // Reconstruct bottom-to-top hierarchy using `lsct` group open/close markers.
     let mut stack: Vec<Vec<Layer>> = vec![Vec::new()];
     for rec in records {
-        let rw = (rec.right - rec.left).max(0) as u32;
-        let rh = (rec.bottom - rec.top).max(0) as u32;
+        let rw = rec.right.saturating_sub(rec.left).max(0) as u32;
+        let rh = rec.bottom.saturating_sub(rec.top).max(0) as u32;
+        if rw > 16_384 || rh > 16_384 {
+            return Err(PsdError::Overflow);
+        }
 
         // Read channel pixel planes in record order.
         let mut plane_r = None;
@@ -508,7 +523,11 @@ fn parse_layer_mask_section(
         let mut plane_a = None;
 
         for (ch_id, ch_len) in &rec.channels {
-            let mut ch_buf = vec![0u8; *ch_len as usize];
+            let len_usize = *ch_len as usize;
+            if len_usize > lm_buf.len().saturating_sub(cur.position() as usize) {
+                return Err(PsdError::Malformed("truncated PSD channel payload"));
+            }
+            let mut ch_buf = vec![0u8; len_usize];
             cur.read_exact(&mut ch_buf)?;
             if rw > 0 && rh > 0 && ch_buf.len() >= 2 {
                 let mut ch_cur = Cursor::new(&ch_buf);
@@ -687,6 +706,9 @@ fn decode_planar_image<R: Read>(
 ) -> Result<Vec<Vec<u8>>, PsdError> {
     let ch_count = channels as usize;
     let row_count = height as usize;
+    if ch_count > 32 || width > 16_384 || height > 16_384 {
+        return Err(PsdError::Overflow);
+    }
     let plane_len = (width as usize)
         .checked_mul(row_count)
         .ok_or(PsdError::Overflow)?;
@@ -702,16 +724,20 @@ fn decode_planar_image<R: Read>(
             Ok(planes)
         }
         1 => {
-            let total_rows = ch_count * row_count;
+            let total_rows = ch_count.checked_mul(row_count).ok_or(PsdError::Overflow)?;
             let mut counts = Vec::with_capacity(total_rows);
             for _ in 0..total_rows {
                 counts.push(read_u16(reader)? as usize);
             }
+            let max_packed_row = (width as usize).saturating_mul(2).saturating_add(256);
             let mut planes = Vec::with_capacity(ch_count);
             for c in 0..ch_count {
                 let mut plane = Vec::with_capacity(plane_len);
                 for r in 0..row_count {
                     let cnt = counts[c * row_count + r];
+                    if cnt > max_packed_row {
+                        return Err(PsdError::Malformed("excessive PackBits scanline byte count"));
+                    }
                     let mut packed = vec![0u8; cnt];
                     reader.read_exact(&mut packed)?;
                     let row = packbits_decode(&packed, width as usize)?;
@@ -924,5 +950,20 @@ mod tests {
     fn malformed_psd_returns_typed_errors_without_panicking() {
         assert!(matches!(import_psd(b"NOTP"), Err(PsdError::InvalidSignature)));
         assert!(import_psd(b"8BPS\x00\x02").is_err());
+
+        // Header claiming giant layer mask length larger than file size must reject cleanly without OOM.
+        let mut fake_mask = Vec::new();
+        fake_mask.extend_from_slice(b"8BPS");
+        fake_mask.extend_from_slice(&1u16.to_be_bytes());
+        fake_mask.extend_from_slice(&[0u8; 6]);
+        fake_mask.extend_from_slice(&4u16.to_be_bytes());
+        fake_mask.extend_from_slice(&32u32.to_be_bytes());
+        fake_mask.extend_from_slice(&32u32.to_be_bytes());
+        fake_mask.extend_from_slice(&8u16.to_be_bytes());
+        fake_mask.extend_from_slice(&3u16.to_be_bytes());
+        fake_mask.extend_from_slice(&0u32.to_be_bytes());
+        fake_mask.extend_from_slice(&0u32.to_be_bytes());
+        fake_mask.extend_from_slice(&0x7FFF_FFFFu32.to_be_bytes());
+        assert!(import_psd(&fake_mask).is_err());
     }
 }

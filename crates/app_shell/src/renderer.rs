@@ -19,7 +19,7 @@ use paint_core::{TileCoord, TileGrid};
 use rulers_3d::{Mesh3D, SnapStrokeLock, builtin_mannequin, load_mesh_file};
 use tools_engine::{
     CanvasClipboard, FloatingTransform, HistoryBuilder, HistoryStack, SelectShape, SelectionMask,
-    ToolKind, ToolSession, copy_selected_pixels, cut_selected_pixels,
+    ToolKind, ToolSession, TransformParams, copy_selected_pixels, cut_selected_pixels,
 };
 use winit::window::Window;
 
@@ -28,7 +28,11 @@ use crate::native_dialog::{DialogKind, PendingDialog};
 use crate::paint_gpu::{Camera2D, DabRenderOptions, DabShapeGpu, PaintGpuPipeline};
 use crate::profiling::FrameProfiler;
 use crate::ref_3d_gpu::Ref3dGpuPipeline;
-use crate::ui::{CanvasOverlay, ReferenceImageData, StudioState, UiActions, draw_studio_ui};
+use crate::ui::{
+    CanvasOverlay, ColorPalette, ReferenceImageData, StudioState, UiActions,
+    apply_workspace_layout, decode_palettes_file, draw_studio_ui, encode_palettes_file,
+    encode_workspace_layout,
+};
 
 fn default_brush_library_path() -> Option<std::path::PathBuf> {
     if let Some(dir) = crate::mobile_stubs::internal_config_dir() {
@@ -80,6 +84,57 @@ fn save_recent_slop_files(paths: &[String]) {
     }
     let body = paths.join("\n");
     let _ = std::fs::write(path, body);
+}
+
+fn default_palettes_path() -> Option<std::path::PathBuf> {
+    default_brush_library_path().and_then(|p| p.parent().map(|d| d.join("palettes.sloppal")))
+}
+
+fn load_palettes_from_disk() -> Vec<ColorPalette> {
+    let Some(path) = default_palettes_path() else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    decode_palettes_file(&text)
+}
+
+fn save_palettes_to_disk(palettes: &[ColorPalette]) {
+    let Some(path) = default_palettes_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, encode_palettes_file(palettes));
+}
+
+fn default_workspace_layout_path() -> Option<std::path::PathBuf> {
+    default_brush_library_path().and_then(|p| p.parent().map(|d| d.join("workspace.slopws")))
+}
+
+fn load_workspace_layout_into(studio: &mut StudioState) -> String {
+    if let Some(path) = default_workspace_layout_path()
+        && let Ok(text) = std::fs::read_to_string(path)
+    {
+        apply_workspace_layout(studio, &text);
+    }
+    encode_workspace_layout(studio)
+}
+
+fn save_workspace_layout_str(encoded: &str) {
+    let Some(path) = default_workspace_layout_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, encoded);
 }
 
 fn default_autosave_slop_path() -> std::path::PathBuf {
@@ -161,18 +216,24 @@ fn write_linear_image_centered(
     }
 }
 
-fn decode_image_file_rgba(path: &std::path::Path) -> Result<DecodedImageRgba, String> {
+fn decode_image_file_rgba(
+    path: &std::path::Path,
+    max_fit: [u32; 2],
+) -> Result<DecodedImageRgba, String> {
     let reader = image::ImageReader::open(path)
         .map_err(|e| e.to_string())?
         .with_guessed_format()
         .map_err(|e| e.to_string())?;
-    let dyn_img = reader.decode().map_err(|e| e.to_string())?;
+    let mut dyn_img = reader.decode().map_err(|e| e.to_string())?;
+    let max_w = max_fit[0].clamp(64, 4096);
+    let max_h = max_fit[1].clamp(64, 4096);
+    if dyn_img.width() > max_w || dyn_img.height() > max_h {
+        dyn_img = dyn_img.resize(max_w, max_h, image::imageops::FilterType::Triangle);
+    }
     let rgba8 = dyn_img.to_rgba8();
     let (width, height) = rgba8.dimensions();
-    if width == 0 || height == 0 || width > 8192 || height > 8192 {
-        return Err(format!(
-            "image dimensions {width}x{height} out of 1..=8192 range"
-        ));
+    if width == 0 || height == 0 {
+        return Err(format!("image dimensions {width}x{height} invalid"));
     }
     let srgb = rgba8.into_raw();
     let linear: Vec<[f32; 4]> = srgb
@@ -242,6 +303,233 @@ struct SelectDrag {
     points: Vec<Vec2>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransformHandle {
+    Corner(usize),
+    Edge(usize),
+    Rotate,
+    Move,
+}
+
+#[derive(Clone, Debug)]
+struct TransformDrag {
+    handle: TransformHandle,
+    last_canvas: Vec2,
+    start_params: TransformParams,
+    anchor_world: Vec2,
+    src_size: Vec2,
+    axis_u: Vec2,
+    axis_v: Vec2,
+    center_world: Vec2,
+    start_pointer_angle: f32,
+}
+
+fn compute_transform_rotate_handle_screen(corners_s: [[f32; 2]; 4], ppp: f32) -> [f32; 2] {
+    let top_mid = Vec2::new(
+        (corners_s[0][0] + corners_s[1][0]) * 0.5,
+        (corners_s[0][1] + corners_s[1][1]) * 0.5,
+    );
+    let bot_mid = Vec2::new(
+        (corners_s[2][0] + corners_s[3][0]) * 0.5,
+        (corners_s[2][1] + corners_s[3][1]) * 0.5,
+    );
+    let up = top_mid - bot_mid;
+    let dir = if up.length_squared() > 1e-4 {
+        up.normalize()
+    } else {
+        Vec2::new(0.0, -1.0)
+    };
+    let offset = 28.0 * ppp.max(0.5);
+    let p = top_mid + dir * offset;
+    [p.x, p.y]
+}
+
+fn hit_test_transform_handle(
+    screen_pos: [f32; 2],
+    corners_s: [[f32; 2]; 4],
+    rot_handle_s: [f32; 2],
+    ppp: f32,
+) -> TransformHandle {
+    let ppp = ppp.max(0.5);
+    let edge_w = Vec2::new(
+        corners_s[1][0] - corners_s[0][0],
+        corners_s[1][1] - corners_s[0][1],
+    )
+    .length();
+    let edge_h = Vec2::new(
+        corners_s[3][0] - corners_s[0][0],
+        corners_s[3][1] - corners_s[0][1],
+    )
+    .length();
+    let min_dim = edge_w.min(edge_h);
+    let box_hit_r = (14.0 * ppp).min((min_dim * 0.35).max(6.0 * ppp));
+    let rot_hit_r = 16.0 * ppp;
+
+    let pt = Vec2::new(screen_pos[0], screen_pos[1]);
+    let mut best_handle = TransformHandle::Move;
+    let mut best_d2 = f32::INFINITY;
+
+    let mut check = |candidate: [f32; 2], radius: f32, handle: TransformHandle| {
+        let d2 = pt.distance_squared(Vec2::new(candidate[0], candidate[1]));
+        if d2 <= radius * radius && d2 < best_d2 {
+            best_d2 = d2;
+            best_handle = handle;
+        }
+    };
+
+    check(rot_handle_s, rot_hit_r, TransformHandle::Rotate);
+    for (idx, c) in corners_s.iter().enumerate() {
+        check(*c, box_hit_r, TransformHandle::Corner(idx));
+    }
+    let edges_s = [
+        [
+            (corners_s[0][0] + corners_s[1][0]) * 0.5,
+            (corners_s[0][1] + corners_s[1][1]) * 0.5,
+        ],
+        [
+            (corners_s[1][0] + corners_s[2][0]) * 0.5,
+            (corners_s[1][1] + corners_s[2][1]) * 0.5,
+        ],
+        [
+            (corners_s[2][0] + corners_s[3][0]) * 0.5,
+            (corners_s[2][1] + corners_s[3][1]) * 0.5,
+        ],
+        [
+            (corners_s[3][0] + corners_s[0][0]) * 0.5,
+            (corners_s[3][1] + corners_s[0][1]) * 0.5,
+        ],
+    ];
+    for (idx, e) in edges_s.iter().enumerate() {
+        check(*e, box_hit_r, TransformHandle::Edge(idx));
+    }
+    best_handle
+}
+
+fn clamp_nonzero_scale(raw: f32, fallback_sign_ref: f32) -> f32 {
+    if !raw.is_finite() {
+        return 1.0;
+    }
+    if raw.abs() < 0.05 {
+        let s = if raw != 0.0 {
+            raw.signum()
+        } else if fallback_sign_ref < 0.0 {
+            -1.0
+        } else {
+            1.0
+        };
+        0.05 * s
+    } else {
+        raw.clamp(-50.0, 50.0)
+    }
+}
+
+fn begin_transform_drag(
+    ft: &FloatingTransform,
+    camera: &Camera2D,
+    screen_pos: [f32; 2],
+    canvas_pos: Vec2,
+    ppp: f32,
+) -> TransformDrag {
+    let corners_c = ft.transformed_corners();
+    let corners_s = corners_c.map(|c| camera.canvas_to_screen(c));
+    let rot_s = compute_transform_rotate_handle_screen(corners_s, ppp);
+    let handle = hit_test_transform_handle(screen_pos, corners_s, rot_s, ppp);
+
+    let [x0, y0, x1, y1] = ft.src_bounds;
+    let src_size = Vec2::new((x1 - x0).max(1) as f32, (y1 - y0).max(1) as f32);
+    let (s_sin, s_cos) = ft.params.rotation_rad.sin_cos();
+    let axis_u = Vec2::new(s_cos, s_sin);
+    let axis_v = Vec2::new(-s_sin, s_cos);
+    let center_world = ft.src_center() + ft.params.translate;
+
+    let anchor_world = match handle {
+        TransformHandle::Corner(i) => corners_c[(i + 2) % 4],
+        TransformHandle::Edge(0) => (corners_c[2] + corners_c[3]) * 0.5,
+        TransformHandle::Edge(1) => (corners_c[3] + corners_c[0]) * 0.5,
+        TransformHandle::Edge(2) => (corners_c[0] + corners_c[1]) * 0.5,
+        TransformHandle::Edge(3) => (corners_c[1] + corners_c[2]) * 0.5,
+        TransformHandle::Edge(_) | TransformHandle::Rotate | TransformHandle::Move => center_world,
+    };
+    let v_start = canvas_pos - center_world;
+    let start_pointer_angle = if v_start.length_squared() > 1e-4 {
+        v_start.y.atan2(v_start.x)
+    } else {
+        0.0
+    };
+
+    TransformDrag {
+        handle,
+        last_canvas: canvas_pos,
+        start_params: ft.params,
+        anchor_world,
+        src_size,
+        axis_u,
+        axis_v,
+        center_world,
+        start_pointer_angle,
+    }
+}
+
+fn update_transform_drag(drag: &mut TransformDrag, ft: &mut FloatingTransform, canvas_pos: Vec2) {
+    if !canvas_pos.x.is_finite() || !canvas_pos.y.is_finite() {
+        return;
+    }
+    let src_c = ft.src_center();
+    match drag.handle {
+        TransformHandle::Move => {
+            let delta = canvas_pos - drag.last_canvas;
+            drag.last_canvas = canvas_pos;
+            ft.params.translate += delta;
+        }
+        TransformHandle::Rotate => {
+            let v = canvas_pos - drag.center_world;
+            if v.length_squared() > 1e-4 {
+                let angle = v.y.atan2(v.x);
+                ft.params.rotation_rad =
+                    drag.start_params.rotation_rad + (angle - drag.start_pointer_angle);
+            }
+        }
+        TransformHandle::Corner(i) => {
+            const SIGNS: [(f32, f32); 4] = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+            let (su, sv) = SIGNS[i % 4];
+            let delta = canvas_pos - drag.anchor_world;
+            let raw_sx = drag.axis_u.dot(delta) / (su * drag.src_size.x);
+            let raw_sy = drag.axis_v.dot(delta) / (sv * drag.src_size.y);
+            let new_sx = clamp_nonzero_scale(raw_sx, drag.start_params.scale.x);
+            let new_sy = clamp_nonzero_scale(raw_sy, drag.start_params.scale.y);
+            let new_center = drag.anchor_world
+                + drag.axis_u * (su * 0.5 * drag.src_size.x * new_sx)
+                + drag.axis_v * (sv * 0.5 * drag.src_size.y * new_sy);
+            ft.params.scale = Vec2::new(new_sx, new_sy);
+            ft.params.translate = new_center - src_c;
+        }
+        TransformHandle::Edge(e) => {
+            let delta = canvas_pos - drag.anchor_world;
+            match e {
+                0 | 2 => {
+                    let sv = if e == 0 { -1.0 } else { 1.0 };
+                    let raw_sy = drag.axis_v.dot(delta) / (sv * drag.src_size.y);
+                    let new_sy = clamp_nonzero_scale(raw_sy, drag.start_params.scale.y);
+                    let new_center =
+                        drag.anchor_world + drag.axis_v * (sv * 0.5 * drag.src_size.y * new_sy);
+                    ft.params.scale.y = new_sy;
+                    ft.params.translate = new_center - src_c;
+                }
+                1 | 3 => {
+                    let su = if e == 3 { -1.0 } else { 1.0 };
+                    let raw_sx = drag.axis_u.dot(delta) / (su * drag.src_size.x);
+                    let new_sx = clamp_nonzero_scale(raw_sx, drag.start_params.scale.x);
+                    let new_center =
+                        drag.anchor_world + drag.axis_u * (su * 0.5 * drag.src_size.x * new_sx);
+                    ft.params.scale.x = new_sx;
+                    ft.params.translate = new_center - src_c;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Owns all GPU resources, multi-layer [`Document`], active tools, history, and egui renderer.
 pub struct Renderer {
     instance: wgpu::Instance,
@@ -260,6 +548,8 @@ pub struct Renderer {
     snap_lock: SnapStrokeLock,
     pub selection: SelectionMask,
     pub history: HistoryStack,
+    pub frame_histories: BTreeMap<u32, HistoryStack>,
+    last_workspace_digest: String,
     pub timeline: Timeline,
     pub frame_docs: BTreeMap<u32, Document>,
     pub active_anim_frame: u32,
@@ -270,8 +560,9 @@ pub struct Renderer {
     active_tool_session: Option<(LayerId, ToolSession)>,
     select_drag: Option<SelectDrag>,
     floating_transform: Option<(LayerId, FloatingTransform)>,
-    transform_drag_last: Option<Vec2>,
+    transform_drag: Option<TransformDrag>,
     transform_preview_dirty: bool,
+    last_ppp: f32,
     pending_tool_points: Vec<Vec2>,
     clipboard: Option<CanvasClipboard>,
     cursor_screen_pos: Option<[f32; 2]>,
@@ -308,7 +599,10 @@ impl Renderer {
         let (width, height) = clamp_size(size.width, size.height);
         let surface_format = choose_format(&surface, &adapter)?;
 
-        let mut studio = StudioState::default();
+        let mut studio = StudioState {
+            max_gpu_tex_dim: device.limits().max_texture_dimension_2d.max(256),
+            ..StudioState::default()
+        };
         if let Some(lib_path) = default_brush_library_path()
             && let Ok(saved) = brush_io::load_brush_library(&lib_path)
             && !saved.is_empty()
@@ -326,6 +620,12 @@ impl Renderer {
             studio.active_preset = Some(0);
         }
         studio.recent_slop_files = load_recent_slop_files();
+        let saved_palettes = load_palettes_from_disk();
+        if !saved_palettes.is_empty() {
+            studio.palettes = saved_palettes;
+            studio.ensure_valid_palette_index();
+        }
+        let last_workspace_digest = load_workspace_layout_into(&mut studio);
         if let Some(app_dir) = crate::mobile_stubs::preferred_app_data_dir() {
             studio.slop_path = app_dir.join("project.slop").display().to_string();
             studio.psd_path = app_dir.join("artwork.psd").display().to_string();
@@ -373,6 +673,8 @@ impl Renderer {
             snap_lock: SnapStrokeLock::default(),
             selection: SelectionMask::empty(),
             history: HistoryStack::default(),
+            frame_histories: BTreeMap::new(),
+            last_workspace_digest,
             timeline,
             frame_docs: BTreeMap::new(),
             active_anim_frame: 0,
@@ -383,8 +685,9 @@ impl Renderer {
             active_tool_session: None,
             select_drag: None,
             floating_transform: None,
-            transform_drag_last: None,
+            transform_drag: None,
             transform_preview_dirty: false,
+            last_ppp: 1.0,
             pending_tool_points: Vec::new(),
             clipboard: None,
             cursor_screen_pos: None,
@@ -406,7 +709,7 @@ impl Renderer {
         if self.active_brush.is_some() || self.active_tool_session.is_some() || self.select_drag.is_some() {
             self.end_stroke();
         }
-        self.transform_drag_last = None;
+        self.transform_drag = None;
         self.pending_tool_points.clear();
     }
 
@@ -485,6 +788,7 @@ impl Renderer {
         self.adapter = adapter;
         self.device = device;
         self.queue = queue;
+        self.studio.max_gpu_tex_dim = self.device.limits().max_texture_dimension_2d.max(256);
         self.surface_format = surface_format;
         self.paint_gpu = paint_gpu;
         self.ref_3d_gpu = ref_3d_gpu;
@@ -601,8 +905,14 @@ impl Renderer {
             if self.floating_transform.is_none() {
                 self.begin_transform_session();
             }
-            if self.floating_transform.is_some() {
-                self.transform_drag_last = Some(canvas_pos);
+            if let Some((_, ft)) = &self.floating_transform {
+                self.transform_drag = Some(begin_transform_drag(
+                    ft,
+                    &self.camera,
+                    screen_pos,
+                    canvas_pos,
+                    self.last_ppp,
+                ));
             }
             return;
         }
@@ -705,12 +1015,10 @@ impl Renderer {
             return;
         }
 
-        if let (Some(prev), Some((_layer_id, ft))) =
-            (self.transform_drag_last, &mut self.floating_transform)
+        if let (Some(drag), Some((_layer_id, ft))) =
+            (&mut self.transform_drag, &mut self.floating_transform)
         {
-            let delta = canvas_pos - prev;
-            self.transform_drag_last = Some(canvas_pos);
-            ft.params.translate += delta;
+            update_transform_drag(drag, ft, canvas_pos);
             self.transform_preview_dirty = true;
             return;
         }
@@ -805,7 +1113,7 @@ impl Renderer {
             return;
         }
 
-        if self.transform_drag_last.take().is_some() {
+        if self.transform_drag.take().is_some() {
             return;
         }
 
@@ -1109,6 +1417,7 @@ impl Renderer {
     /// Cancels an in-progress tentative touch stroke cleanly (e.g. when multi-finger gesture starts).
     pub fn cancel_stroke(&mut self) {
         self.select_drag = None;
+        self.transform_drag = None;
         self.pending_tool_points.clear();
         self.active_tool_session = None;
         if let Some(stroke) = self.active_brush.take() {
@@ -1315,7 +1624,7 @@ impl Renderer {
         let Some((layer_id, ft)) = self.floating_transform.take() else {
             return;
         };
-        self.transform_drag_last = None;
+        self.transform_drag = None;
         self.transform_preview_dirty = false;
         if let Some(layer) = self.doc.find_layer_mut(layer_id)
             && let LayerKind::Raster(grid) = &mut layer.kind
@@ -1332,7 +1641,7 @@ impl Renderer {
         let Some((layer_id, ft)) = self.floating_transform.take() else {
             return;
         };
-        self.transform_drag_last = None;
+        self.transform_drag = None;
         if let Some(layer) = self.doc.find_layer_mut(layer_id)
             && let LayerKind::Raster(grid) = &mut layer.kind
         {
@@ -1435,21 +1744,24 @@ impl Renderer {
 
         let (
             transform_corners_screen,
+            transform_rotate_handle_screen,
             transform_active,
             transform_translate,
             transform_scale,
             transform_rotation_deg,
         ) = if let Some((_, ft)) = &self.floating_transform {
             let corners = ft.transformed_corners().map(to_screen);
+            let rot_handle = compute_transform_rotate_handle_screen(corners, self.last_ppp);
             (
                 Some(corners),
+                Some(rot_handle),
                 true,
                 [ft.params.translate.x, ft.params.translate.y],
                 [ft.params.scale.x, ft.params.scale.y],
                 ft.params.rotation_rad.to_degrees(),
             )
         } else {
-            (None, false, [0.0, 0.0], [1.0, 1.0], 0.0)
+            (None, None, false, [0.0, 0.0], [1.0, 1.0], 0.0)
         };
 
         let show_brush_ring = matches!(
@@ -1490,6 +1802,7 @@ impl Renderer {
             select_is_ellipse,
             selection_bounds_screen,
             transform_corners_screen,
+            transform_rotate_handle_screen,
             transform_active,
             transform_translate,
             transform_scale,
@@ -1735,6 +2048,9 @@ impl Renderer {
         if actions.recent_slop_changed {
             save_recent_slop_files(&self.studio.recent_slop_files);
         }
+        if actions.palettes_changed {
+            save_palettes_to_disk(&self.studio.palettes);
+        }
         if actions.open_slop_dialog && self.pending_dialog.is_none() {
             let p = self.studio.slop_path.clone();
             self.open_file_dialog_or_browser(DialogKind::OpenSlop, &p);
@@ -1868,6 +2184,12 @@ impl Renderer {
         if need_recomposite {
             self.autosave_dirty = true;
             self.recomposite_tiles(None);
+        }
+
+        let ws_digest = encode_workspace_layout(&self.studio);
+        if ws_digest != self.last_workspace_digest {
+            save_workspace_layout_str(&ws_digest);
+            self.last_workspace_digest = ws_digest;
         }
     }
 
@@ -2026,11 +2348,11 @@ impl Renderer {
     }
 
     fn open_file_dialog_or_browser(&mut self, kind: DialogKind, default_name: &str) {
-        #[cfg(any(target_os = "android", target_os = "ios"))]
+        #[cfg(target_os = "ios")]
         {
             self.studio.open_inapp_file_browser(kind, default_name);
         }
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        #[cfg(not(target_os = "ios"))]
         {
             self.pending_dialog = Some(PendingDialog::spawn(kind, default_name));
         }
@@ -2085,7 +2407,8 @@ impl Renderer {
                 }
             },
             Ok(None) => {}
-            Err(_err) => {
+            Err(err) => {
+                self.studio.status_message = Some(err);
                 self.studio.open_inapp_file_browser(kind, "");
             }
         }
@@ -2114,7 +2437,7 @@ impl Renderer {
         self.active_brush = None;
         self.active_tool_session = None;
         self.floating_transform = None;
-        self.transform_drag_last = None;
+        self.transform_drag = None;
         self.transform_preview_dirty = false;
         self.select_drag = None;
         self.selection.clear();
@@ -2125,6 +2448,14 @@ impl Renderer {
             .unwrap_or_else(|| self.new_empty_frame_doc());
         let prev_doc = std::mem::replace(&mut self.doc, next_doc);
         self.frame_docs.insert(self.active_anim_frame, prev_doc);
+
+        let next_hist = self
+            .frame_histories
+            .remove(&clamped)
+            .unwrap_or_default();
+        let prev_hist = std::mem::replace(&mut self.history, next_hist);
+        self.frame_histories.insert(self.active_anim_frame, prev_hist);
+
         self.active_anim_frame = clamped;
         self.paint_gpu.clear_gpu_tiles();
     }
@@ -2138,17 +2469,22 @@ impl Renderer {
         self.active_brush = None;
         self.active_tool_session = None;
         self.floating_transform = None;
-        self.transform_drag_last = None;
+        self.transform_drag = None;
         self.transform_preview_dirty = false;
         self.select_drag = None;
         self.selection.clear();
 
         let mut old_docs = std::mem::take(&mut self.frame_docs);
+        let mut old_hists = std::mem::take(&mut self.frame_histories);
         if self.active_anim_frame != cur {
             let placeholder = self.new_empty_frame_doc();
             old_docs.insert(
                 self.active_anim_frame,
                 std::mem::replace(&mut self.doc, placeholder),
+            );
+            old_hists.insert(
+                self.active_anim_frame,
+                std::mem::take(&mut self.history),
             );
         }
         let mut shifted = BTreeMap::new();
@@ -2159,10 +2495,20 @@ impl Renderer {
                 shifted.insert(f - 1, doc);
             }
         }
+        let mut shifted_hists = BTreeMap::new();
+        for (f, hist) in old_hists {
+            if f < cur {
+                shifted_hists.insert(f, hist);
+            } else if f > cur {
+                shifted_hists.insert(f - 1, hist);
+            }
+        }
         self.doc = shifted
             .remove(&next_frame)
             .unwrap_or_else(|| self.new_empty_frame_doc());
+        self.history = shifted_hists.remove(&next_frame).unwrap_or_default();
         self.frame_docs = shifted;
+        self.frame_histories = shifted_hists;
         self.active_anim_frame = next_frame;
         self.paint_gpu.clear_gpu_tiles();
         self.studio.status_message = Some(format!("Deleted frame {}", cur + 1));
@@ -2272,11 +2618,30 @@ impl Renderer {
         .and_then(|frames| export_png_sequence(&frames, &dir, prefix))
         {
             Ok(paths) => {
-                self.studio.status_message = Some(format!(
-                    "Exported {} PNG frame(s) to {}",
-                    paths.len(),
-                    dir.display()
-                ));
+                let mut sync_err: Option<String> = None;
+                let mut synced = 0usize;
+                for p in &paths {
+                    match crate::mobile_stubs::sync_android_anim_file(p, "image/png") {
+                        Ok(true) => synced += 1,
+                        Ok(false) => {}
+                        Err(e) => {
+                            if sync_err.is_none() {
+                                sync_err = Some(e);
+                            }
+                        }
+                    }
+                }
+                self.studio.status_message = Some(if let Some(err) = sync_err {
+                    format!("PNG export saved locally ({} files), Android sync error: {err}", paths.len())
+                } else if synced > 0 {
+                    format!("Exported {synced} PNG frame(s) to selected Android folder")
+                } else {
+                    format!(
+                        "Exported {} PNG frame(s) to {}",
+                        paths.len(),
+                        dir.display()
+                    )
+                });
             }
             Err(err) => {
                 self.studio.status_message = Some(format!("PNG sequence export error: {err}"));
@@ -2307,14 +2672,28 @@ impl Renderer {
         });
         match res {
             Ok((png_p, json_p, manifest)) => {
-                self.studio.status_message = Some(format!(
-                    "Exported {}x{} sheet ({} frames): {}, {}",
-                    manifest.sheet_width,
-                    manifest.sheet_height,
-                    manifest.frames.len(),
-                    png_p.display(),
-                    json_p.display()
-                ));
+                let sync_png = crate::mobile_stubs::sync_android_anim_file(&png_p, "image/png");
+                let sync_json =
+                    crate::mobile_stubs::sync_android_anim_file(&json_p, "application/json");
+                self.studio.status_message = Some(match (sync_png, sync_json) {
+                    (Ok(true), Ok(true)) => format!(
+                        "Exported {}x{} sheet ({} frames) to selected Android folder",
+                        manifest.sheet_width,
+                        manifest.sheet_height,
+                        manifest.frames.len()
+                    ),
+                    (Err(e), _) | (_, Err(e)) => format!(
+                        "Sprite sheet saved locally, Android sync error: {e}"
+                    ),
+                    _ => format!(
+                        "Exported {}x{} sheet ({} frames): {}, {}",
+                        manifest.sheet_width,
+                        manifest.sheet_height,
+                        manifest.frames.len(),
+                        png_p.display(),
+                        json_p.display()
+                    ),
+                });
             }
             Err(err) => {
                 self.studio.status_message = Some(format!("Sprite sheet export error: {err}"));
@@ -2506,7 +2885,11 @@ impl Renderer {
     }
 
     fn import_image_to_canvas_path(&mut self, path: &std::path::Path) {
-        match decode_image_file_rgba(path) {
+        let cap = [
+            self.doc.width.min(self.studio.max_gpu_tex_dim).max(64),
+            self.doc.height.min(self.studio.max_gpu_tex_dim).max(64),
+        ];
+        match decode_image_file_rgba(path, cap) {
             Ok(img) => {
                 let name = path
                     .file_stem()
@@ -2531,7 +2914,8 @@ impl Renderer {
     }
 
     fn load_reference_image_path(&mut self, path: &std::path::Path) {
-        match decode_image_file_rgba(path) {
+        let cap = self.studio.max_gpu_tex_dim.clamp(256, 2048);
+        match decode_image_file_rgba(path, [cap, cap]) {
             Ok(img) => {
                 let name = path
                     .file_name()
@@ -2598,7 +2982,24 @@ impl Renderer {
                 self.studio.slop_path = s.clone();
                 self.studio.record_recent_slop(&s);
                 save_recent_slop_files(&self.studio.recent_slop_files);
-                self.studio.status_message = Some(format!("Saved project {}", target.display()));
+                match crate::mobile_stubs::sync_android_saved_file(&target) {
+                    Ok(true) => {
+                        let name = target
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("project.slop");
+                        self.studio.status_message =
+                            Some(format!("Saved {name} to Android storage"));
+                    }
+                    Ok(false) => {
+                        self.studio.status_message =
+                            Some(format!("Saved project {}", target.display()));
+                    }
+                    Err(err) => {
+                        self.studio.status_message =
+                            Some(format!("Saved locally, Android write error: {err}"));
+                    }
+                }
             }
             Err(err) => {
                 self.studio.status_message = Some(format!("Project save error: {err}"));
@@ -2624,6 +3025,7 @@ impl Renderer {
         self.doc = doc;
         self.timeline = timeline;
         self.frame_docs.clear();
+        self.frame_histories.clear();
         self.active_anim_frame = 0;
         self.active_brush = None;
         self.active_tool_session = None;
@@ -2655,6 +3057,7 @@ impl Renderer {
                 self.timeline = project.timeline;
                 self.timeline.playback.current_frame = target_frame;
                 self.frame_docs = project.frame_docs;
+                self.frame_histories.clear();
                 self.doc = active_doc;
                 self.active_anim_frame = target_frame;
                 self.studio.export_excluded = project.export_excluded;
@@ -2666,7 +3069,7 @@ impl Renderer {
                 self.active_brush = None;
                 self.active_tool_session = None;
                 self.floating_transform = None;
-                self.transform_drag_last = None;
+                self.transform_drag = None;
                 self.transform_preview_dirty = false;
                 self.select_drag = None;
                 self.selection.clear();
@@ -2724,11 +3127,29 @@ impl Renderer {
         ) {
             Ok(entries) => {
                 self.studio.export_zip_path = target.display().to_string();
-                self.studio.status_message = Some(format!(
-                    "Exported {} layer PNG(s) to {}",
-                    entries.len(),
-                    target.display()
-                ));
+                match crate::mobile_stubs::sync_android_saved_file(&target) {
+                    Ok(true) => {
+                        let name = target
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("layers.zip");
+                        self.studio.status_message = Some(format!(
+                            "Exported {} layer PNG(s) to Android storage ({name})",
+                            entries.len()
+                        ));
+                    }
+                    Ok(false) => {
+                        self.studio.status_message = Some(format!(
+                            "Exported {} layer PNG(s) to {}",
+                            entries.len(),
+                            target.display()
+                        ));
+                    }
+                    Err(err) => {
+                        self.studio.status_message =
+                            Some(format!("Exported locally, Android write error: {err}"));
+                    }
+                }
             }
             Err(err) => {
                 self.studio.status_message = Some(format!("ZIP layer export error: {err}"));
@@ -2747,7 +3168,23 @@ impl Renderer {
         }) {
             Ok(()) => {
                 self.studio.psd_path = target.display().to_string();
-                self.studio.status_message = Some(format!("Saved {}", target.display()));
+                match crate::mobile_stubs::sync_android_saved_file(&target) {
+                    Ok(true) => {
+                        let name = target
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("artwork.psd");
+                        self.studio.status_message =
+                            Some(format!("Saved {name} to Android storage"));
+                    }
+                    Ok(false) => {
+                        self.studio.status_message = Some(format!("Saved {}", target.display()));
+                    }
+                    Err(err) => {
+                        self.studio.status_message =
+                            Some(format!("Saved locally, Android write error: {err}"));
+                    }
+                }
             }
             Err(err) => {
                 self.studio.status_message = Some(format!("Save error: {err}"));
@@ -2768,6 +3205,7 @@ impl Renderer {
                 self.selection.clear();
                 self.floating_transform = None;
                 self.history = HistoryStack::default();
+                self.frame_histories.clear();
                 self.paint_gpu.clear_gpu_tiles();
                 self.autosave_dirty = false;
                 self.last_autosave_at = Instant::now();
@@ -2829,6 +3267,7 @@ impl Renderer {
 
         self.flush_pending_interactive_work();
 
+        self.last_ppp = (window.scale_factor() as f32).max(0.5);
         let overlay = self.build_overlay();
         let raw_input = egui_state.take_egui_input(window);
         let mut ui_actions = UiActions::default();
@@ -3199,9 +3638,16 @@ mod tests {
         let png_bytes = encode_rgba8_png(2, 2, &rgba).unwrap();
         std::fs::write(&img_path, png_bytes).unwrap();
 
-        let img = decode_image_file_rgba(&img_path).unwrap();
+        let img = decode_image_file_rgba(&img_path, [2048, 2048]).unwrap();
         assert_eq!((img.width, img.height), (2, 2));
         assert_eq!(img.srgb.len(), 16);
+
+        let large_path = dir.join("oversized.png");
+        let large_rgba = vec![128u8; 320 * 160 * 4];
+        std::fs::write(&large_path, encode_rgba8_png(320, 160, &large_rgba).unwrap()).unwrap();
+        let scaled = decode_image_file_rgba(&large_path, [128, 128]).unwrap();
+        assert!(scaled.width <= 128 && scaled.height <= 128);
+        assert_eq!((scaled.width, scaled.height), (128, 64));
 
         let mut grid = TileGrid::new();
         write_linear_image_centered(&mut grid, [10, 10], [img.width, img.height], &img.linear, [4, 4]);
@@ -3209,5 +3655,107 @@ mod tests {
         let px0 = grid.get_tile(coord).unwrap().get_pixel(lx, ly).unwrap();
         assert!(px0[0] > 0.99 && px0[1] < 0.01 && px0[3] > 0.99);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_frame_history_map_and_workspace_layout_helpers_work() {
+        let studio_a = StudioState {
+            mobile_compact_ui: Some(true),
+            show_tools_hud: true,
+            show_brush_editor: true,
+            active_palette: 2,
+            ..Default::default()
+        };
+        let encoded = encode_workspace_layout(&studio_a);
+
+        let mut studio_b = StudioState::default();
+        apply_workspace_layout(&mut studio_b, &encoded);
+        assert_eq!(studio_b.mobile_compact_ui, Some(true));
+        assert!(studio_b.show_tools_hud);
+        assert!(studio_b.show_brush_editor);
+        assert_eq!(studio_b.active_palette, 2);
+
+        let mut frame_histories: BTreeMap<u32, HistoryStack> = BTreeMap::new();
+        let mut h0 = HistoryStack::new(16);
+        let h1 = HistoryStack::new(16);
+        assert_eq!(h0.undo_len(), 0);
+        let mut snap_grid = TileGrid::new();
+        let coord = TileCoord { x: 0, y: 0 };
+        snap_grid.set_pixel(0, 0, [1.0, 0.0, 0.0, 1.0]);
+        let mut hb = HistoryBuilder::new("Paint frame 0", 0);
+        hb.snapshot_before(&snap_grid, coord);
+        snap_grid.set_pixel(0, 0, [0.0, 1.0, 0.0, 1.0]);
+        h0.push(hb.finish(&snap_grid));
+
+        frame_histories.insert(0, h0);
+        frame_histories.insert(1, h1);
+        assert_eq!(frame_histories.get(&0).map(HistoryStack::undo_len), Some(1));
+        assert_eq!(frame_histories.get(&1).map(HistoryStack::undo_len), Some(0));
+    }
+
+    #[test]
+    fn transform_handle_hit_testing_scaling_and_rotation_work() {
+        let mut grid = TileGrid::new();
+        for y in 20..40 {
+            for x in 10..30 {
+                grid.set_pixel(x, y, [1.0, 0.2, 0.3, 1.0]);
+            }
+        }
+        let mut ft = FloatingTransform::begin(1, &grid, &SelectionMask::empty()).unwrap();
+        let cam = Camera2D {
+            pan: [0.0, 0.0],
+            zoom: 2.0,
+            rotation_rad: 0.0,
+        };
+        let corners_c = ft.transformed_corners();
+        let corners_s = corners_c.map(|c| cam.canvas_to_screen(c));
+        let rot_s = compute_transform_rotate_handle_screen(corners_s, 1.0);
+
+        // Hit-test BR corner (index 2).
+        let br_s = corners_s[2];
+        let mut br_drag = begin_transform_drag(&ft, &cam, br_s, corners_c[2], 1.0);
+        assert_eq!(br_drag.handle, TransformHandle::Corner(2));
+        // Double box size by dragging BR from (30,40) -> (50,60), keeping TL (10,20) pinned.
+        update_transform_drag(&mut br_drag, &mut ft, Vec2::new(50.0, 60.0));
+        let new_corners = ft.transformed_corners();
+        assert!((new_corners[0] - Vec2::new(10.0, 20.0)).length() < 1e-3);
+        assert!((new_corners[2] - Vec2::new(50.0, 60.0)).length() < 1e-3);
+        assert!((ft.params.scale.x - 2.0).abs() < 1e-3);
+        assert!((ft.params.scale.y - 2.0).abs() < 1e-3);
+
+        // Hit-test right edge midpoint (Edge(1)) and shrink X back to original width (20px -> scale.x = 1.0).
+        let cur_corners_c = ft.transformed_corners();
+        let cur_corners_s = cur_corners_c.map(|c| cam.canvas_to_screen(c));
+        let right_mid_s = [
+            (cur_corners_s[1][0] + cur_corners_s[2][0]) * 0.5,
+            (cur_corners_s[1][1] + cur_corners_s[2][1]) * 0.5,
+        ];
+        let right_mid_c = (cur_corners_c[1] + cur_corners_c[2]) * 0.5;
+        let mut edge_drag = begin_transform_drag(&ft, &cam, right_mid_s, right_mid_c, 1.0);
+        assert_eq!(edge_drag.handle, TransformHandle::Edge(1));
+        update_transform_drag(&mut edge_drag, &mut ft, Vec2::new(30.0, right_mid_c.y));
+        assert!((ft.params.scale.x - 1.0).abs() < 1e-3);
+        assert!((ft.params.scale.y - 2.0).abs() < 1e-3);
+
+        // Hit-test rotate handle and rotate 90 degrees clockwise.
+        let rot_cur_s = compute_transform_rotate_handle_screen(
+            ft.transformed_corners().map(|c| cam.canvas_to_screen(c)),
+            1.0,
+        );
+        let rot_start_c = cam.screen_to_canvas(rot_cur_s[0], rot_cur_s[1]);
+        let mut rot_drag = begin_transform_drag(&ft, &cam, rot_cur_s, rot_start_c, 1.0);
+        assert_eq!(rot_drag.handle, TransformHandle::Rotate);
+        let center_c = ft.src_center() + ft.params.translate;
+        let v_to_right = Vec2::new(center_c.x + 50.0, center_c.y);
+        update_transform_drag(&mut rot_drag, &mut ft, v_to_right);
+        assert!((ft.params.rotation_rad - std::f32::consts::FRAC_PI_2).abs() < 1e-3);
+
+        // Interior click outside handles translates without scaling/rotating.
+        let _ = rot_s;
+        let mut move_drag = begin_transform_drag(&ft, &cam, cam.canvas_to_screen(center_c), center_c, 1.0);
+        assert_eq!(move_drag.handle, TransformHandle::Move);
+        let prev_tr = ft.params.translate;
+        update_transform_drag(&mut move_drag, &mut ft, center_c + Vec2::new(15.0, -5.0));
+        assert!((ft.params.translate - (prev_tr + Vec2::new(15.0, -5.0))).length() < 1e-3);
     }
 }
