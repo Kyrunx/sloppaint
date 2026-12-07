@@ -12,18 +12,22 @@ pub struct Ref3dUniform {
     pub mvp: [f32; 16],
     pub light_dir_opacity: [f32; 4],
     pub base_color: [f32; 4],
+    pub tex_params: [f32; 4],
 }
 
-/// GPU resources for studio-lit 3D reference overlays composited onto the viewport.
+/// GPU resources for studio-lit 3D reference overlays and live painted UV models composited onto the viewport.
 pub struct Ref3dGpuPipeline {
     pipeline: wgpu::RenderPipeline,
     uniform_buf: wgpu::Buffer,
+    bgl: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
     vertex_buf: wgpu::Buffer,
     index_buf: wgpu::Buffer,
     index_count: u32,
     depth_view: wgpu::TextureView,
     depth_size: [u32; 2],
+    paint_tex: wgpu::Texture,
+    paint_tex_size: [u32; 2],
 }
 
 impl Ref3dGpuPipeline {
@@ -46,6 +50,7 @@ impl Ref3dGpuPipeline {
             mvp: [0.0; 16],
             light_dir_opacity: [0.45, 0.78, 0.42, 0.72],
             base_color: initial_mesh.material_color,
+            tex_params: [0.0, 256.0, 256.0, 1.0],
         };
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("ref_3d_uniform_buf"),
@@ -53,28 +58,36 @@ impl Ref3dGpuPipeline {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
+        let paint_tex = create_paint_texture(device, 256, 256);
+        let paint_view = paint_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ref_3d_bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
         });
 
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ref_3d_bg"),
-            layout: &bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buf.as_entire_binding(),
-            }],
-        });
+        let bind_group = create_ref3d_bind_group(device, &bgl, &uniform_buf, &paint_view);
 
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("ref_3d_layout"),
@@ -85,7 +98,8 @@ impl Ref3dGpuPipeline {
         let v_attrs = wgpu::vertex_attr_array![
             0 => Float32x3,
             1 => Float32x3,
-            2 => Float32x2
+            2 => Float32x2,
+            3 => Float32
         ];
 
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -129,6 +143,7 @@ impl Ref3dGpuPipeline {
         });
 
         let verts = initial_mesh.posed_vertices();
+        let active = initial_mesh.active_indices();
         let vertex_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("ref_3d_vb"),
             contents: bytemuck::cast_slice(&verts),
@@ -136,7 +151,7 @@ impl Ref3dGpuPipeline {
         });
         let index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("ref_3d_ib"),
-            contents: bytemuck::cast_slice(&initial_mesh.indices),
+            contents: bytemuck::cast_slice(&active),
             usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
         });
 
@@ -147,18 +162,81 @@ impl Ref3dGpuPipeline {
         Self {
             pipeline,
             uniform_buf,
+            bgl,
             bind_group,
             vertex_buf,
             index_buf,
-            index_count: initial_mesh.indices.len() as u32,
+            index_count: active.len() as u32,
             depth_view,
             depth_size: [w, h],
+            paint_tex,
+            paint_tex_size: [256, 256],
         }
     }
 
-    /// Re-uploads deformed vertex/index buffers after skeleton posing or model import.
+    /// Ensures the GPU painted texture matches `[tex_w, tex_h]` and clears it when recreated.
+    pub fn ensure_paint_texture(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, tex_w: u32, tex_h: u32) {
+        let w = tex_w.clamp(64, 4096);
+        let h = tex_h.clamp(64, 4096);
+        if self.paint_tex_size == [w, h] {
+            return;
+        }
+        let tex = create_paint_texture(device, w, h);
+        let zero_row = vec![0u8; w as usize * 16];
+        let mut init_data = Vec::with_capacity((w as usize * h as usize) * 16);
+        for _ in 0..h {
+            init_data.extend_from_slice(&zero_row);
+        }
+        queue.write_texture(
+            tex.as_image_copy(),
+            &init_data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 16),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        self.bind_group = create_ref3d_bind_group(device, &self.bgl, &self.uniform_buf, &view);
+        self.paint_tex = tex;
+        self.paint_tex_size = [w, h];
+    }
+
+    /// Clears all painted texels inside `paint_tex` cleanly to transparent `[0, 0, 0, 0]`.
+    pub fn clear_paint_texture(&self, queue: &wgpu::Queue) {
+        let [w, h] = self.paint_tex_size;
+        let zeros = vec![0u8; w as usize * h as usize * 16];
+        queue.write_texture(
+            self.paint_tex.as_image_copy(),
+            &zeros,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 16),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
+    /// Target GPU texture receiving `PaintGpuPipeline` composed tile copies for 3D texture paint.
+    #[must_use]
+    pub fn paint_texture(&self) -> &wgpu::Texture {
+        &self.paint_tex
+    }
+
+    /// Re-uploads deformed vertex/index buffers after skeleton posing, blendshapes, parts, AO, or model import.
     pub fn upload_mesh(&mut self, device: &wgpu::Device, _queue: &wgpu::Queue, mesh: &Mesh3D) {
         let verts = mesh.posed_vertices();
+        let active = mesh.active_indices();
         self.vertex_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("ref_3d_vb"),
             contents: bytemuck::cast_slice(&verts),
@@ -166,13 +244,13 @@ impl Ref3dGpuPipeline {
         });
         self.index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("ref_3d_ib"),
-            contents: bytemuck::cast_slice(&mesh.indices),
+            contents: bytemuck::cast_slice(&active),
             usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
         });
-        self.index_count = mesh.indices.len() as u32;
+        self.index_count = active.len() as u32;
     }
 
-    /// Renders the 3D mesh over `target_view` using depth testing and studio shading.
+    /// Renders the 3D mesh over `target_view` using depth testing and optional painted UV texture.
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
@@ -184,6 +262,8 @@ impl Ref3dGpuPipeline {
         height: u32,
         camera: &Camera3D,
         base_color: [f32; 4],
+        use_painted_tex: bool,
+        is_srgb_surface: bool,
     ) {
         if self.index_count == 0 {
             return;
@@ -201,7 +281,18 @@ impl Ref3dGpuPipeline {
         let uni = Ref3dUniform {
             mvp,
             light_dir_opacity: [ld.x, ld.y, ld.z, camera.opacity.clamp(0.05, 1.0)],
-            base_color,
+            base_color: [
+                base_color[0],
+                base_color[1],
+                base_color[2],
+                camera.ao_strength.clamp(0.0, 1.0),
+            ],
+            tex_params: [
+                if use_painted_tex { 1.0 } else { 0.0 },
+                self.paint_tex_size[0] as f32,
+                self.paint_tex_size[1] as f32,
+                if is_srgb_surface { 1.0 } else { 0.0 },
+            ],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uni));
 
@@ -238,6 +329,45 @@ impl Ref3dGpuPipeline {
     }
 }
 
+fn create_paint_texture(device: &wgpu::Device, w: u32, h: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("ref_3d_paint_tex"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
+fn create_ref3d_bind_group(
+    device: &wgpu::Device,
+    bgl: &wgpu::BindGroupLayout,
+    uniform_buf: &wgpu::Buffer,
+    paint_view: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("ref_3d_bg"),
+        layout: bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(paint_view),
+            },
+        ],
+    })
+}
+
 fn create_depth_view(device: &wgpu::Device, w: u32, h: u32) -> wgpu::TextureView {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("ref_3d_depth_tex"),
@@ -262,8 +392,8 @@ mod tests {
     use rulers_3d::builtin_mannequin;
 
     #[test]
-    fn ref_3d_uniform_is_96_bytes_and_renders_headlessly() {
-        assert_eq!(std::mem::size_of::<Ref3dUniform>(), 96);
+    fn ref_3d_uniform_is_112_bytes_and_renders_headlessly() {
+        assert_eq!(std::mem::size_of::<Ref3dUniform>(), 112);
         let Some((_guard, device, queue)) = crate::paint_gpu::tests::create_headless_gpu() else {
             return;
         };
@@ -295,7 +425,18 @@ mod tests {
             ..Camera3D::default()
         };
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        pipe.render(&device, &queue, &mut enc, &view, 256, 256, &cam, mesh.material_color);
+        pipe.render(
+            &device,
+            &queue,
+            &mut enc,
+            &view,
+            256,
+            256,
+            &cam,
+            mesh.material_color,
+            true,
+            true,
+        );
         queue.submit(Some(enc.finish()));
     }
 }

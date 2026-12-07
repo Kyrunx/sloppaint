@@ -17,6 +17,7 @@ mkdir -p "$LINUX_STAGE"
 cp "$ROOT_DIR/target/release/app_shell" "$LINUX_STAGE/sloppaint"
 chmod +x "$LINUX_STAGE/sloppaint"
 cp "$ROOT_DIR/packaging/sloppaint.desktop" "$LINUX_STAGE/"
+cp "$ROOT_DIR/packaging/sloppaint.png" "$LINUX_STAGE/"
 cp "$ROOT_DIR/LICENSE-MIT" "$ROOT_DIR/LICENSE-APACHE" "$ROOT_DIR/THIRD_PARTY_LICENSES.md" "$LINUX_STAGE/"
 tar -C "$DIST_DIR/stage_linux" -czf "$DIST_DIR/sloppaint-v$VERSION-linux-x86_64.tar.gz" "sloppaint-v$VERSION-linux-x86_64"
 rm -rf "$DIST_DIR/stage_linux"
@@ -32,6 +33,7 @@ if command -v lld-link >/dev/null 2>&1 && [[ -d "$WIN_LIBS" ]]; then
     WIN_STAGE="$DIST_DIR/stage_win/sloppaint-v$VERSION-windows-x86_64"
     mkdir -p "$WIN_STAGE"
     cp "$ROOT_DIR/target/x86_64-pc-windows-msvc/release/app_shell.exe" "$WIN_STAGE/sloppaint.exe"
+    cp "$ROOT_DIR/packaging/sloppaint.ico" "$WIN_STAGE/sloppaint.ico"
     cp "$ROOT_DIR/LICENSE-MIT" "$ROOT_DIR/LICENSE-APACHE" "$ROOT_DIR/THIRD_PARTY_LICENSES.md" "$WIN_STAGE/"
     python3 -c '
 import os, sys, zipfile

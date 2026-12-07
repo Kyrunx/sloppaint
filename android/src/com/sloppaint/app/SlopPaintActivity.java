@@ -38,6 +38,11 @@ public class SlopPaintActivity extends NativeActivity {
     private static final int KIND_OPEN_REFERENCE_IMAGE = 10;
     private static final int KIND_SAVE_PNG = 11;
     private static final int KIND_OPEN_ASEPRITE = 12;
+    private static final int KIND_OPEN_3DSLOP = 13;
+    private static final int KIND_SAVE_3DSLOP = 14;
+    private static final int KIND_NEW_3DSLOP_MODEL = 15;
+    private static final int KIND_SAVE_GIF = 16;
+    private static final int KIND_SAVE_3D_RENDER_PNG = 17;
 
     private static volatile SlopPaintActivity currentInstance;
     private static final AtomicInteger importSeq = new AtomicInteger(1);
@@ -117,7 +122,8 @@ public class SlopPaintActivity extends NativeActivity {
                 i.putExtra(Intent.EXTRA_TITLE, title);
                 return i;
             }
-            case KIND_SAVE_SLOP: {
+            case KIND_SAVE_SLOP:
+            case KIND_SAVE_3DSLOP: {
                 Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
                 i.addCategory(Intent.CATEGORY_OPENABLE);
                 i.setType("application/octet-stream");
@@ -131,10 +137,18 @@ public class SlopPaintActivity extends NativeActivity {
                 i.putExtra(Intent.EXTRA_TITLE, title);
                 return i;
             }
-            case KIND_SAVE_PNG: {
+            case KIND_SAVE_PNG:
+            case KIND_SAVE_3D_RENDER_PNG: {
                 Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
                 i.addCategory(Intent.CATEGORY_OPENABLE);
                 i.setType("image/png");
+                i.putExtra(Intent.EXTRA_TITLE, title);
+                return i;
+            }
+            case KIND_SAVE_GIF: {
+                Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                i.addCategory(Intent.CATEGORY_OPENABLE);
+                i.setType("image/gif");
                 i.putExtra(Intent.EXTRA_TITLE, title);
                 return i;
             }
@@ -159,7 +173,7 @@ public class SlopPaintActivity extends NativeActivity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode < REQUEST_BASE || requestCode > REQUEST_BASE + KIND_OPEN_ASEPRITE) {
+        if (requestCode < REQUEST_BASE || requestCode > REQUEST_BASE + KIND_SAVE_3D_RENDER_PNG) {
             return;
         }
         final int kindId = requestCode - REQUEST_BASE;
@@ -217,8 +231,11 @@ public class SlopPaintActivity extends NativeActivity {
 
             if (kindId == KIND_SAVE_PSD
                 || kindId == KIND_SAVE_SLOP
+                || kindId == KIND_SAVE_3DSLOP
                 || kindId == KIND_EXPORT_LAYERS_ZIP
-                || kindId == KIND_SAVE_PNG) {
+                || kindId == KIND_SAVE_PNG
+                || kindId == KIND_SAVE_3D_RENDER_PNG
+                || kindId == KIND_SAVE_GIF) {
                 int id = importSeq.getAndIncrement();
                 File exportDir = new File(getCacheDir(), "saf_export/" + id);
                 if (!exportDir.mkdirs() && !exportDir.isDirectory()) {
@@ -460,9 +477,15 @@ public class SlopPaintActivity extends NativeActivity {
             case KIND_IMPORT_CANVAS_IMAGE:
             case KIND_OPEN_REFERENCE_IMAGE:
             case KIND_SAVE_PNG:
+            case KIND_SAVE_3D_RENDER_PNG:
                 return name + ".png";
+            case KIND_SAVE_GIF:
+                return name + ".gif";
             case KIND_OPEN_ASEPRITE:
                 return name + ".aseprite";
+            case KIND_OPEN_3DSLOP:
+            case KIND_SAVE_3DSLOP:
+                return name + ".3dslop";
             default:
                 return name;
         }
@@ -481,11 +504,18 @@ public class SlopPaintActivity extends NativeActivity {
             case KIND_EXPORT_LAYERS_ZIP:
                 return "layers.zip";
             case KIND_SAVE_PNG:
+            case KIND_SAVE_3D_RENDER_PNG:
                 return "artwork.png";
+            case KIND_SAVE_GIF:
+                return "turntable.gif";
             case KIND_OPEN_ASEPRITE:
                 return "sprite.aseprite";
             case KIND_OPEN_MODEL_3D:
+            case KIND_NEW_3DSLOP_MODEL:
                 return "model.obj";
+            case KIND_OPEN_3DSLOP:
+            case KIND_SAVE_3DSLOP:
+                return "model.3dslop";
             case KIND_IMPORT_CANVAS_IMAGE:
             case KIND_OPEN_REFERENCE_IMAGE:
                 return "image.png";

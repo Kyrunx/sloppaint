@@ -7,6 +7,7 @@ use anim_timeline::{
     OnionStepMode, PlaybackLoopMode, SpriteSheetConfig, SpriteSheetLayout, Timeline,
 };
 use brush_io::{BrushDynamics, BrushSourceFormat, ImportedBrush, TipBitmap};
+use glam::Vec3;
 use layer_psd::{BlendMode, Document, Layer, LayerId, LayerKind, ValueCorrection};
 use paint_core::TileGrid;
 use paint_core::wet_paint::BrushPresetParams;
@@ -193,6 +194,27 @@ pub struct StudioState {
     pub layer_rename_target: Option<(LayerId, String)>,
     pub layer_drag_source: Option<LayerId>,
     pub palette_context_menu: Option<(usize, Option<usize>, [f32; 2], u64)>,
+    pub studio_mode: StudioMode,
+    pub tex_paint_show_uv_2d: bool,
+    pub tex_paint_size_preset: u32,
+    pub slop3d_path: String,
+    pub gif_path: String,
+    pub turntable_frames: u32,
+    pub turntable_fps: f32,
+    pub turntable_size: u32,
+    pub recent_3dslop_files: Vec<String>,
+    pub launcher_tab: u8,
+    pub auto_ao_on_load: bool,
+    pub ao_quality_samples: u32,
+    pub show_3d_scene_panel: bool,
+}
+
+/// Top-level studio workspace separation: standard 2D canvas/animation vs 3D `.3dslop` texture paint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StudioMode {
+    #[default]
+    Canvas2D,
+    TexturePaint3D,
 }
 
 /// Maximum number of color swatches stored in a single palette.
@@ -682,6 +704,19 @@ impl Default for StudioState {
             layer_rename_target: None,
             layer_drag_source: None,
             palette_context_menu: None,
+            studio_mode: StudioMode::Canvas2D,
+            tex_paint_show_uv_2d: false,
+            tex_paint_size_preset: 1024,
+            slop3d_path: "model.3dslop".to_string(),
+            gif_path: "turntable.gif".to_string(),
+            turntable_frames: 36,
+            turntable_fps: 18.0,
+            turntable_size: 512,
+            recent_3dslop_files: Vec::new(),
+            launcher_tab: 0,
+            auto_ao_on_load: true,
+            ao_quality_samples: 16,
+            show_3d_scene_panel: false,
         }
     }
 }
@@ -762,6 +797,22 @@ pub struct UiActions {
     pub load_reference_image: Option<String>,
     pub reference_to_canvas: bool,
     pub palettes_changed: bool,
+    pub save_3dslop: Option<String>,
+    pub load_3dslop: Option<String>,
+    pub open_3dslop_dialog: bool,
+    pub save_3dslop_dialog: bool,
+    pub new_3dslop_model_dialog: bool,
+    pub new_3dslop_demo: bool,
+    pub reset_camera_3d_tex: bool,
+    pub recent_3dslop_changed: bool,
+    pub save_3d_render_png_dialog: bool,
+    pub save_3d_render_png: Option<String>,
+    pub save_gif_dialog: bool,
+    pub save_gif: Option<String>,
+    pub export_3d_png_sequence: bool,
+    pub mesh_3d_dirty: bool,
+    pub compute_auto_ao: bool,
+    pub clear_auto_ao: bool,
 }
 
 impl StudioState {
@@ -822,8 +873,10 @@ impl StudioState {
         } else {
             let fallback_name = match kind {
                 DialogKind::SaveSlop => "project.slop",
+                DialogKind::Save3dSlop => "model.3dslop",
+                DialogKind::SaveGif => "turntable.gif",
                 DialogKind::SavePsd => "artwork.psd",
-                DialogKind::SavePng => "artwork.png",
+                DialogKind::SavePng | DialogKind::Save3dRenderPng => "artwork.png",
                 DialogKind::ExportLayersZip => "layers.zip",
                 _ => p
                     .file_name()
@@ -839,6 +892,17 @@ impl StudioState {
             filename,
             error: None,
         });
+    }
+
+    /// Records a `.3dslop` project path at the front of `recent_3dslop_files` (max 10 entries).
+    pub fn record_recent_3dslop(&mut self, path: &str) {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.recent_3dslop_files.retain(|p| p != trimmed);
+        self.recent_3dslop_files.insert(0, trimmed.to_string());
+        self.recent_3dslop_files.truncate(10);
     }
 
     /// Records a `.slop` project path at the front of `recent_slop_files` (max 10 entries, deduplicated).
@@ -1245,8 +1309,17 @@ pub fn draw_studio_ui(
     }
 
     draw_canvas_overlay(&ctx, overlay);
-    draw_top_bar(ui, state, timeline, selection, overlay, compact_ui, &mut actions);
-    if state.show_timeline_bar {
+    draw_top_bar(
+        ui,
+        state,
+        timeline,
+        mesh_3d,
+        selection,
+        overlay,
+        compact_ui,
+        &mut actions,
+    );
+    if state.show_timeline_bar && state.studio_mode == StudioMode::Canvas2D {
         draw_timeline_bar(ui, state, doc, timeline, &mut actions);
     }
     if compact_ui {
@@ -1284,6 +1357,9 @@ pub fn draw_studio_ui(
     }
     if state.show_export_menu {
         draw_export_menu_popup(&ctx, state, &mut actions);
+    }
+    if state.show_3d_scene_panel {
+        draw_3d_scene_window(&ctx, state, mesh_3d, &mut actions);
     }
     if state.file_browser.is_some() {
         draw_file_browser_modal(&ctx, state, &mut actions);
@@ -1538,10 +1614,12 @@ fn icon_action_button(
     resp
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_top_bar(
     ui: &mut egui::Ui,
     state: &mut StudioState,
     timeline: &mut Timeline,
+    mesh_3d: &mut Mesh3D,
     selection: &SelectionMask,
     overlay: &CanvasOverlay,
     compact_ui: bool,
@@ -1572,6 +1650,7 @@ fn draw_top_bar(
             let draw_row = |ui: &mut egui::Ui,
                             state: &mut StudioState,
                             timeline: &mut Timeline,
+                            mesh_3d: &mut Mesh3D,
                             selection: &SelectionMask,
                             overlay: &CanvasOverlay,
                             actions: &mut UiActions| {
@@ -1618,18 +1697,33 @@ fn draw_top_bar(
                     }
 
                     ui.menu_button("File", |ui| {
-                        if ui.button("Home / Recent Projects...").clicked() {
+                        if ui.button("Home / Launcher...").clicked() {
                             state.show_home_screen = true;
                             ui.close();
                         }
                         ui.separator();
-                        if ui.button("Save Project (.slop)...").clicked() {
-                            actions.save_slop_dialog = true;
-                            ui.close();
-                        }
-                        if ui.button("Open Project (.slop)...").clicked() {
-                            actions.open_slop_dialog = true;
-                            ui.close();
+                        if state.studio_mode == StudioMode::TexturePaint3D {
+                            if ui.button("Save 3D Texture Project (.3dslop)...").clicked() {
+                                actions.save_3dslop_dialog = true;
+                                ui.close();
+                            }
+                            if ui.button("Open 3D Texture Project (.3dslop)...").clicked() {
+                                actions.open_3dslop_dialog = true;
+                                ui.close();
+                            }
+                            if ui.button("New .3dslop from .obj/.fbx...").clicked() {
+                                actions.new_3dslop_model_dialog = true;
+                                ui.close();
+                            }
+                        } else {
+                            if ui.button("Save Project (.slop)...").clicked() {
+                                actions.save_slop_dialog = true;
+                                ui.close();
+                            }
+                            if ui.button("Open Project (.slop)...").clicked() {
+                                actions.open_slop_dialog = true;
+                                ui.close();
+                            }
                         }
                         if ui.button("Export PNG...").clicked() {
                             actions.save_png_dialog = true;
@@ -1767,6 +1861,10 @@ fn draw_top_bar(
                         ui.checkbox(&mut state.show_profiler_hud, "Show Profiler HUD");
                     });
 
+                    ui.menu_button("3D", |ui| {
+                        draw_3d_submenu_contents(ui, state, mesh_3d, actions);
+                    });
+
                     ui.menu_button(if tight { "Opts" } else { "Options" }, |ui| {
                         ui.checkbox(&mut state.palm_rejection, "Palm Rejection (Stylus Only)")
                             .on_hover_text("When enabled, only stylus touches draw on canvas; finger/palm touches are ignored for drawing.");
@@ -1896,19 +1994,53 @@ fn draw_top_bar(
                                         {
                                             state.palm_rejection = !state.palm_rejection;
                                         }
-                                        if ui
-                                            .selectable_label(state.show_rulers_3d_window, "3D")
-                                            .on_hover_text("3D & Rulers")
-                                            .clicked()
-                                        {
-                                            state.show_rulers_3d_window = !state.show_rulers_3d_window;
-                                        }
-                                        if ui
-                                            .selectable_label(state.show_timeline_bar, "Anim")
-                                            .on_hover_text("Timeline")
-                                            .clicked()
-                                        {
-                                            state.show_timeline_bar = !state.show_timeline_bar;
+                                        if state.studio_mode == StudioMode::TexturePaint3D {
+                                            if ui
+                                                .selectable_label(state.tex_paint_show_uv_2d, "2D UV")
+                                                .on_hover_text("Toggle 3D Model vs 2D UV Sheet")
+                                                .clicked()
+                                            {
+                                                state.tex_paint_show_uv_2d =
+                                                    !state.tex_paint_show_uv_2d;
+                                            }
+                                            if ui
+                                                .small_button("Save3D")
+                                                .on_hover_text("Save .3dslop project")
+                                                .clicked()
+                                            {
+                                                actions.save_3dslop_dialog = true;
+                                            }
+                                            if ui
+                                                .small_button("Cam")
+                                                .on_hover_text("Reset 3D camera")
+                                                .clicked()
+                                            {
+                                                actions.reset_camera_3d_tex = true;
+                                            }
+                                            ui.menu_button("3D", |ui| {
+                                                draw_3d_submenu_contents(
+                                                    ui,
+                                                    state,
+                                                    mesh_3d,
+                                                    actions,
+                                                );
+                                            });
+                                        } else {
+                                            if ui
+                                                .selectable_label(state.show_rulers_3d_window, "3D")
+                                                .on_hover_text("3D & Rulers")
+                                                .clicked()
+                                            {
+                                                state.show_rulers_3d_window =
+                                                    !state.show_rulers_3d_window;
+                                            }
+                                            if ui
+                                                .selectable_label(state.show_timeline_bar, "Anim")
+                                                .on_hover_text("Timeline")
+                                                .clicked()
+                                            {
+                                                state.show_timeline_bar = !state.show_timeline_bar;
+                                            }
                                         }
                                         if ui.small_button("Fit").on_hover_text("Fit Canvas").clicked() {
                                             actions.reset_view = true;
@@ -1961,19 +2093,50 @@ fn draw_top_bar(
                             {
                                 state.palm_rejection = !state.palm_rejection;
                             }
-                            if ui
-                                .selectable_label(state.show_rulers_3d_window, "3D/Rulers")
-                                .on_hover_text("Toggle Perspective Rulers, Symmetry & 3D Mannequin")
-                                .clicked()
-                            {
-                                state.show_rulers_3d_window = !state.show_rulers_3d_window;
-                            }
-                            if ui
-                                .selectable_label(state.show_timeline_bar, "Timeline")
-                                .on_hover_text("Toggle bottom animation timeline bar")
-                                .clicked()
-                            {
-                                state.show_timeline_bar = !state.show_timeline_bar;
+                            if state.studio_mode == StudioMode::TexturePaint3D {
+                                if ui
+                                    .small_button("Reset Cam")
+                                    .on_hover_text("Frame 3D model camera")
+                                    .clicked()
+                                {
+                                    actions.reset_camera_3d_tex = true;
+                                }
+                                if ui
+                                    .selectable_label(state.tex_paint_show_uv_2d, "2D UV")
+                                    .on_hover_text("Switch between 3D mesh paint and flat 2D UV atlas")
+                                    .clicked()
+                                {
+                                    state.tex_paint_show_uv_2d = !state.tex_paint_show_uv_2d;
+                                }
+                                if ui
+                                    .small_button("Save .3dslop")
+                                    .on_hover_text("Save 3D texture paint project (.3dslop)")
+                                    .clicked()
+                                {
+                                    actions.save_3dslop_dialog = true;
+                                }
+                                if ui
+                                    .selectable_label(state.show_3d_scene_panel, "3D Panel")
+                                    .on_hover_text("Open floating Parts, Blendshapes, Light & AO panel")
+                                    .clicked()
+                                {
+                                    state.show_3d_scene_panel = !state.show_3d_scene_panel;
+                                }
+                            } else {
+                                if ui
+                                    .selectable_label(state.show_rulers_3d_window, "3D/Rulers")
+                                    .on_hover_text("Toggle Perspective Rulers, Symmetry & 3D Mannequin")
+                                    .clicked()
+                                {
+                                    state.show_rulers_3d_window = !state.show_rulers_3d_window;
+                                }
+                                if ui
+                                    .selectable_label(state.show_timeline_bar, "Timeline")
+                                    .on_hover_text("Toggle bottom animation timeline bar")
+                                    .clicked()
+                                {
+                                    state.show_timeline_bar = !state.show_timeline_bar;
+                                }
                             }
                             if icon_action_button(
                                 ui,
@@ -2058,10 +2221,10 @@ fn draw_top_bar(
                     .scroll_source(egui::scroll_area::ScrollSource::ALL)
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                     .show(ui, |ui| {
-                        draw_row(ui, state, timeline, selection, overlay, actions);
+                        draw_row(ui, state, timeline, mesh_3d, selection, overlay, actions);
                     });
             } else {
-                draw_row(ui, state, timeline, selection, overlay, actions);
+                draw_row(ui, state, timeline, mesh_3d, selection, overlay, actions);
             }
         });
 }
@@ -2385,25 +2548,35 @@ fn draw_right_panels(
     actions: &mut UiActions,
 ) {
     let screen = ctx.content_rect();
-    let max_h = (screen.height() - 72.0).max(320.0);
+    let bottom_reserved = if state.show_timeline_bar && state.studio_mode == StudioMode::Canvas2D {
+        176.0
+    } else {
+        14.0
+    };
+    let max_h = (screen.height() - 56.0 - bottom_reserved).max(260.0);
+    let compact_right = max_h < 680.0;
 
     egui::Area::new(egui::Id::unique("sloppaint_right_column"))
-        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-14.0, 56.0))
+        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 46.0))
         .show(ctx, |ui| {
-            ui.set_max_width(264.0);
+            ui.set_max_width(230.0);
             ui.set_max_height(max_h);
             ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(0.0, 10.0);
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, if compact_right { 5.0 } else { 7.0 });
                 draw_color_card(ui, state, actions);
-                draw_layers_card(ui, state, doc, actions);
+                let layers_scroll_max = (max_h - 375.0).clamp(72.0, 148.0);
+                draw_layers_card_sized(ui, state, doc, actions, layers_scroll_max);
             });
         });
 }
 
 fn draw_color_card(ui: &mut egui::Ui, state: &mut StudioState, actions: &mut UiActions) {
-    let card_w = ui.available_width().clamp(196.0, 244.0);
-    glass_card_frame().show(ui, |ui| {
+    let card_w = ui.available_width().clamp(186.0, 214.0);
+    glass_card_frame()
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
         ui.set_width(card_w);
+        ui.spacing_mut().item_spacing.y = 2.5;
         ui.horizontal(|ui| {
             ui.selectable_value(&mut state.color_panel_tab, 0, "Colors");
             ui.selectable_value(&mut state.color_panel_tab, 1, "Palettes");
@@ -2414,7 +2587,6 @@ fn draw_color_card(ui: &mut egui::Ui, state: &mut StudioState, actions: &mut UiA
                 });
             }
         });
-        ui.add_space(4.0);
 
         if state.color_panel_tab == 1 {
             draw_palettes_contents(ui, state, false, actions);
@@ -2443,7 +2615,6 @@ fn draw_color_card(ui: &mut egui::Ui, state: &mut StudioState, actions: &mut UiA
         let wheel_changed = draw_color_wheel_triangle(ui, &mut h, &mut s, &mut v);
         let mut hsb_changed = wheel_changed;
 
-        ui.add_space(4.0);
         hsb_changed |= draw_hue_gradient_slider(ui, "Hue", &mut h);
         hsb_changed |= draw_sat_gradient_slider(ui, "Saturation", h, &mut s, v);
         hsb_changed |= draw_val_gradient_slider(ui, "Brightness", h, s, &mut v);
@@ -2459,11 +2630,11 @@ fn draw_color_card(ui: &mut egui::Ui, state: &mut StudioState, actions: &mut UiA
             }
         }
 
-        ui.add_space(6.0);
+        ui.add_space(2.0);
         // Header row: Segmented Pigment Picker + Primary/Secondary swap circles.
         ui.horizontal(|ui| {
             ui.label(
-                egui::RichText::new(format!("{} Segment Pigment Picker", state.picker.steps))
+                egui::RichText::new(format!("{} Segment Picker", state.picker.steps))
                     .small()
                     .color(TEXT_MUTED),
             );
@@ -2501,7 +2672,7 @@ fn draw_color_card(ui: &mut egui::Ui, state: &mut StudioState, actions: &mut UiA
         let count = strip.len().max(1);
         let strip_w = ui.available_width();
         let (strip_rect, strip_resp) =
-            ui.allocate_exact_size(egui::vec2(strip_w, 22.0), egui::Sense::click_and_drag());
+            ui.allocate_exact_size(egui::vec2(strip_w, 17.0), egui::Sense::click_and_drag());
         if ui.is_rect_visible(strip_rect) {
             let p = ui.painter();
             p.rect_filled(strip_rect, 6.0, BG_WELL);
@@ -2708,9 +2879,13 @@ fn draw_palettes_contents(
     }
 
     let cols: usize = 8;
-    let gap = if compact_ui { 4.0 } else { 3.5 };
-    let avail_w = ui.available_width().max(180.0);
-    let tile_size = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).clamp(20.0, 34.0);
+    let gap = if compact_ui { 4.0 } else { 3.0 };
+    let avail_w = ui.available_width().max(176.0);
+    let tile_size = if compact_ui {
+        ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).clamp(20.0, 32.0)
+    } else {
+        ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).clamp(17.0, 23.0)
+    };
 
     let active_pal_idx = state.active_palette;
     let colors_snapshot: Vec<[u8; 4]> = state
@@ -2729,6 +2904,11 @@ fn draw_palettes_contents(
     let mut open_context: Option<(Option<usize>, [f32; 2])> = None;
     let mut append_new = false;
 
+    egui::ScrollArea::vertical()
+        .id_salt("sloppaint_palette_grid_scroll")
+        .max_height(if compact_ui { 200.0 } else { 118.0 })
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+        .show(ui, |ui| {
     for r in 0..rows {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
@@ -2858,6 +3038,7 @@ fn draw_palettes_contents(
             }
         });
     }
+        });
 
     ui.ctx().data_mut(|d| d.insert_temp(hold_id, hold_state));
 
@@ -2910,7 +3091,11 @@ fn draw_color_wheel_triangle(
     s: &mut f32,
     v: &mut f32,
 ) -> bool {
-    let side = 166.0;
+    let side = if ui.ctx().content_rect().width() < 900.0 {
+        142.0
+    } else {
+        118.0
+    };
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), side), egui::Sense::click_and_drag());
     let center = rect.center();
     let outer_r = side * 0.48;
@@ -3063,9 +3248,9 @@ fn draw_custom_gradient_bar(
     val: &mut f32,
     paint_track: impl FnOnce(&egui::Painter, egui::Rect),
 ) -> bool {
-    ui.label(egui::RichText::new(label).small().color(TEXT_MUTED));
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 12.0), egui::Sense::click_and_drag());
+    let resp = resp.on_hover_text(label);
     if ui.is_rect_visible(rect) {
         let track = rect.shrink2(egui::vec2(2.0, 3.0));
         let p = ui.painter();
@@ -3094,9 +3279,22 @@ fn draw_layers_card(
     doc: &mut Document,
     actions: &mut UiActions,
 ) {
-    let card_w = ui.available_width().clamp(196.0, 244.0);
-    glass_card_frame().show(ui, |ui| {
+    draw_layers_card_sized(ui, state, doc, actions, 140.0);
+}
+
+fn draw_layers_card_sized(
+    ui: &mut egui::Ui,
+    state: &mut StudioState,
+    doc: &mut Document,
+    actions: &mut UiActions,
+    scroll_max_h: f32,
+) {
+    let card_w = ui.available_width().clamp(186.0, 214.0);
+    glass_card_frame()
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
         ui.set_width(card_w);
+        ui.spacing_mut().item_spacing.y = 3.0;
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Layers").strong().size(13.5));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3168,7 +3366,7 @@ fn draw_layers_card(
         };
         let export_excluded = &mut state.export_excluded;
         egui::ScrollArea::vertical()
-            .max_height(165.0)
+            .max_height(scroll_max_h)
             .id_salt("sloppaint_layers_scroll")
             .scroll_source(egui::scroll_area::ScrollSource::ALL)
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
@@ -3998,6 +4196,80 @@ fn draw_export_menu_popup(
                     });
                 });
                 ui.separator();
+
+                if state.studio_mode == StudioMode::TexturePaint3D {
+                    if ui
+                        .add_sized([ui.available_width(), 26.0], egui::Button::new("PNG (3D Render)..."))
+                        .on_hover_text("Export shaded 3D textured model view as .png")
+                        .clicked()
+                    {
+                        actions.save_3d_render_png_dialog = true;
+                        close_menu = true;
+                    }
+                    if ui
+                        .add_sized([ui.available_width(), 26.0], egui::Button::new("PNG (UV Texture)..."))
+                        .on_hover_text("Export flattened UV texture map as .png")
+                        .clicked()
+                    {
+                        actions.save_png_dialog = true;
+                        close_menu = true;
+                    }
+                    ui.separator();
+                    ui.label(egui::RichText::new("3D Turntable Export").small().color(TEXT_MUTED));
+                    ui.horizontal(|ui| {
+                        ui.label("Folder:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.anim_export_dir)
+                                .desired_width((ui.available_width() - 36.0).max(80.0)),
+                        );
+                        if ui.small_button("...").clicked() {
+                            actions.pick_anim_dir_dialog = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Name:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.anim_export_stem)
+                                .desired_width((ui.available_width() - 10.0).max(80.0)),
+                        );
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.small("Size:");
+                        for sz in [256u32, 512, 768, 1024] {
+                            if ui.selectable_label(state.turntable_size == sz, format!("{sz}")).clicked() {
+                                state.turntable_size = sz;
+                            }
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Frames");
+                        ui.add(egui::DragValue::new(&mut state.turntable_frames).range(8..=72));
+                        ui.label("FPS");
+                        ui.add(egui::DragValue::new(&mut state.turntable_fps).range(4.0..=30.0).speed(0.5));
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if draw_gradient_button(
+                            ui,
+                            "Export GIF...",
+                            egui::vec2((ui.available_width() * 0.48).max(100.0), 26.0),
+                            6,
+                        )
+                        .clicked()
+                        {
+                            actions.save_gif_dialog = true;
+                            close_menu = true;
+                        }
+                        if ui
+                            .add_sized([ui.available_width(), 26.0], egui::Button::new("PNG Sequence"))
+                            .clicked()
+                        {
+                            actions.export_3d_png_sequence = true;
+                            close_menu = true;
+                        }
+                    });
+                    return;
+                }
 
                 if ui
                     .add_sized([ui.available_width(), 26.0], egui::Button::new("PNG (Flattened)..."))
@@ -5978,7 +6250,7 @@ fn draw_rulers_3d_window(
                 ui.add(egui::Slider::new(&mut state.camera_3d.pitch_deg, -180.0..=180.0).text("Orbit Pitch"));
                 ui.add(egui::Slider::new(&mut state.camera_3d.roll_deg, -180.0..=180.0).text("Orbit Roll"));
                 ui.add(
-                    egui::Slider::new(&mut state.camera_3d.distance, 0.03..=500.0)
+                    egui::Slider::new(&mut state.camera_3d.distance, 0.005..=5000.0)
                         .logarithmic(true)
                         .text("Distance"),
                 );
@@ -6023,6 +6295,182 @@ fn draw_rulers_3d_window(
         });
         });
     state.show_rulers_3d_window = open;
+}
+
+fn draw_3d_submenu_contents(
+    ui: &mut egui::Ui,
+    state: &mut StudioState,
+    mesh_3d: &mut Mesh3D,
+    actions: &mut UiActions,
+) {
+    ui.set_min_width(250.0);
+    egui::ScrollArea::vertical()
+        .id_salt("sloppaint_3d_submenu_scroll")
+        .max_height(460.0)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("3D Scene & Shading").strong().color(ACCENT_VIOLET));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .selectable_label(state.show_3d_scene_panel, "Pin Panel")
+                        .on_hover_text("Toggle floating 3D Scene panel")
+                        .clicked()
+                    {
+                        state.show_3d_scene_panel = !state.show_3d_scene_panel;
+                    }
+                });
+            });
+            ui.separator();
+
+            // ── Light Direction ───────────────────────────────────────────────────────────────────
+            ui.label(egui::RichText::new("Light Direction").strong());
+            let mut l = Vec3::from_array(state.camera_3d.light_dir).normalize_or(Vec3::Y);
+            let mut az_deg = l.x.atan2(l.z).to_degrees();
+            let mut el_deg = l.y.clamp(-1.0, 1.0).asin().to_degrees();
+            let mut light_changed = false;
+            light_changed |= ui
+                .add(egui::Slider::new(&mut az_deg, -180.0..=180.0).text("Azimuth °"))
+                .changed();
+            light_changed |= ui
+                .add(egui::Slider::new(&mut el_deg, -89.0..=89.0).text("Elevation °"))
+                .changed();
+            if light_changed {
+                let az = az_deg.to_radians();
+                let el = el_deg.to_radians();
+                let cos_e = el.cos();
+                l = Vec3::new(cos_e * az.sin(), el.sin(), cos_e * az.cos()).normalize_or(Vec3::Y);
+                state.camera_3d.light_dir = l.to_array();
+            }
+            ui.horizontal_wrapped(|ui| {
+                for (label, dir) in [
+                    ("Key", [0.45f32, 0.78, 0.42]),
+                    ("Front", [0.0, 0.25, 0.97]),
+                    ("Side", [0.95, 0.30, 0.10]),
+                    ("Rim", [-0.35, 0.40, -0.85]),
+                    ("Top", [0.0, 1.0, 0.05]),
+                    ("Under", [0.15, -0.85, 0.50]),
+                ] {
+                    if ui.small_button(label).clicked() {
+                        state.camera_3d.light_dir =
+                            Vec3::from_array(dir).normalize_or(Vec3::Y).to_array();
+                    }
+                }
+            });
+            ui.separator();
+
+            // ── Automatic Ambient Occlusion (AO) ──────────────────────────────────────────────────
+            ui.label(egui::RichText::new("Ambient Occlusion (Auto AO)").strong());
+            ui.checkbox(&mut state.auto_ao_on_load, "Auto-Calculate AO on Model Load")
+                .on_hover_text("Automatically bake cavity/contact ambient occlusion whenever importing .obj/.fbx models");
+            ui.add(
+                egui::Slider::new(&mut state.camera_3d.ao_strength, 0.0..=1.0)
+                    .text("AO Strength"),
+            );
+            ui.horizontal(|ui| {
+                ui.label("Samples:");
+                for (label, s) in [("Fast (12)", 12u32), ("Med (20)", 20u32), ("High (32)", 32u32)] {
+                    ui.selectable_value(&mut state.ao_quality_samples, s, label);
+                }
+            });
+            ui.horizontal(|ui| {
+                if draw_gradient_button(ui, "Calculate AO", egui::vec2(106.0, 24.0), 6)
+                    .on_hover_text("Run raycast hemisphere Auto AO across visible parts & current blendshapes")
+                    .clicked()
+                {
+                    actions.compute_auto_ao = true;
+                }
+                let has_ao = !mesh_3d.vertex_ao.is_empty();
+                if ui
+                    .add_enabled(has_ao, egui::Button::new("Clear AO"))
+                    .clicked()
+                {
+                    actions.clear_auto_ao = true;
+                }
+            });
+            ui.separator();
+
+            // ── Mesh Parts Visibility ─────────────────────────────────────────────────────────────
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(format!("Parts ({})", mesh_3d.parts.len())).strong());
+                if !mesh_3d.parts.is_empty() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("None").clicked() {
+                            for pt in &mut mesh_3d.parts {
+                                pt.visible = false;
+                            }
+                            actions.mesh_3d_dirty = true;
+                        }
+                        if ui.small_button("All").clicked() {
+                            for pt in &mut mesh_3d.parts {
+                                pt.visible = true;
+                            }
+                            actions.mesh_3d_dirty = true;
+                        }
+                    });
+                }
+            });
+            if mesh_3d.parts.is_empty() {
+                ui.label(egui::RichText::new("No named parts in current mesh").small().color(TEXT_MUTED));
+            } else {
+                for pt in &mut mesh_3d.parts {
+                    if ui.checkbox(&mut pt.visible, &pt.name).changed() {
+                        actions.mesh_3d_dirty = true;
+                    }
+                }
+            }
+            ui.separator();
+
+            // ── Blendshapes / Morph Targets ───────────────────────────────────────────────────────
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("Blendshapes ({})", mesh_3d.blendshapes.len()))
+                        .strong(),
+                );
+                if !mesh_3d.blendshapes.is_empty() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Reset").clicked() {
+                            for bs in &mut mesh_3d.blendshapes {
+                                bs.weight = 0.0;
+                            }
+                            actions.mesh_3d_dirty = true;
+                        }
+                    });
+                }
+            });
+            if mesh_3d.blendshapes.is_empty() {
+                ui.label(
+                    egui::RichText::new("No morph targets / blendshapes in mesh")
+                        .small()
+                        .color(TEXT_MUTED),
+                );
+            } else {
+                for bs in &mut mesh_3d.blendshapes {
+                    if ui
+                        .add(egui::Slider::new(&mut bs.weight, 0.0..=1.0).text(&bs.name))
+                        .changed()
+                    {
+                        actions.mesh_3d_dirty = true;
+                    }
+                }
+            }
+        });
+}
+
+fn draw_3d_scene_window(
+    ctx: &egui::Context,
+    state: &mut StudioState,
+    mesh_3d: &mut Mesh3D,
+    actions: &mut UiActions,
+) {
+    let mut open = state.show_3d_scene_panel;
+    egui::Window::new("3D Parts, Blendshapes & AO")
+        .open(&mut open)
+        .default_width(276.0)
+        .frame(glass_card_frame())
+        .show(ctx, |ui| {
+            draw_3d_submenu_contents(ui, state, mesh_3d, actions);
+        });
+    state.show_3d_scene_panel = open;
 }
 
 fn draw_mobile_compact_chrome(
@@ -6560,13 +7008,24 @@ fn draw_file_browser_modal(
         DialogKind::SaveSlop => "Save .slop Project",
         DialogKind::ExportLayersZip => "Export Layers (.zip)",
         DialogKind::OpenModel3d => "Import 3D Model (.obj/.fbx)",
+        DialogKind::Open3dSlop => "Open .3dslop Texture Project",
+        DialogKind::Save3dSlop => "Save .3dslop Texture Project",
+        DialogKind::New3dSlopModel => "Pick .obj/.fbx Model for .3dslop",
+        DialogKind::SaveGif => "Export 3D Turntable GIF",
+        DialogKind::Save3dRenderPng => "Export 3D Render PNG",
         DialogKind::PickAnimDir => "Select Animation Folder",
         DialogKind::ImportCanvasImage => "Import Image Layer (.png/.jpg)",
         DialogKind::OpenReferenceImage => "Open Reference Image (.png/.jpg)",
     };
     let is_save = matches!(
         modal.kind,
-        DialogKind::SavePsd | DialogKind::SavePng | DialogKind::SaveSlop | DialogKind::ExportLayersZip
+        DialogKind::SavePsd
+            | DialogKind::SavePng
+            | DialogKind::SaveSlop
+            | DialogKind::Save3dSlop
+            | DialogKind::SaveGif
+            | DialogKind::Save3dRenderPng
+            | DialogKind::ExportLayersZip
     );
     let is_dir_pick = matches!(
         modal.kind,
@@ -6715,6 +7174,16 @@ fn draw_file_browser_modal(
             DialogKind::OpenModel3d => {
                 actions.load_model_3d = Some(p_str);
             }
+            DialogKind::Open3dSlop => actions.load_3dslop = Some(p_str),
+            DialogKind::Save3dSlop => actions.save_3dslop = Some(p_str),
+            DialogKind::SaveGif => actions.save_gif = Some(p_str),
+            DialogKind::Save3dRenderPng => actions.save_3d_render_png = Some(p_str),
+            DialogKind::New3dSlopModel => {
+                actions.load_3dslop = None;
+                actions.save_3dslop = None;
+                actions.load_model_3d = Some(p_str);
+                state.studio_mode = StudioMode::TexturePaint3D;
+            }
             DialogKind::PickAnimDir => state.anim_export_dir = p_str,
             DialogKind::ImportCanvasImage => actions.import_canvas_image = Some(p_str),
             DialogKind::OpenReferenceImage => actions.load_reference_image = Some(p_str),
@@ -6739,10 +7208,14 @@ fn file_matches_dialog_kind(kind: DialogKind, path: &std::path::Path) -> bool {
         ),
         DialogKind::OpenPsd | DialogKind::SavePsd => matches!(ext.as_deref(), Some("psd")),
         DialogKind::OpenAseprite => matches!(ext.as_deref(), Some("aseprite" | "ase" | "aesprite")),
-        DialogKind::SavePng => matches!(ext.as_deref(), Some("png")),
+        DialogKind::SavePng | DialogKind::Save3dRenderPng => matches!(ext.as_deref(), Some("png")),
+        DialogKind::SaveGif => matches!(ext.as_deref(), Some("gif")),
         DialogKind::OpenSlop | DialogKind::SaveSlop => matches!(ext.as_deref(), Some("slop")),
         DialogKind::ExportLayersZip => matches!(ext.as_deref(), Some("zip")),
-        DialogKind::OpenModel3d => matches!(ext.as_deref(), Some("obj" | "fbx")),
+        DialogKind::OpenModel3d | DialogKind::New3dSlopModel => {
+            matches!(ext.as_deref(), Some("obj" | "fbx"))
+        }
+        DialogKind::Open3dSlop | DialogKind::Save3dSlop => matches!(ext.as_deref(), Some("3dslop")),
         DialogKind::ImportCanvasImage | DialogKind::OpenReferenceImage => {
             matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg"))
         }
@@ -6894,6 +7367,102 @@ fn draw_home_launcher(
             };
 
             let draw_projects_col = |ui: &mut egui::Ui, state: &mut StudioState, actions: &mut UiActions| {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut state.launcher_tab, 0, "2D Canvas (.slop)");
+                    ui.selectable_value(&mut state.launcher_tab, 1, "3D Texture Paint (.3dslop)");
+                });
+                ui.separator();
+
+                if state.launcher_tab == 1 {
+                    ui.label(egui::RichText::new("3D Texture Painting (.3dslop)").strong().size(14.0));
+                    ui.small(
+                        egui::RichText::new(
+                            "Paint with all brushes, layers & Kubelka-Munk pigments directly onto an .obj/.fbx model.",
+                        )
+                        .color(TEXT_MUTED),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.small("Texture:");
+                        for sz in [512u32, 1024, 2048, 4096] {
+                            let label = format!("{sz}px");
+                            if ui.selectable_label(state.tex_paint_size_preset == sz, label).clicked() {
+                                state.tex_paint_size_preset = sz;
+                            }
+                        }
+                    });
+                    ui.add_space(2.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if draw_gradient_button(ui, "New .3dslop (.obj/.fbx)...", egui::vec2(174.0, 28.0), 8)
+                            .on_hover_text("Load an .obj or .fbx file into a new 3D texture paint workspace")
+                            .clicked()
+                        {
+                            actions.new_3dslop_model_dialog = true;
+                        }
+                        if ui
+                            .button("Load .3dslop...")
+                            .on_hover_text("Open an existing .3dslop 3D texture paint file")
+                            .clicked()
+                        {
+                            actions.open_3dslop_dialog = true;
+                        }
+                        if ui
+                            .button("Demo Mannequin")
+                            .on_hover_text("Start texture painting on the built-in 3D artist mannequin")
+                            .clicked()
+                        {
+                            actions.new_3dslop_demo = true;
+                        }
+                    });
+                    ui.separator();
+                    ui.label(egui::RichText::new("Recent .3dslop Files").strong().color(TEXT_MUTED));
+                    let mut remove_3d_idx: Option<usize> = None;
+                    let mut open_3d_recent: Option<String> = None;
+                    egui::ScrollArea::vertical()
+                        .id_salt("home_recent_3dslop_scroll")
+                        .max_height(240.0)
+                        .show(ui, |ui| {
+                            if state.recent_3dslop_files.is_empty() {
+                                ui.small(
+                                    egui::RichText::new(
+                                        "No recent .3dslop projects yet.\nPick New .3dslop or Load .3dslop above to enter 3D texture paint mode.",
+                                    )
+                                    .color(TEXT_MUTED),
+                                );
+                            } else {
+                                for (i, path_str) in state.recent_3dslop_files.iter().enumerate() {
+                                    let fname = std::path::Path::new(path_str)
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or(path_str);
+                                    ui.horizontal(|ui| {
+                                        let btn = egui::Button::new(format!("{fname}\n{path_str}"));
+                                        if ui
+                                            .add_sized([col_w - 42.0, 38.0], btn)
+                                            .on_hover_text(path_str)
+                                            .clicked()
+                                        {
+                                            open_3d_recent = Some(path_str.clone());
+                                        }
+                                        if ui.small_button("x").on_hover_text("Remove from recents").clicked() {
+                                            remove_3d_idx = Some(i);
+                                        }
+                                    });
+                                }
+                            }
+                        });
+                    if let Some(p) = open_3d_recent {
+                        actions.load_3dslop = Some(p);
+                    }
+                    if let Some(i) = remove_3d_idx
+                        && i < state.recent_3dslop_files.len()
+                    {
+                        state.recent_3dslop_files.remove(i);
+                        actions.recent_3dslop_changed = true;
+                    }
+                    return;
+                }
+
                 ui.label(egui::RichText::new("New & Recent .slop Projects").strong().size(14.0));
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {

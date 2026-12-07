@@ -262,7 +262,7 @@ pub fn decode_slop_project(bytes: &[u8]) -> Result<SlopProject, AnimError> {
     })
 }
 
-fn encode_document(w: &mut Vec<u8>, doc: &Document) -> Result<(), AnimError> {
+pub(crate) fn encode_document(w: &mut Vec<u8>, doc: &Document) -> Result<(), AnimError> {
     write_u64(w, doc.active_layer.0);
     write_u64(w, doc.next_layer_id());
     w.push(u8::from(doc.value_check_overlay));
@@ -326,7 +326,7 @@ fn encode_layer(w: &mut Vec<u8>, layer: &Layer) -> Result<(), AnimError> {
     Ok(())
 }
 
-fn decode_document(r: &mut Reader<'_>, width: u32, height: u32) -> Result<Document, AnimError> {
+pub(crate) fn decode_document(r: &mut Reader<'_>, width: u32, height: u32) -> Result<Document, AnimError> {
     let mut doc = Document::new(width.max(1), height.max(1))
         .map_err(|_| AnimError::InvalidConfig("invalid frame document dimensions"))?;
     doc.layers.clear();
@@ -545,30 +545,30 @@ fn u8_to_blend(v: u8) -> BlendMode {
     }
 }
 
-fn write_u32(w: &mut Vec<u8>, v: u32) {
+pub(crate) fn write_u32(w: &mut Vec<u8>, v: u32) {
     w.extend_from_slice(&v.to_le_bytes());
 }
-fn write_i32(w: &mut Vec<u8>, v: i32) {
+pub(crate) fn write_i32(w: &mut Vec<u8>, v: i32) {
     w.extend_from_slice(&v.to_le_bytes());
 }
-fn write_u64(w: &mut Vec<u8>, v: u64) {
+pub(crate) fn write_u64(w: &mut Vec<u8>, v: u64) {
     w.extend_from_slice(&v.to_le_bytes());
 }
-fn write_f32(w: &mut Vec<u8>, v: f32) {
+pub(crate) fn write_f32(w: &mut Vec<u8>, v: f32) {
     w.extend_from_slice(&v.to_le_bytes());
 }
-fn write_str(w: &mut Vec<u8>, s: &str) {
+pub(crate) fn write_str(w: &mut Vec<u8>, s: &str) {
     let b = s.as_bytes();
     write_u32(w, b.len() as u32);
     w.extend_from_slice(b);
 }
-fn write_rgba(w: &mut Vec<u8>, c: LinearRgba) {
+pub(crate) fn write_rgba(w: &mut Vec<u8>, c: LinearRgba) {
     write_f32(w, c.r);
     write_f32(w, c.g);
     write_f32(w, c.b);
     write_f32(w, c.a);
 }
-fn write_opt_range(w: &mut Vec<u8>, r: Option<(u32, u32)>) {
+pub(crate) fn write_opt_range(w: &mut Vec<u8>, r: Option<(u32, u32)>) {
     match r {
         Some((s, e)) => {
             w.push(1);
@@ -579,16 +579,16 @@ fn write_opt_range(w: &mut Vec<u8>, r: Option<(u32, u32)>) {
     }
 }
 
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn new(data: &'a [u8]) -> Self {
+    pub(crate) fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
     }
-    fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], AnimError> {
+    pub(crate) fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], AnimError> {
         let end = self.pos.checked_add(n).ok_or(AnimError::Overflow("project offset"))?;
         let slice = self
             .data
@@ -597,31 +597,31 @@ impl<'a> Reader<'a> {
         self.pos = end;
         Ok(slice)
     }
-    fn read_u8(&mut self) -> Result<u8, AnimError> {
+    pub(crate) fn read_u8(&mut self) -> Result<u8, AnimError> {
         Ok(self.read_bytes(1)?[0])
     }
-    fn read_u32(&mut self) -> Result<u32, AnimError> {
+    pub(crate) fn read_u32(&mut self) -> Result<u32, AnimError> {
         let b = self.read_bytes(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
-    fn read_i32(&mut self) -> Result<i32, AnimError> {
+    pub(crate) fn read_i32(&mut self) -> Result<i32, AnimError> {
         let b = self.read_bytes(4)?;
         Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
-    fn read_u64(&mut self) -> Result<u64, AnimError> {
+    pub(crate) fn read_u64(&mut self) -> Result<u64, AnimError> {
         let b = self.read_bytes(8)?;
         Ok(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
     }
-    fn read_f32(&mut self) -> Result<f32, AnimError> {
+    pub(crate) fn read_f32(&mut self) -> Result<f32, AnimError> {
         let b = self.read_bytes(4)?;
         Ok(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
-    fn read_str(&mut self) -> Result<String, AnimError> {
+    pub(crate) fn read_str(&mut self) -> Result<String, AnimError> {
         let len = self.read_u32()? as usize;
         let b = self.read_bytes(len)?;
         Ok(String::from_utf8_lossy(b).into_owned())
     }
-    fn read_rgba(&mut self) -> Result<LinearRgba, AnimError> {
+    pub(crate) fn read_rgba(&mut self) -> Result<LinearRgba, AnimError> {
         Ok(LinearRgba {
             r: self.read_f32()?,
             g: self.read_f32()?,
@@ -629,7 +629,7 @@ impl<'a> Reader<'a> {
             a: self.read_f32()?,
         })
     }
-    fn read_opt_range(&mut self) -> Result<Option<(u32, u32)>, AnimError> {
+    pub(crate) fn read_opt_range(&mut self) -> Result<Option<(u32, u32)>, AnimError> {
         if self.read_u8()? == 0 {
             Ok(None)
         } else {

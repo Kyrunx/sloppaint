@@ -10,6 +10,7 @@ thiserror = { workspace = true }
 paint_pigment = { path = "../paint_pigment" }
 paint_core = { path = "../paint_core" }
 layer_psd = { path = "../layer_psd" }
+rulers_3d = { path = "../rulers_3d" }
 png = "0.18.1"
 flate2 = "1.1.11"
 

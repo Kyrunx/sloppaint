@@ -36,6 +36,16 @@ pub enum DialogKind {
     ImportCanvasImage,
     /// Open an image file (`.png`, `.jpg`, `.jpeg`, `.webp`) into the Reference panel.
     OpenReferenceImage,
+    /// Open a `.3dslop` 3D texture-painting workspace project.
+    Open3dSlop,
+    /// Save a `.3dslop` 3D texture-painting workspace project.
+    Save3dSlop,
+    /// Choose a `.obj` or `.fbx` 3D model to create a new `.3dslop` texture-painting project.
+    New3dSlopModel,
+    /// Save an animated 3D turntable `.gif`.
+    SaveGif,
+    /// Save a rendered 3D viewport frame as `.png`.
+    Save3dRenderPng,
 }
 
 /// Asynchronous handle for an in-flight OS file dialog running on a worker thread.
@@ -182,10 +192,36 @@ fn zenity_args(kind: DialogKind, default_name: &str) -> Vec<String> {
             args.push(format!("--filename={default_name}"));
             args.push("--file-filter=ZIP Archive (*.zip) | *.zip *.ZIP".to_string());
         }
-        DialogKind::OpenModel3d => {
+        DialogKind::OpenModel3d | DialogKind::New3dSlopModel => {
             args.push("--title=Import 3D Model (.obj, .fbx)".to_string());
             args.push("--file-filter=3D Models (*.obj, *.fbx) | *.obj *.fbx *.OBJ *.FBX".to_string());
             args.push("--file-filter=All files | *".to_string());
+        }
+        DialogKind::Open3dSlop => {
+            args.push("--title=Open 3D Texture Paint Project (.3dslop)".to_string());
+            args.push("--file-filter=3D sloppaint Project (*.3dslop) | *.3dslop *.3DSLOP".to_string());
+            args.push("--file-filter=All files | *".to_string());
+        }
+        DialogKind::Save3dSlop => {
+            args.push("--save".to_string());
+            args.push("--confirm-overwrite".to_string());
+            args.push("--title=Save 3D Texture Paint Project (.3dslop)".to_string());
+            args.push(format!("--filename={default_name}"));
+            args.push("--file-filter=3D sloppaint Project (*.3dslop) | *.3dslop *.3DSLOP".to_string());
+        }
+        DialogKind::SaveGif => {
+            args.push("--save".to_string());
+            args.push("--confirm-overwrite".to_string());
+            args.push("--title=Export 3D Turntable GIF".to_string());
+            args.push(format!("--filename={default_name}"));
+            args.push("--file-filter=GIF Animation (*.gif) | *.gif *.GIF".to_string());
+        }
+        DialogKind::Save3dRenderPng => {
+            args.push("--save".to_string());
+            args.push("--confirm-overwrite".to_string());
+            args.push("--title=Export 3D Render PNG".to_string());
+            args.push(format!("--filename={default_name}"));
+            args.push("--file-filter=PNG Image (*.png) | *.png *.PNG".to_string());
         }
         DialogKind::PickAnimDir => {
             args.push("--directory".to_string());
@@ -251,10 +287,30 @@ fn kdialog_args(kind: DialogKind, default_name: &str) -> Vec<String> {
             default_name.into(),
             "*.zip|ZIP Archive".into(),
         ],
-        DialogKind::OpenModel3d => vec![
+        DialogKind::OpenModel3d | DialogKind::New3dSlopModel => vec![
             "--getopenfilename".into(),
             ".".into(),
             "*.obj *.fbx|3D Model Files".into(),
+        ],
+        DialogKind::Open3dSlop => vec![
+            "--getopenfilename".into(),
+            ".".into(),
+            "*.3dslop|3D sloppaint Project".into(),
+        ],
+        DialogKind::Save3dSlop => vec![
+            "--getsavefilename".into(),
+            default_name.into(),
+            "*.3dslop|3D sloppaint Project".into(),
+        ],
+        DialogKind::SaveGif => vec![
+            "--getsavefilename".into(),
+            default_name.into(),
+            "*.gif|Animated GIF".into(),
+        ],
+        DialogKind::Save3dRenderPng => vec![
+            "--getsavefilename".into(),
+            default_name.into(),
+            "*.png|PNG Image".into(),
         ],
         DialogKind::ImportCanvasImage | DialogKind::OpenReferenceImage => vec![
             "--getopenfilename".into(),
@@ -292,9 +348,21 @@ fn run_windows_dialog(kind: DialogKind, default_name: &str) -> Result<Option<Pat
         DialogKind::ExportLayersZip => format!(
             "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.SaveFileDialog; $d.FileName = '{escaped_default}'; $d.Filter = 'ZIP Archive (*.zip)|*.zip|All files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') {{ Write-Output $d.FileName }}"
         ),
-        DialogKind::OpenModel3d => {
+        DialogKind::OpenModel3d | DialogKind::New3dSlopModel => {
             "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = '3D Models (*.obj;*.fbx)|*.obj;*.fbx|All files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }".to_string()
         }
+        DialogKind::Open3dSlop => {
+            "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = '3D sloppaint (*.3dslop)|*.3dslop|All files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }".to_string()
+        }
+        DialogKind::Save3dSlop => format!(
+            "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.SaveFileDialog; $d.FileName = '{escaped_default}'; $d.Filter = '3D sloppaint (*.3dslop)|*.3dslop|All files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') {{ Write-Output $d.FileName }}"
+        ),
+        DialogKind::SaveGif => format!(
+            "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.SaveFileDialog; $d.FileName = '{escaped_default}'; $d.Filter = 'Animated GIF (*.gif)|*.gif|All files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') {{ Write-Output $d.FileName }}"
+        ),
+        DialogKind::Save3dRenderPng => format!(
+            "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.SaveFileDialog; $d.FileName = '{escaped_default}'; $d.Filter = 'PNG Image (*.png)|*.png|All files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') {{ Write-Output $d.FileName }}"
+        ),
         DialogKind::PickBrushDir | DialogKind::PickAnimDir => {
             "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }".to_string()
         }
@@ -339,9 +407,21 @@ fn run_macos_dialog(kind: DialogKind, default_name: &str) -> Result<Option<PathB
         DialogKind::ExportLayersZip => format!(
             "POSIX path of (choose file name with prompt \"Export Layers ZIP\" default name \"{escaped_default}\")"
         ),
-        DialogKind::OpenModel3d => {
+        DialogKind::OpenModel3d | DialogKind::New3dSlopModel => {
             "POSIX path of (choose file with prompt \"Import 3D Model (.obj, .fbx)\")".to_string()
         }
+        DialogKind::Open3dSlop => {
+            "POSIX path of (choose file with prompt \"Open .3dslop Project\")".to_string()
+        }
+        DialogKind::Save3dSlop => format!(
+            "POSIX path of (choose file name with prompt \"Save .3dslop Project\" default name \"{escaped_default}\")"
+        ),
+        DialogKind::SaveGif => format!(
+            "POSIX path of (choose file name with prompt \"Export 3D Turntable GIF\" default name \"{escaped_default}\")"
+        ),
+        DialogKind::Save3dRenderPng => format!(
+            "POSIX path of (choose file name with prompt \"Export 3D Render PNG\" default name \"{escaped_default}\")"
+        ),
         DialogKind::PickBrushDir | DialogKind::PickAnimDir => {
             "POSIX path of (choose folder with prompt \"Select Folder\")".to_string()
         }

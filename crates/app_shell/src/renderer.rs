@@ -7,16 +7,21 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anim_timeline::{
-    OnionSlice, SlopProject, Timeline, build_per_layer_sprite_sheets, build_sprite_sheet,
-    compute_onion_slices, encode_rgba8_png, export_layers_zip, export_png_sequence,
-    load_aseprite_file, load_slop_project, render_per_frame_animation_frames, save_slop_project,
+    OnionSlice, Slop3dProject, SlopProject, Timeline, build_per_layer_sprite_sheets,
+    build_sprite_sheet, compute_onion_slices, encode_rgba8_png, export_3d_png_sequence,
+    export_3d_turntable_gif, export_layers_zip, export_png_sequence, load_aseprite_file,
+    load_slop_project, load_slop3d_project, render_per_frame_animation_frames, save_slop_project,
+    save_slop3d_project,
 };
 use glam::{Vec2, Vec3};
 use layer_psd::{Document, LayerId, LayerKind, apply_correction_to_grid, export_psd, import_psd};
 use paint_core::stroke::StrokeEngine;
 use paint_core::wet_paint::{BrushDabGpu, BrushReservoir, StylusPoint, WetSurface};
 use paint_core::{TileCoord, TileGrid};
-use rulers_3d::{Mesh3D, SnapStrokeLock, builtin_mannequin, load_mesh_file};
+use rulers_3d::{
+    Mesh3D, SnapStrokeLock, builtin_mannequin, load_mesh_file, render_mesh_to_rgba,
+    render_turntable_frames,
+};
 use tools_engine::{
     CanvasClipboard, FloatingTransform, HistoryBuilder, HistoryStack, SelectShape, SelectionMask,
     ToolKind, ToolSession, TransformParams, copy_selected_pixels, cut_selected_pixels,
@@ -29,8 +34,8 @@ use crate::paint_gpu::{Camera2D, DabRenderOptions, DabShapeGpu, PaintGpuPipeline
 use crate::profiling::FrameProfiler;
 use crate::ref_3d_gpu::Ref3dGpuPipeline;
 use crate::ui::{
-    CanvasOverlay, ColorPalette, MAX_PALETTE_COLORS, ReferenceImageData, StudioState, UiActions,
-    apply_workspace_layout, decode_palettes_file, draw_studio_ui, encode_palettes_file,
+    CanvasOverlay, ColorPalette, MAX_PALETTE_COLORS, ReferenceImageData, StudioMode, StudioState,
+    UiActions, apply_workspace_layout, decode_palettes_file, draw_studio_ui, encode_palettes_file,
     encode_workspace_layout,
 };
 
@@ -75,6 +80,38 @@ fn load_recent_slop_files() -> Vec<String> {
 
 fn save_recent_slop_files(paths: &[String]) {
     let Some(path) = default_recent_slop_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let body = paths.join("\n");
+    let _ = std::fs::write(path, body);
+}
+
+fn default_recent_3dslop_path() -> Option<std::path::PathBuf> {
+    default_brush_library_path().and_then(|p| p.parent().map(|d| d.join("recent_3dslop.txt")))
+}
+
+fn load_recent_3dslop_files() -> Vec<String> {
+    let Some(path) = default_recent_3dslop_path() else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .take(10)
+        .map(str::to_string)
+        .collect()
+}
+
+fn save_recent_3dslop_files(paths: &[String]) {
+    let Some(path) = default_recent_3dslop_path() else {
         return;
     };
     if let Some(parent) = path.parent()
@@ -571,6 +608,9 @@ pub struct Renderer {
     profiler: FrameProfiler,
     width: u32,
     height: u32,
+    tex_3d_paint_dirty: bool,
+    last_3d_uv_pos: Option<Vec2>,
+    model_3d_source: String,
 }
 
 fn request_compatible_adapter(
@@ -636,6 +676,7 @@ impl Renderer {
             studio.active_preset = Some(0);
         }
         studio.recent_slop_files = load_recent_slop_files();
+        studio.recent_3dslop_files = load_recent_3dslop_files();
         let saved_palettes = load_palettes_from_disk();
         if !saved_palettes.is_empty() {
             studio.palettes = saved_palettes;
@@ -644,6 +685,8 @@ impl Renderer {
         let last_workspace_digest = load_workspace_layout_into(&mut studio);
         if let Some(app_dir) = crate::mobile_stubs::preferred_app_data_dir() {
             studio.slop_path = app_dir.join("project.slop").display().to_string();
+            studio.slop3d_path = app_dir.join("model.3dslop").display().to_string();
+            studio.gif_path = app_dir.join("turntable.gif").display().to_string();
             studio.psd_path = app_dir.join("artwork.psd").display().to_string();
             studio.export_zip_path = app_dir.join("layers.zip").display().to_string();
             studio.anim_export_dir = app_dir.join("anim_export").display().to_string();
@@ -712,6 +755,9 @@ impl Renderer {
             profiler: FrameProfiler::default(),
             width,
             height,
+            tex_3d_paint_dirty: false,
+            last_3d_uv_pos: None,
+            model_3d_source: "mannequin".to_string(),
         };
         renderer.configure_surface();
         let mut renderer = renderer;
@@ -807,6 +853,7 @@ impl Renderer {
         self.height = height;
         self.surface = Some(surface);
         self.configure_surface();
+        self.tex_3d_paint_dirty = true;
         self.recomposite_tiles(None);
         Ok(())
     }
@@ -877,6 +924,51 @@ impl Renderer {
         self.begin_stroke_with_tilt(screen_pos, pressure, [0.0, 0.0], timestamp_ms);
     }
 
+    /// Returns `true` when painting directly onto the 3D mesh surface (`.3dslop` mode in 3D view).
+    #[must_use]
+    pub fn is_3d_paint_viewport_active(&self) -> bool {
+        self.studio.studio_mode == StudioMode::TexturePaint3D && !self.studio.tex_paint_show_uv_2d
+    }
+
+    /// Orbits or pans the 3D viewport camera (`pan = false` -> orbit, `pan = true` -> screen pan).
+    pub fn orbit_or_pan_3d(&mut self, dx: f32, dy: f32, pan: bool) {
+        if self.is_modal_open() || !self.is_3d_paint_viewport_active() {
+            return;
+        }
+        if pan {
+            self.studio.camera_3d.pan_screen(dx, dy);
+        } else {
+            self.studio.camera_3d.orbit_by(dx, dy);
+        }
+    }
+
+    /// Zooms the 3D texture-painting camera by multiplicative factor.
+    pub fn zoom_3d(&mut self, factor: f32) {
+        if self.is_modal_open() || !self.is_3d_paint_viewport_active() {
+            return;
+        }
+        self.studio.camera_3d.zoom_by(factor);
+    }
+
+    fn resolve_canvas_pos(&self, screen_pos: [f32; 2]) -> Option<Vec2> {
+        if self.is_3d_paint_viewport_active() {
+            let hit = self.mesh_3d.raycast_screen_to_uv(
+                screen_pos,
+                [self.width.max(1) as f32, self.height.max(1) as f32],
+                &self.studio.camera_3d,
+            )?;
+            let [doc_w, doc_h] = self.studio.document_size;
+            let u = hit.uv[0].rem_euclid(1.0);
+            let v = 1.0 - hit.uv[1].rem_euclid(1.0);
+            Some(Vec2::new(
+                (u * doc_w as f32).clamp(0.0, (doc_w.saturating_sub(1)) as f32),
+                (v * doc_h as f32).clamp(0.0, (doc_h.saturating_sub(1)) as f32),
+            ))
+        } else {
+            Some(self.camera.screen_to_canvas(screen_pos[0], screen_pos[1]))
+        }
+    }
+
     /// Begins a stylus/touch interaction supplying normalized tilt axes (`[-1.0, 1.0]`).
     pub fn begin_stroke_with_tilt(
         &mut self,
@@ -889,7 +981,13 @@ impl Renderer {
             return;
         }
         self.cursor_screen_pos = Some(screen_pos);
-        let canvas_pos = self.camera.screen_to_canvas(screen_pos[0], screen_pos[1]);
+        let Some(canvas_pos) = self.resolve_canvas_pos(screen_pos) else {
+            self.last_3d_uv_pos = None;
+            return;
+        };
+        if self.is_3d_paint_viewport_active() {
+            self.last_3d_uv_pos = Some(canvas_pos);
+        }
         if !can_draw_at_canvas_pos(
             self.studio.document_size,
             canvas_pos,
@@ -1011,7 +1109,34 @@ impl Renderer {
             return;
         }
         self.cursor_screen_pos = Some(screen_pos);
-        let canvas_pos = self.camera.screen_to_canvas(screen_pos[0], screen_pos[1]);
+        let Some(canvas_pos) = self.resolve_canvas_pos(screen_pos) else {
+            if self.is_3d_paint_viewport_active()
+                && (self.active_brush.is_some() || self.active_tool_session.is_some())
+            {
+                self.end_stroke();
+            }
+            self.last_3d_uv_pos = None;
+            return;
+        };
+        if self.is_3d_paint_viewport_active() {
+            let seam_jump = (self.studio.document_size[0].max(self.studio.document_size[1]) as f32 * 0.22).max(48.0);
+            if let Some(prev_uv) = self.last_3d_uv_pos
+                && prev_uv.distance(canvas_pos) > seam_jump
+            {
+                if self.active_brush.is_some() || self.active_tool_session.is_some() {
+                    self.end_stroke();
+                }
+                self.last_3d_uv_pos = Some(canvas_pos);
+                self.begin_stroke_with_tilt(screen_pos, pressure, tilt, timestamp_ms);
+                return;
+            }
+            if self.active_brush.is_none() && self.active_tool_session.is_none() {
+                self.last_3d_uv_pos = Some(canvas_pos);
+                self.begin_stroke_with_tilt(screen_pos, pressure, tilt, timestamp_ms);
+                return;
+            }
+            self.last_3d_uv_pos = Some(canvas_pos);
+        }
 
         if let Some(drag) = &mut self.select_drag {
             drag.curr = canvas_pos;
@@ -1677,9 +1802,18 @@ impl Renderer {
         }
     }
 
-    /// Saves immediately to the active `.slop` path if set, or opens the Save `.slop` dialog.
+    /// Saves immediately to the active `.slop` / `.3dslop` path, or opens its Save dialog.
     pub fn quick_save_slop(&mut self) {
         if self.pending_dialog.is_some() {
+            return;
+        }
+        if self.studio.studio_mode == StudioMode::TexturePaint3D {
+            let path_str = self.studio.slop3d_path.trim().to_string();
+            if path_str.is_empty() {
+                self.open_file_dialog_or_browser(DialogKind::Save3dSlop, "model.3dslop");
+            } else {
+                self.save_3dslop_path(std::path::Path::new(&path_str));
+            }
             return;
         }
         let path_str = self.studio.slop_path.trim().to_string();
@@ -1690,19 +1824,29 @@ impl Renderer {
         }
     }
 
-    /// Opens the native / in-app Save As `.slop` dialog.
+    /// Opens the native / in-app Save As `.slop` or `.3dslop` dialog for the active mode.
     pub fn trigger_save_as_slop_dialog(&mut self) {
         if self.pending_dialog.is_none() {
-            let p = self.studio.slop_path.clone();
-            self.open_file_dialog_or_browser(DialogKind::SaveSlop, &p);
+            if self.studio.studio_mode == StudioMode::TexturePaint3D {
+                let p = self.studio.slop3d_path.clone();
+                self.open_file_dialog_or_browser(DialogKind::Save3dSlop, &p);
+            } else {
+                let p = self.studio.slop_path.clone();
+                self.open_file_dialog_or_browser(DialogKind::SaveSlop, &p);
+            }
         }
     }
 
-    /// Opens the native / in-app Open `.slop` dialog.
+    /// Opens the native / in-app Open `.slop` or `.3dslop` dialog for the active mode.
     pub fn trigger_open_slop_dialog(&mut self) {
         if self.pending_dialog.is_none() {
-            let p = self.studio.slop_path.clone();
-            self.open_file_dialog_or_browser(DialogKind::OpenSlop, &p);
+            if self.studio.studio_mode == StudioMode::TexturePaint3D {
+                let p = self.studio.slop3d_path.clone();
+                self.open_file_dialog_or_browser(DialogKind::Open3dSlop, &p);
+            } else {
+                let p = self.studio.slop_path.clone();
+                self.open_file_dialog_or_browser(DialogKind::OpenSlop, &p);
+            }
         }
     }
 
@@ -2090,11 +2234,40 @@ impl Renderer {
             self.load_slop_path(std::path::Path::new(&path));
             need_recomposite = true;
         }
+        if let Some(path) = actions.save_3dslop {
+            self.save_3dslop_path(std::path::Path::new(&path));
+        }
+        if let Some(path) = actions.load_3dslop {
+            self.load_3dslop_path(std::path::Path::new(&path));
+            need_recomposite = true;
+        }
+        if let Some(path) = actions.save_3d_render_png {
+            self.save_3d_render_png_path(std::path::Path::new(&path));
+        }
+        if let Some(path) = actions.save_gif {
+            self.save_3d_turntable_gif_path(std::path::Path::new(&path));
+        }
+        if actions.export_3d_png_sequence {
+            self.export_3d_png_sequence_now();
+        }
+        if actions.new_3dslop_demo {
+            let mannequin = builtin_mannequin();
+            self.create_new_3dslop_from_mesh(mannequin, "mannequin");
+            need_recomposite = true;
+        }
+        if actions.reset_camera_3d_tex {
+            self.studio.camera_3d.frame_mesh(&self.mesh_3d);
+        }
         if let Some(path) = actions.export_layers_zip {
             self.export_layers_zip_path(std::path::Path::new(&path));
         }
         if let Some(path) = actions.load_model_3d {
-            self.load_model_3d_path(std::path::Path::new(&path));
+            if self.studio.studio_mode == StudioMode::TexturePaint3D || self.studio.show_home_screen {
+                self.new_3dslop_from_model_path(std::path::Path::new(&path));
+                need_recomposite = true;
+            } else {
+                self.load_model_3d_path(std::path::Path::new(&path));
+            }
         }
         if let Some(path) = actions.import_canvas_image {
             self.import_image_to_canvas_path(std::path::Path::new(&path));
@@ -2143,6 +2316,9 @@ impl Renderer {
         if actions.recent_slop_changed {
             save_recent_slop_files(&self.studio.recent_slop_files);
         }
+        if actions.recent_3dslop_changed {
+            save_recent_3dslop_files(&self.studio.recent_3dslop_files);
+        }
         if actions.palettes_changed {
             save_palettes_to_disk(&self.studio.palettes);
         }
@@ -2153,6 +2329,25 @@ impl Renderer {
         if actions.save_slop_dialog && self.pending_dialog.is_none() {
             let p = self.studio.slop_path.clone();
             self.open_file_dialog_or_browser(DialogKind::SaveSlop, &p);
+        }
+        if actions.open_3dslop_dialog && self.pending_dialog.is_none() {
+            let p = self.studio.slop3d_path.clone();
+            self.open_file_dialog_or_browser(DialogKind::Open3dSlop, &p);
+        }
+        if actions.save_3dslop_dialog && self.pending_dialog.is_none() {
+            let p = self.studio.slop3d_path.clone();
+            self.open_file_dialog_or_browser(DialogKind::Save3dSlop, &p);
+        }
+        if actions.new_3dslop_model_dialog && self.pending_dialog.is_none() {
+            self.open_file_dialog_or_browser(DialogKind::New3dSlopModel, "");
+        }
+        if actions.save_3d_render_png_dialog && self.pending_dialog.is_none() {
+            let p = self.studio.png_path.clone();
+            self.open_file_dialog_or_browser(DialogKind::Save3dRenderPng, &p);
+        }
+        if actions.save_gif_dialog && self.pending_dialog.is_none() {
+            let p = self.studio.gif_path.clone();
+            self.open_file_dialog_or_browser(DialogKind::SaveGif, &p);
         }
         if actions.export_layers_zip_dialog && self.pending_dialog.is_none() {
             let p = self.studio.export_zip_path.clone();
@@ -2194,9 +2389,29 @@ impl Renderer {
                     .upload_mesh(&self.device, &self.queue, &self.mesh_3d);
                 self.studio.camera_3d.enabled = true;
             }
-        } else if actions.pose_3d_dirty {
+        } else if actions.pose_3d_dirty || actions.mesh_3d_dirty {
             self.ref_3d_gpu
                 .upload_mesh(&self.device, &self.queue, &self.mesh_3d);
+        }
+        if actions.compute_auto_ao {
+            let t0 = Instant::now();
+            self.mesh_3d
+                .compute_ambient_occlusion(self.studio.ao_quality_samples);
+            self.ref_3d_gpu
+                .upload_mesh(&self.device, &self.queue, &self.mesh_3d);
+            let ms = t0.elapsed().as_millis();
+            self.studio.status_message = Some(format!(
+                "Calculated Auto AO ({} verts, {} samples in {} ms)",
+                self.mesh_3d.vertex_ao.len(),
+                self.studio.ao_quality_samples,
+                ms
+            ));
+        }
+        if actions.clear_auto_ao {
+            self.mesh_3d.clear_ambient_occlusion();
+            self.ref_3d_gpu
+                .upload_mesh(&self.device, &self.queue, &self.mesh_3d);
+            self.studio.status_message = Some("Cleared baked Auto AO".to_string());
         }
         if actions.pick_anim_dir_dialog && self.pending_dialog.is_none() {
             let p = self.studio.anim_export_dir.clone();
@@ -2496,6 +2711,21 @@ impl Renderer {
                 DialogKind::OpenModel3d => {
                     self.load_model_3d_path(&path);
                 }
+                DialogKind::New3dSlopModel => {
+                    self.new_3dslop_from_model_path(&path);
+                }
+                DialogKind::Open3dSlop => {
+                    self.load_3dslop_path(&path);
+                }
+                DialogKind::Save3dSlop => {
+                    self.save_3dslop_path(&path);
+                }
+                DialogKind::SaveGif => {
+                    self.save_3d_turntable_gif_path(&path);
+                }
+                DialogKind::Save3dRenderPng => {
+                    self.save_3d_render_png_path(&path);
+                }
                 DialogKind::PickAnimDir => {
                     self.studio.anim_export_dir = path.display().to_string();
                     self.studio.status_message =
@@ -2658,6 +2888,7 @@ impl Renderer {
         }
         self.profiler
             .add_compose_ms(compose_t0.elapsed().as_secs_f32() * 1000.0);
+        self.tex_3d_paint_dirty = true;
     }
 
     fn add_anim_keyframe_cel(&mut self) {
@@ -3009,8 +3240,15 @@ impl Renderer {
                 self.load_slop_path(path);
                 self.recomposite_tiles(None);
             }
+            Some("3dslop") => {
+                self.load_3dslop_path(path);
+            }
             Some("obj" | "fbx") => {
-                self.load_model_3d_path(path);
+                if self.studio.studio_mode == StudioMode::TexturePaint3D || self.studio.show_home_screen {
+                    self.new_3dslop_from_model_path(path);
+                } else {
+                    self.load_model_3d_path(path);
+                }
             }
             Some("png" | "jpg" | "jpeg") => {
                 self.import_image_to_canvas_path(path);
@@ -3187,6 +3425,8 @@ impl Renderer {
         let _ = timeline.add_cel(track_id, 0, 1, Some(doc.active_layer));
 
         self.studio.document_size = [cw, ch];
+        self.studio.studio_mode = StudioMode::Canvas2D;
+        self.studio.tex_paint_show_uv_2d = false;
         self.studio.ruler = rulers_3d::PerspectiveRuler::for_canvas(cw as f32, ch as f32);
         self.studio.export_excluded.clear();
         self.studio.show_home_screen = false;
@@ -3228,6 +3468,8 @@ impl Renderer {
         self.doc = active_doc;
         self.active_anim_frame = target_frame;
         self.studio.export_excluded = project.export_excluded;
+        self.studio.studio_mode = StudioMode::Canvas2D;
+        self.studio.tex_paint_show_uv_2d = false;
         self.studio.show_home_screen = false;
         self.active_brush = None;
         self.active_tool_session = None;
@@ -3303,11 +3545,16 @@ impl Renderer {
 
     fn load_model_3d_path(&mut self, path: &std::path::Path) {
         match load_mesh_file(path) {
-            Ok(loaded) => {
+            Ok(mut loaded) => {
+                if self.studio.auto_ao_on_load {
+                    loaded.compute_ambient_occlusion(self.studio.ao_quality_samples);
+                }
                 self.studio.status_message = Some(format!(
-                    "Loaded 3D model \"{}\" ({} tris, {} joints)",
+                    "Loaded 3D model \"{}\" ({} tris, {} parts, {} blendshapes, {} joints)",
                     loaded.name,
                     loaded.indices.len() / 3,
+                    loaded.parts.len(),
+                    loaded.blendshapes.len(),
                     loaded.skeleton.joints.len()
                 ));
                 self.mesh_3d = loaded;
@@ -3319,6 +3566,314 @@ impl Renderer {
             }
             Err(err) => {
                 self.studio.status_message = Some(format!("3D import error: {err}"));
+            }
+        }
+    }
+
+    fn new_3dslop_from_model_path(&mut self, path: &std::path::Path) {
+        match load_mesh_file(path) {
+            Ok(loaded) => {
+                let src = path.display().to_string();
+                self.create_new_3dslop_from_mesh(loaded, &src);
+            }
+            Err(err) => {
+                self.studio.status_message = Some(format!("3D model load error: {err}"));
+            }
+        }
+    }
+
+    fn create_new_3dslop_from_mesh(&mut self, mut mesh: Mesh3D, source_label: &str) {
+        mesh.ensure_valid_uvs();
+        if self.studio.auto_ao_on_load && mesh.vertex_ao.is_empty() {
+            mesh.compute_ambient_occlusion(self.studio.ao_quality_samples);
+        }
+        let sz = self
+            .studio
+            .tex_paint_size_preset
+            .clamp(256, self.studio.max_gpu_tex_dim.clamp(256, 4096));
+        let doc = Document::new(sz, sz)
+            .unwrap_or_else(|_| Document::new(1, 1).unwrap_or_else(|_| unreachable!()));
+        self.doc = doc;
+        self.timeline = Timeline::new(1, 12.0)
+            .unwrap_or_else(|_| Timeline::new(1, 12.0).unwrap_or_else(|_| unreachable!()));
+        self.frame_docs.clear();
+        self.frame_histories.clear();
+        self.active_anim_frame = 0;
+        self.history = HistoryStack::default();
+        self.selection.clear();
+        self.floating_transform = None;
+        self.active_brush = None;
+        self.active_tool_session = None;
+        self.paint_gpu.clear_gpu_tiles();
+
+        self.mesh_3d = mesh;
+        self.model_3d_source = source_label.to_string();
+        self.studio.document_size = [sz, sz];
+        self.studio.studio_mode = StudioMode::TexturePaint3D;
+        self.studio.tex_paint_show_uv_2d = false;
+        self.studio.show_timeline_bar = false;
+        self.studio.show_rulers_3d_window = false;
+        self.studio.show_home_screen = false;
+        self.studio.camera_3d.enabled = true;
+        self.studio.camera_3d.frame_mesh(&self.mesh_3d);
+        self.camera = Camera2D::fit_document(self.width, self.height, sz, sz);
+
+        self.ref_3d_gpu
+            .upload_mesh(&self.device, &self.queue, &self.mesh_3d);
+        self.ref_3d_gpu
+            .ensure_paint_texture(&self.device, &self.queue, sz, sz);
+        self.ref_3d_gpu.clear_paint_texture(&self.queue);
+        self.recomposite_tiles(None);
+        self.studio.status_message = Some(format!(
+            "3D Texture Paint: \"{}\" ({} tris, {}x{} UV canvas)",
+            self.mesh_3d.name,
+            self.mesh_3d.indices.len() / 3,
+            sz,
+            sz
+        ));
+    }
+
+    fn save_3dslop_path(&mut self, path: &std::path::Path) {
+        let target = if path.extension().is_none() {
+            path.with_extension("3dslop")
+        } else {
+            path.to_path_buf()
+        };
+        let proj = Slop3dProject {
+            tex_width: self.doc.width,
+            tex_height: self.doc.height,
+            model_source: self.model_3d_source.clone(),
+            mesh: self.mesh_3d.clone(),
+            camera: self.studio.camera_3d,
+            document: self.doc.clone(),
+        };
+        match save_slop3d_project(&proj, &target) {
+            Ok(()) => {
+                let s = target.display().to_string();
+                self.studio.slop3d_path = s.clone();
+                self.studio.record_recent_3dslop(&s);
+                save_recent_3dslop_files(&self.studio.recent_3dslop_files);
+                match crate::mobile_stubs::sync_android_saved_file(&target) {
+                    Ok(true) => {
+                        self.studio.status_message =
+                            Some("Saved .3dslop to Android storage".to_string());
+                    }
+                    Ok(false) => {
+                        self.studio.status_message =
+                            Some(format!("Saved .3dslop project {}", target.display()));
+                    }
+                    Err(err) => {
+                        self.studio.status_message =
+                            Some(format!(".3dslop saved locally, Android sync error: {err}"));
+                    }
+                }
+            }
+            Err(err) => {
+                self.studio.status_message = Some(format!("Save .3dslop error: {err}"));
+            }
+        }
+    }
+
+    fn load_3dslop_path(&mut self, path: &std::path::Path) {
+        match load_slop3d_project(path) {
+            Ok(mut proj) => {
+                let s = path.display().to_string();
+                self.studio.slop3d_path = s.clone();
+                self.studio.record_recent_3dslop(&s);
+                save_recent_3dslop_files(&self.studio.recent_3dslop_files);
+                self.doc = proj.document;
+                if self.studio.auto_ao_on_load && proj.mesh.vertex_ao.is_empty() {
+                    proj.mesh.compute_ambient_occlusion(self.studio.ao_quality_samples);
+                }
+                self.mesh_3d = proj.mesh;
+                self.model_3d_source = proj.model_source;
+                self.timeline = Timeline::new(1, 12.0)
+                    .unwrap_or_else(|_| Timeline::new(1, 12.0).unwrap_or_else(|_| unreachable!()));
+                self.frame_docs.clear();
+                self.frame_histories.clear();
+                self.active_anim_frame = 0;
+                self.history = HistoryStack::default();
+                self.selection.clear();
+                self.floating_transform = None;
+                self.active_brush = None;
+                self.active_tool_session = None;
+                self.paint_gpu.clear_gpu_tiles();
+
+                self.studio.document_size = [proj.tex_width, proj.tex_height];
+                self.studio.camera_3d = proj.camera;
+                self.studio.studio_mode = StudioMode::TexturePaint3D;
+                self.studio.tex_paint_show_uv_2d = false;
+                self.studio.show_timeline_bar = false;
+                self.studio.show_rulers_3d_window = false;
+                self.studio.show_home_screen = false;
+                self.camera =
+                    Camera2D::fit_document(self.width, self.height, proj.tex_width, proj.tex_height);
+
+                self.ref_3d_gpu
+                    .upload_mesh(&self.device, &self.queue, &self.mesh_3d);
+                self.ref_3d_gpu.ensure_paint_texture(
+                    &self.device,
+                    &self.queue,
+                    proj.tex_width,
+                    proj.tex_height,
+                );
+                self.ref_3d_gpu.clear_paint_texture(&self.queue);
+                self.recomposite_tiles(None);
+                self.studio.status_message = Some(format!(
+                    "Opened .3dslop \"{}\" ({}x{})",
+                    self.mesh_3d.name, proj.tex_width, proj.tex_height
+                ));
+            }
+            Err(err) => {
+                self.studio.status_message = Some(format!("Open .3dslop error: {err}"));
+            }
+        }
+    }
+
+    fn save_3d_render_png_path(&mut self, path: &std::path::Path) {
+        let target = if path.extension().is_none() {
+            path.with_extension("png")
+        } else {
+            path.to_path_buf()
+        };
+        if let Some(parent) = target.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tex = self.doc.flatten_srgb_u8();
+        let out_sz = self.studio.turntable_size.clamp(128, 2048);
+        let frame = render_mesh_to_rgba(
+            &self.mesh_3d,
+            &self.studio.camera_3d,
+            &tex,
+            self.doc.width,
+            self.doc.height,
+            out_sz,
+            out_sz,
+        );
+        match encode_rgba8_png(out_sz, out_sz, &frame)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| std::fs::write(&target, bytes).map_err(|e| e.to_string()))
+        {
+            Ok(()) => {
+                self.studio.png_path = target.display().to_string();
+                match crate::mobile_stubs::sync_android_saved_file(&target) {
+                    Ok(true) => {
+                        self.studio.status_message =
+                            Some("Exported 3D render PNG to Android storage".to_string());
+                    }
+                    Ok(false) => {
+                        self.studio.status_message =
+                            Some(format!("Exported 3D render PNG {}", target.display()));
+                    }
+                    Err(err) => {
+                        self.studio.status_message =
+                            Some(format!("3D PNG saved locally, Android sync error: {err}"));
+                    }
+                }
+            }
+            Err(err) => {
+                self.studio.status_message = Some(format!("3D PNG export error: {err}"));
+            }
+        }
+    }
+
+    fn save_3d_turntable_gif_path(&mut self, path: &std::path::Path) {
+        let target = if path.extension().is_none() {
+            path.with_extension("gif")
+        } else {
+            path.to_path_buf()
+        };
+        let tex = self.doc.flatten_srgb_u8();
+        let sz = self.studio.turntable_size.clamp(128, 1024);
+        let n_frames = self.studio.turntable_frames.clamp(8, 72);
+        let frames = render_turntable_frames(
+            &self.mesh_3d,
+            &self.studio.camera_3d,
+            &tex,
+            self.doc.width,
+            self.doc.height,
+            sz,
+            sz,
+            n_frames,
+        );
+        match export_3d_turntable_gif(&frames, sz, sz, self.studio.turntable_fps, &target) {
+            Ok(()) => {
+                self.studio.gif_path = target.display().to_string();
+                match crate::mobile_stubs::sync_android_saved_file(&target) {
+                    Ok(true) => {
+                        self.studio.status_message = Some(format!(
+                            "Exported {n_frames}-frame 3D GIF to Android storage"
+                        ));
+                    }
+                    Ok(false) => {
+                        self.studio.status_message = Some(format!(
+                            "Exported {n_frames}-frame 3D turntable GIF {}",
+                            target.display()
+                        ));
+                    }
+                    Err(err) => {
+                        self.studio.status_message =
+                            Some(format!("GIF saved locally, Android sync error: {err}"));
+                    }
+                }
+            }
+            Err(err) => {
+                self.studio.status_message = Some(format!("3D GIF export error: {err}"));
+            }
+        }
+    }
+
+    fn export_3d_png_sequence_now(&mut self) {
+        let dir = std::path::PathBuf::from(&self.studio.anim_export_dir);
+        let stem = self.studio.anim_export_stem.trim();
+        let prefix = if stem.is_empty() { "turntable" } else { stem };
+        let tex = self.doc.flatten_srgb_u8();
+        let sz = self.studio.turntable_size.clamp(128, 2048);
+        let n_frames = self.studio.turntable_frames.clamp(8, 72);
+        let frames = render_turntable_frames(
+            &self.mesh_3d,
+            &self.studio.camera_3d,
+            &tex,
+            self.doc.width,
+            self.doc.height,
+            sz,
+            sz,
+            n_frames,
+        );
+        match export_3d_png_sequence(&frames, sz, sz, &dir, prefix) {
+            Ok(paths) => {
+                let mut sync_err: Option<String> = None;
+                let mut synced = 0usize;
+                for p in &paths {
+                    match crate::mobile_stubs::sync_android_anim_file(p, "image/png") {
+                        Ok(true) => synced += 1,
+                        Ok(false) => {}
+                        Err(e) => {
+                            if sync_err.is_none() {
+                                sync_err = Some(e);
+                            }
+                        }
+                    }
+                }
+                self.studio.status_message = Some(if let Some(err) = sync_err {
+                    format!(
+                        "3D PNG sequence saved locally ({} files), Android sync error: {err}",
+                        paths.len()
+                    )
+                } else if synced > 0 {
+                    format!("Exported {synced} 3D turntable PNG(s) to selected Android folder")
+                } else {
+                    format!(
+                        "Exported {} 3D turntable PNG(s) to {}",
+                        paths.len(),
+                        dir.display()
+                    )
+                });
+            }
+            Err(err) => {
+                self.studio.status_message = Some(format!("3D PNG sequence error: {err}"));
             }
         }
     }
@@ -3584,6 +4139,22 @@ impl Renderer {
             &screen_desc,
         );
 
+        let in_3d_paint_view = self.is_3d_paint_viewport_active();
+        if self.studio.studio_mode == StudioMode::TexturePaint3D {
+            self.ref_3d_gpu
+                .ensure_paint_texture(&self.device, &self.queue, doc_w, doc_h);
+            if self.tex_3d_paint_dirty {
+                self.ref_3d_gpu.clear_paint_texture(&self.queue);
+                self.paint_gpu.copy_composed_to_texture(
+                    &mut encoder,
+                    self.ref_3d_gpu.paint_texture(),
+                    doc_w,
+                    doc_h,
+                );
+                self.tex_3d_paint_dirty = false;
+            }
+        }
+
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -3597,9 +4168,9 @@ impl Renderer {
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.0065,
-                            g: 0.0095,
-                            b: 0.023,
+                            r: if in_3d_paint_view { 0.015 } else { 0.0065 },
+                            g: if in_3d_paint_view { 0.019 } else { 0.0095 },
+                            b: if in_3d_paint_view { 0.036 } else { 0.023 },
                             a: 1.0,
                         }),
                         store: wgpu::StoreOp::Store,
@@ -3610,12 +4181,15 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_viewport(0.0, 0.0, self.width as f32, self.height as f32, 0.0, 1.0);
-            pass.set_scissor_rect(0, 0, self.width, self.height);
-            self.paint_gpu.render_canvas(&mut pass);
+            if !in_3d_paint_view {
+                pass.set_viewport(0.0, 0.0, self.width as f32, self.height as f32, 0.0, 1.0);
+                pass.set_scissor_rect(0, 0, self.width, self.height);
+                self.paint_gpu.render_canvas(&mut pass);
+            }
         }
 
-        if self.studio.camera_3d.enabled {
+        let is_srgb = self.surface_format.is_srgb();
+        if in_3d_paint_view || self.studio.camera_3d.enabled {
             self.ref_3d_gpu.render(
                 &self.device,
                 &self.queue,
@@ -3625,6 +4199,8 @@ impl Renderer {
                 self.height,
                 &self.studio.camera_3d,
                 self.mesh_3d.material_color,
+                in_3d_paint_view,
+                is_srgb,
             );
         }
 

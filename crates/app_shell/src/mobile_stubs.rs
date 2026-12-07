@@ -46,6 +46,11 @@ pub fn dialog_kind_to_android_id(kind: DialogKind) -> i32 {
         DialogKind::OpenReferenceImage => 10,
         DialogKind::SavePng => 11,
         DialogKind::OpenAseprite => 12,
+        DialogKind::Open3dSlop => 13,
+        DialogKind::Save3dSlop => 14,
+        DialogKind::New3dSlopModel => 15,
+        DialogKind::SaveGif => 16,
+        DialogKind::Save3dRenderPng => 17,
     }
 }
 
@@ -66,6 +71,11 @@ pub fn android_id_to_dialog_kind(id: i32) -> Option<DialogKind> {
         10 => Some(DialogKind::OpenReferenceImage),
         11 => Some(DialogKind::SavePng),
         12 => Some(DialogKind::OpenAseprite),
+        13 => Some(DialogKind::Open3dSlop),
+        14 => Some(DialogKind::Save3dSlop),
+        15 => Some(DialogKind::New3dSlopModel),
+        16 => Some(DialogKind::SaveGif),
+        17 => Some(DialogKind::Save3dRenderPng),
         _ => None,
     }
 }
@@ -1035,6 +1045,11 @@ mod tests {
             DialogKind::OpenReferenceImage,
             DialogKind::SavePng,
             DialogKind::OpenAseprite,
+            DialogKind::Open3dSlop,
+            DialogKind::Save3dSlop,
+            DialogKind::New3dSlopModel,
+            DialogKind::SaveGif,
+            DialogKind::Save3dRenderPng,
         ];
         for kind in all {
             let id = dialog_kind_to_android_id(kind);

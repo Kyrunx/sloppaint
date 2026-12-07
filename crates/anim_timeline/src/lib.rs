@@ -6,8 +6,10 @@
 
 pub mod aseprite;
 pub mod export;
+pub mod gif;
 pub mod onion_skin;
 pub mod project;
+pub mod project_3d;
 pub mod timeline;
 
 pub use aseprite::{ImportedAseprite, import_aseprite, load_aseprite_file};
@@ -15,15 +17,21 @@ pub use aseprite::{ImportedAseprite, import_aseprite, load_aseprite_file};
 pub use export::{
     LayerSpriteSheetOutput, RenderedFrame, SpriteFrameRect, SpriteSheetConfig, SpriteSheetLayout,
     SpriteSheetManifest, SpriteSheetOutput, build_per_layer_sprite_sheets, build_sprite_sheet,
-    build_zip_archive, encode_rgba8_png, export_layers_zip, export_png_sequence,
-    export_sprite_sheet_files, render_animation_frames, render_per_frame_animation_frames,
+    build_zip_archive, encode_rgba8_png, export_3d_png_sequence, export_3d_turntable_gif,
+    export_layers_zip, export_png_sequence, export_sprite_sheet_files, render_animation_frames,
+    render_per_frame_animation_frames,
 };
+pub use gif::encode_animated_gif;
 pub use onion_skin::{
     OnionSkinConfig, OnionSlice, OnionStepMode, compute_onion_slices, render_clean_frame_rgba,
     render_frame_with_onion_skin,
 };
 pub use project::{
     SlopProject, decode_slop_project, encode_slop_project, load_slop_project, save_slop_project,
+};
+pub use project_3d::{
+    Slop3dProject, decode_slop3d_project, encode_slop3d_project, load_slop3d_project,
+    save_slop3d_project,
 };
 pub use timeline::{
     AnimCel, AnimError, AnimTrack, AudioCueMarker, FrameTag, PlaybackLoopMode, PlaybackState,

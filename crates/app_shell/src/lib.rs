@@ -5,6 +5,7 @@
 //! Mobile entry points: [`mobile_stubs::android_main`] (Android) and
 //! [`mobile_stubs::run_ios`] (iOS).
 
+pub mod app_icon;
 pub mod mobile_stubs;
 pub mod native_dialog;
 pub mod paint_gpu;
@@ -161,7 +162,10 @@ impl ApplicationHandler for App {
             return;
         }
 
-        let attributes = Window::default_attributes().with_title("sloppaint");
+        let mut attributes = Window::default_attributes().with_title("sloppaint");
+        if let Some(icon) = crate::app_icon::window_icon() {
+            attributes = attributes.with_window_icon(Some(icon));
+        }
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
             Err(err) => {
@@ -530,7 +534,14 @@ impl ApplicationHandler for App {
                 renderer.set_cursor_pos(curr);
 
                 if self.panning {
-                    renderer.pan_by(curr[0] - prev[0], curr[1] - prev[1]);
+                    let dx = curr[0] - prev[0];
+                    let dy = curr[1] - prev[1];
+                    if renderer.is_3d_paint_viewport_active() {
+                        let pan_mode = self.modifiers.shift_key() || self.modifiers.alt_key();
+                        renderer.orbit_or_pan_3d(dx, dy, pan_mode);
+                    } else {
+                        renderer.pan_by(dx, dy);
+                    }
                 } else if self.painting {
                     renderer.move_stroke(curr, 1.0, ts);
                 }
@@ -548,10 +559,18 @@ impl ApplicationHandler for App {
                     (MouseButton::Left, ElementState::Pressed) if self.space_held => {
                         self.panning = true;
                     }
+                    (MouseButton::Right, ElementState::Pressed)
+                        if renderer.is_3d_paint_viewport_active() =>
+                    {
+                        self.panning = true;
+                    }
                     (MouseButton::Middle, ElementState::Pressed) => {
                         self.panning = true;
                     }
-                    (MouseButton::Left | MouseButton::Middle, ElementState::Released) => {
+                    (
+                        MouseButton::Left | MouseButton::Right | MouseButton::Middle,
+                        ElementState::Released,
+                    ) => {
                         if self.painting {
                             renderer.end_stroke();
                         }
@@ -570,8 +589,12 @@ impl ApplicationHandler for App {
                     MouseScrollDelta::LineDelta(_, y) => y * 40.0,
                     MouseScrollDelta::PixelDelta(pos) => pos.y as f32,
                 };
-                let factor = (1.0 + scroll_y * 0.0025).clamp(0.5, 2.0);
-                renderer.zoom_at(self.pointer_pos[0], self.pointer_pos[1], factor);
+                let factor = (1.0 + scroll_y * 0.0035).clamp(0.35, 2.5);
+                if renderer.is_3d_paint_viewport_active() {
+                    renderer.zoom_3d(factor);
+                } else {
+                    renderer.zoom_at(self.pointer_pos[0], self.pointer_pos[1], factor);
+                }
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }
@@ -612,9 +635,14 @@ impl ApplicationHandler for App {
                         zoom_factor,
                         rotate_rad,
                     } => {
-                        renderer.pan_by(pan[0], pan[1]);
-                        renderer.zoom_at(pivot[0], pivot[1], zoom_factor);
-                        renderer.rotate_at(pivot[0], pivot[1], rotate_rad);
+                        if renderer.is_3d_paint_viewport_active() {
+                            renderer.orbit_or_pan_3d(pan[0], pan[1], false);
+                            renderer.zoom_3d(zoom_factor);
+                        } else {
+                            renderer.pan_by(pan[0], pan[1]);
+                            renderer.zoom_at(pivot[0], pivot[1], zoom_factor);
+                            renderer.rotate_at(pivot[0], pivot[1], rotate_rad);
+                        }
                     }
                     GestureOutput::TwoFingerTapUndo => {
                         self.painting = false;

@@ -618,6 +618,52 @@ pub fn build_per_layer_sprite_sheets(
     Ok(results)
 }
 
+/// Exports pre-rendered RGBA8 frames (`width x height`) as numbered `.png` files into `out_dir`.
+pub fn export_3d_png_sequence(
+    frames_rgba8: &[Vec<u8>],
+    width: u32,
+    height: u32,
+    out_dir: &Path,
+    stem: &str,
+) -> Result<Vec<PathBuf>, AnimError> {
+    if frames_rgba8.is_empty() {
+        return Err(AnimError::InvalidConfig("no 3D turntable frames to export"));
+    }
+    std::fs::create_dir_all(out_dir)?;
+    let mut written = Vec::with_capacity(frames_rgba8.len());
+    let clean_stem = if stem.trim().is_empty() {
+        "turntable"
+    } else {
+        stem.trim()
+    };
+    for (idx, rgba) in frames_rgba8.iter().enumerate() {
+        let bytes = encode_rgba8_png(width, height, rgba)?;
+        let out_path = out_dir.join(format!("{clean_stem}_{:04}.png", idx + 1));
+        std::fs::write(&out_path, bytes)?;
+        written.push(out_path);
+    }
+    Ok(written)
+}
+
+/// Encodes pre-rendered RGBA8 turntable frames (`width x height`) into a looping GIF file at `out_path`.
+pub fn export_3d_turntable_gif(
+    frames_rgba8: &[Vec<u8>],
+    width: u32,
+    height: u32,
+    fps: f32,
+    out_path: &Path,
+) -> Result<(), AnimError> {
+    let delay_cs = (100.0 / fps.clamp(1.0, 60.0)).round().clamp(2.0, 500.0) as u16;
+    let gif_bytes = crate::gif::encode_animated_gif(frames_rgba8, width, height, delay_cs)?;
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(out_path, gif_bytes)?;
+    Ok(())
+}
+
 fn collect_raster_slot_keys(
     layers: &[layer_psd::Layer],
     counts: &mut std::collections::HashMap<String, usize>,

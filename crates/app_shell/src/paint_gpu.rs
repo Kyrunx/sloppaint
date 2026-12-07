@@ -712,7 +712,9 @@ impl PaintGpuPipeline {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba32Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             };
             let pixel_tex = device.create_texture(&tex_desc);
@@ -1635,6 +1637,51 @@ impl PaintGpuPipeline {
         coords: &[TileCoord],
     ) {
         self.readback_layer_tiles(device, queue, LayerId(0), grid, coords);
+    }
+
+    /// Copies all composited GPU tiles inside `[0..doc_w, 0..doc_h]` directly into `dst_tex`
+    /// without CPU readback for real-time 3D UV texture painting.
+    pub fn copy_composed_to_texture(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        dst_tex: &wgpu::Texture,
+        doc_w: u32,
+        doc_h: u32,
+    ) {
+        for (&coord, tile) in &self.composed_tiles {
+            if coord.x < 0 || coord.y < 0 {
+                continue;
+            }
+            let x0 = (coord.x as u32).saturating_mul(TILE_SIZE);
+            let y0 = (coord.y as u32).saturating_mul(TILE_SIZE);
+            if x0 >= doc_w || y0 >= doc_h {
+                continue;
+            }
+            let copy_w = TILE_SIZE.min(doc_w - x0);
+            let copy_h = TILE_SIZE.min(doc_h - y0);
+            if copy_w == 0 || copy_h == 0 {
+                continue;
+            }
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tile.pixel_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: dst_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: x0, y: y0, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: copy_w,
+                    height: copy_h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
     }
 
     /// Renders the workspace background and all composited canvas tiles.

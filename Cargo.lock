@@ -105,6 +105,7 @@ dependencies = [
  "paint_core",
  "paint_pigment",
  "png",
+ "rulers_3d",
  "thiserror 2.0.21",
 ]
 

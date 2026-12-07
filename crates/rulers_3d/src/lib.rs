@@ -13,8 +13,9 @@ pub use perspective::{
     GuideKind, GuideSegment, PerspectiveMode, PerspectiveRuler, SnapStrokeLock, SymmetryMode,
 };
 pub use skeleton::{
-    Camera3D, GpuVertex3D, Joint3D, Mesh3D, Skeleton3D, SkinWeight, Transform3D,
-    builtin_mannequin,
+    BlendShape3D, Camera3D, GpuVertex3D, Joint3D, Mesh3D, MeshHit3D, MeshPart3D, Skeleton3D,
+    SkinWeight, Transform3D, builtin_mannequin, raycast_vertices_to_uv, render_mesh_to_rgba,
+    render_turntable_frames,
 };
 
 /// Typed errors returned by `rulers_3d` mesh parsers and rigging solvers.
