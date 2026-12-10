@@ -6,9 +6,7 @@ use std::path::Path;
 use layer_psd::Document;
 use rulers_3d::{BlendShape3D, Camera3D, Mesh3D, MeshPart3D, Skeleton3D};
 
-use crate::project::{
-    Reader, decode_document, encode_document, write_f32, write_str, write_u32,
-};
+use crate::project::{Reader, decode_document, encode_document, write_f32, write_str, write_u32};
 use crate::timeline::AnimError;
 
 const PROJECT_3D_MAGIC_V1: &[u8; 8] = b"3DSLP001";
@@ -350,7 +348,10 @@ mod tests {
         let AnimError::InvalidConfig(msg) = &err else {
             panic!("expected InvalidConfig, got {err:?}");
         };
-        assert!(msg.contains("outside the supported"), "unexpected msg: {msg}");
+        assert!(
+            msg.contains("outside the supported"),
+            "unexpected msg: {msg}"
+        );
 
         // Too-small dims are rejected the same way.
         let err = decode_slop3d_project(&header(32, 256)).unwrap_err();

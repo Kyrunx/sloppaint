@@ -1,7 +1,7 @@
 # PHASE_STATE.md
 
-- **Current Phase:** Phase A (Bugfixes: Fill Undo & 3-Finger Tap Palm Rejection)
-- **Current Batch:** A.1
+- **Current Phase:** Phase B (`.slop` Project File Compression)
+- **Current Batch:** B.1
 - **Last Clean Commit:** `<short-sha>`
 
 ## Completed Foundation (Phases 0–7)
@@ -9,9 +9,9 @@
 
 ## Active Roadmap (Phases A–D)
 
-- [ ] **Phase A: Bugfixes — Fill Undo & 3-Finger Tap Palm Rejection**
-  - [ ] **A.1:** Fix Fill (`LassoFill` / bucket fill) `UndoStack` before/after snapshots (including newly created tiles) and `GpuTileCache` dirty re-upload on `undo()`/`redo()` (`paint_core`, `tools_engine`, `app_shell`) + regression tests.
-  - [ ] **A.2:** Decouple `TouchGestureTracker` from single-finger stroke dabs and `palm_rejection_enabled` so 3-finger taps fire cleanly without stray dots or breaking palm rejection (`app_shell`) + unit tests.
+- [x] **Phase A: Bugfixes — Fill Undo & 3-Finger Tap Palm Rejection**
+  - [x] **A.1:** Fix Fill (`LassoFill` / bucket fill) `UndoStack` before/after snapshots (including newly created tiles) and `GpuTileCache` dirty re-upload on `undo()`/`redo()` (`paint_core`, `tools_engine`, `app_shell`) + regression tests. *(BucketFill now plans before mutating (`plan_bucket_fill`/`execute_bucket_fill`) so newly allocated tiles snapshot as absent; `cancel_stroke` rolls back applied tool-session/brush pixels directly without touching history; paint_core bulk-accessor dirty invariant tested; undo/redo GPU re-upload + removal paths verified.)*
+  - [x] **A.2:** Decouple `TouchGestureTracker` from single-finger stroke dabs and `palm_rejection_enabled` so 3-finger taps fire cleanly without stray dots or breaking palm rejection (`app_shell`) + unit tests. *(Per-finger `start_ms` tracking, `peak_fingers` semantics, cancel window 250 ms/20 px, 3-finger tap ==3 fingers <300 ms <24 px/finger, taps never read/mutate `palm_rejection`; 5 new tracker tests.)*
 
 - [ ] **Phase B: `.slop` Project File Compression (Near-`.psd` Size)**
   - [ ] **B.1:** Skip empty/transparent tiles, pack dry tiles (`wetness == 0.0 && impasto == 0.0`) as quantized `RGBA8`/`RGBA16F`, apply planar channel layout + `zstd`/PackBits compression, and deduplicate tip/grain/canvas textures in a content-addressed asset table (`layer_psd` / project serializer) + round-trip size/fidelity tests.
@@ -31,7 +31,8 @@
 
 ## Active Blockers & Next Action
 - **Blockers:** None.
-- **Next command / batch:** Execute **Batch A.1** (`paint_core`, `tools_engine`, `app_shell`), then run `cargo test -p paint_core -p tools_engine`.
+- **Next command / batch:** Execute **Batch B.1** (`.slop` compression: skip empty/transparent tiles, pack dry tiles as quantized `RGBA8`/`RGBA16F`, planar layout + `zstd`/PackBits, content-addressed texture dedup in `layer_psd` / project serializer) + round-trip size/fidelity tests.
+- **Note:** Gate `cargo fmt --all` (Phase A) re-wrapped pre-existing formatting deviations workspace-wide (formatting only; clippy `-D warnings` + full test suite re-verified after).
 ---
 
 ## v0.92 Review Fixes (Dec 2026) — branch `fix/fbx-skinning-and-3dslop-texture-cap` → PR #1

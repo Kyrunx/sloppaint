@@ -19,16 +19,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use winit::application::ApplicationHandler;
-use winit::event::{
-    ElementState, Force, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
-};
+use winit::event::{ElementState, Force, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
-use crate::mobile_stubs::{
-    GestureOutput, TouchGestureRecognizer, normalize_touch_force,
-};
+use crate::mobile_stubs::{GestureOutput, TouchGestureRecognizer, normalize_touch_force};
 use crate::renderer::Renderer;
 
 /// Typed errors for the application shell.
@@ -296,9 +292,10 @@ impl ApplicationHandler for App {
                 )),
                 WindowEvent::MouseInput { .. }
                 | WindowEvent::MouseWheel { .. }
-                | WindowEvent::CursorMoved { .. } => {
-                    Some(egui::pos2(self.pointer_pos[0] / ppp, self.pointer_pos[1] / ppp))
-                }
+                | WindowEvent::CursorMoved { .. } => Some(egui::pos2(
+                    self.pointer_pos[0] / ppp,
+                    self.pointer_pos[1] / ppp,
+                )),
                 _ => None,
             };
             let pos_over_ui = event_pos_pt.is_some_and(|p| is_pos_over_egui(ctx, p));
@@ -344,7 +341,8 @@ impl ApplicationHandler for App {
                 if self.suspended {
                     return;
                 }
-                if let (Some(window), Some(egui_state)) = (self.window.clone(), &mut self.egui_state)
+                if let (Some(window), Some(egui_state)) =
+                    (self.window.clone(), &mut self.egui_state)
                     && let Err(err) = renderer.render(&window, egui_state)
                 {
                     log::error!("render failed: {err}");
@@ -457,7 +455,9 @@ impl ApplicationHandler for App {
                             renderer.clear_selection();
                         }
                         Key::Character(s)
-                            if ctrl && self.modifiers.shift_key() && s.eq_ignore_ascii_case("s") =>
+                            if ctrl
+                                && self.modifiers.shift_key()
+                                && s.eq_ignore_ascii_case("s") =>
                         {
                             renderer.trigger_save_as_slop_dialog();
                         }
@@ -755,9 +755,15 @@ mod tests {
 
     #[test]
     fn lifecycle_events_are_never_swallowed_by_ui() {
-        assert!(is_never_swallowed_window_event(&WindowEvent::Focused(false)));
+        assert!(is_never_swallowed_window_event(&WindowEvent::Focused(
+            false
+        )));
         assert!(is_never_swallowed_window_event(&WindowEvent::Focused(true)));
-        assert!(is_never_swallowed_window_event(&WindowEvent::RedrawRequested));
-        assert!(is_never_swallowed_window_event(&WindowEvent::HoveredFileCancelled));
+        assert!(is_never_swallowed_window_event(
+            &WindowEvent::RedrawRequested
+        ));
+        assert!(is_never_swallowed_window_event(
+            &WindowEvent::HoveredFileCancelled
+        ));
     }
 }

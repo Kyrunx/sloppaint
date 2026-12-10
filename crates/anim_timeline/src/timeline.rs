@@ -423,7 +423,9 @@ impl Timeline {
             });
         }
         if self.total_frames <= 1 {
-            return Err(AnimError::InvalidConfig("cannot delete the only remaining frame"));
+            return Err(AnimError::InvalidConfig(
+                "cannot delete the only remaining frame",
+            ));
         }
 
         for track in &mut self.tracks {
@@ -494,7 +496,12 @@ impl Timeline {
     }
 
     /// Adds an audio/timing cue marker at `frame`.
-    pub fn add_cue(&mut self, frame: u32, label: impl Into<String>, offset_sec: f32) -> Result<(), AnimError> {
+    pub fn add_cue(
+        &mut self,
+        frame: u32,
+        label: impl Into<String>,
+        offset_sec: f32,
+    ) -> Result<(), AnimError> {
         if frame >= self.total_frames {
             return Err(AnimError::FrameOutOfRange {
                 frame,

@@ -11,13 +11,18 @@ use std::collections::HashMap;
 
 use paint_core::wet_paint::BrushPresetParams;
 
-use crate::preset::{BrushDynamics, BrushIoError, BrushPack, BrushSourceFormat, ImportedBrush, TipBitmap};
+use crate::preset::{
+    BrushDynamics, BrushIoError, BrushPack, BrushSourceFormat, ImportedBrush, TipBitmap,
+};
 
 const MAX_DIMENSION: u32 = 8192;
 const MAX_BRUSH_COUNT: usize = 4096;
 
 /// Parses a Photoshop `.abr` byte buffer into a [`BrushPack`].
-pub fn import_abr_bytes(pack_name: impl Into<String>, bytes: &[u8]) -> Result<BrushPack, BrushIoError> {
+pub fn import_abr_bytes(
+    pack_name: impl Into<String>,
+    bytes: &[u8],
+) -> Result<BrushPack, BrushIoError> {
     let name = pack_name.into();
     let mut cur = Reader::new(bytes);
     let version = cur.read_u16_be()?;
@@ -188,7 +193,13 @@ fn parse_abr_v6_plus(
 
         match tag {
             b"samp" => {
-                parse_samp_section(body, version, subversion, &mut samples, &mut ordered_samples)?;
+                parse_samp_section(
+                    body,
+                    version,
+                    subversion,
+                    &mut samples,
+                    &mut ordered_samples,
+                )?;
             }
             b"patt" => {
                 let _ = parse_patt_section(body, &mut patterns);
@@ -268,7 +279,11 @@ fn parse_abr_v6_plus(
                 .sampled_uuid
                 .as_ref()
                 .and_then(|u| samples.get(u).cloned())
-                .or_else(|| desc_norm.as_ref().and_then(|n| norm_samples.get(n).cloned()))
+                .or_else(|| {
+                    desc_norm
+                        .as_ref()
+                        .and_then(|n| norm_samples.get(n).cloned())
+                })
                 .or_else(|| ordered_samples.get(idx).map(|(_, t)| t.clone()));
 
             if let Some(n) = desc_norm {
@@ -430,7 +445,9 @@ fn parse_samp_section(
         // Photoshop build. Probe known offsets first, then validate candidate bounds & payload.
         let hdr_offset = find_samp_header_offset(rec.remaining_slice(), version, subversion)
             .ok_or_else(|| {
-                BrushIoError::MalformedAbr("truncated or unrecognized samp bitmap header".to_string())
+                BrushIoError::MalformedAbr(
+                    "truncated or unrecognized samp bitmap header".to_string(),
+                )
             })?;
         let _ = rec.read_slice(hdr_offset)?;
 
@@ -936,7 +953,9 @@ fn parse_descriptor_value(cur: &mut Reader<'_>) -> Result<DescVal, BrushIoError>
         b"comp" => {
             let b = cur.read_slice(8)?;
             let v = i64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-            Ok(DescVal::Int(v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32))
+            Ok(DescVal::Int(
+                v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            ))
         }
         b"bool" => Ok(DescVal::Bool(cur.read_u8()? != 0)),
         b"TEXT" => Ok(DescVal::Text(cur.read_utf16_desc_string()?)),
@@ -1019,7 +1038,9 @@ fn collect_brush_descriptors(val: &DescVal, out: &mut Vec<AbrDescriptor>) {
     }
 
     // Or a single brush preset descriptor directly at root.
-    if fields.iter().any(|(k, _)| k == "Brsh" || k == "Dmtr" || k == "Nm  ")
+    if fields
+        .iter()
+        .any(|(k, _)| k == "Brsh" || k == "Dmtr" || k == "Nm  ")
         && let Some(desc) = extract_preset_descriptor(val)
     {
         out.push(desc);
@@ -1545,7 +1566,8 @@ mod tests {
         bytes.extend_from_slice(&(desc_body.len() as u32).to_be_bytes());
         bytes.extend_from_slice(&desc_body);
 
-        let pack = import_abr_bytes("V6Sub2", &bytes).expect("must decode 264B v6.2 + 1-bit + shor");
+        let pack =
+            import_abr_bytes("V6Sub2", &bytes).expect("must decode 264B v6.2 + 1-bit + shor");
         assert_eq!(pack.brushes.len(), 1);
         let b = &pack.brushes[0];
         assert_eq!(b.name, "1Bit Stamp");

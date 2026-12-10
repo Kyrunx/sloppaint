@@ -86,9 +86,9 @@ impl StrokeEngine {
             .map(|(pos, pressure)| {
                 let pressure = pressure.clamp(0.0, 1.0);
                 let radius = params.radius_px * pressure.powf(params.pressure_size_curve);
-                let flow = (params.flow * params.opacity
-                    * pressure.powf(params.pressure_flow_curve))
-                    .clamp(0.0, 1.0);
+                let flow =
+                    (params.flow * params.opacity * pressure.powf(params.pressure_flow_curve))
+                        .clamp(0.0, 1.0);
                 BrushDabGpu {
                     pos: [pos.x, pos.y],
                     radius: radius.max(0.0),
@@ -243,7 +243,8 @@ fn resample_evenly(samples: &[(Vec2, f32)], spacing: f32) -> Vec<(Vec2, f32)> {
     }
 
     let safe_spacing = spacing.max(0.25);
-    let count = ((total / safe_spacing).floor() as usize).min(MAX_DABS_PER_STROKE.saturating_sub(1));
+    let count =
+        ((total / safe_spacing).floor() as usize).min(MAX_DABS_PER_STROKE.saturating_sub(1));
     let actual_spacing = if count > 0 {
         (total / count as f32).max(safe_spacing)
     } else {
@@ -302,7 +303,11 @@ mod tests {
 
         let params = test_params();
         let dabs = engine.dabs(&params, BLUE);
-        assert!(dabs.len() >= 20, "expected a dense dab train, got {}", dabs.len());
+        assert!(
+            dabs.len() >= 20,
+            "expected a dense dab train, got {}",
+            dabs.len()
+        );
 
         // First dab sits exactly on the first point.
         assert_eq!(dabs[0].pos, [0.0, 0.0]);
@@ -320,10 +325,7 @@ mod tests {
         }
 
         // The last dab lands within one spacing of the final point.
-        let last = Vec2::new(
-            dabs[dabs.len() - 1].pos[0],
-            dabs[dabs.len() - 1].pos[1],
-        );
+        let last = Vec2::new(dabs[dabs.len() - 1].pos[0], dabs[dabs.len() - 1].pos[1]);
         let end = Vec2::new(400.0, 120.0);
         assert!((end - last).length() <= 5.0 + 1e-3);
     }
@@ -480,6 +482,9 @@ mod tests {
         let dabs = engine.dabs(&params, BLUE);
         assert!(!dabs.is_empty());
         assert!(dabs.len() <= MAX_DABS_PER_STROKE);
-        assert!(dabs.iter().all(|d| d.pos[0].is_finite() && d.pos[1].is_finite()));
+        assert!(
+            dabs.iter()
+                .all(|d| d.pos[0].is_finite() && d.pos[1].is_finite())
+        );
     }
 }

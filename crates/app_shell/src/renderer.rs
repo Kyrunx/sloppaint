@@ -178,7 +178,9 @@ fn default_autosave_slop_path() -> std::path::PathBuf {
     if let Some(dir) = crate::mobile_stubs::preferred_app_data_dir() {
         return dir.join("autosave.slop");
     }
-    if let Some(dir) = default_brush_library_path().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+    if let Some(dir) =
+        default_brush_library_path().and_then(|p| p.parent().map(|d| d.to_path_buf()))
+    {
         return dir.join("autosave.slop");
     }
     std::path::PathBuf::from("autosave.slop")
@@ -306,13 +308,10 @@ fn choose_format(
         .copied()
         .find(|f| *f == wgpu::TextureFormat::Bgra8Unorm || *f == wgpu::TextureFormat::Rgba8Unorm)
         .or_else(|| {
-            caps.formats
-                .iter()
-                .copied()
-                .find(|f| {
-                    *f == wgpu::TextureFormat::Bgra8UnormSrgb
-                        || *f == wgpu::TextureFormat::Rgba8UnormSrgb
-                })
+            caps.formats.iter().copied().find(|f| {
+                *f == wgpu::TextureFormat::Bgra8UnormSrgb
+                    || *f == wgpu::TextureFormat::Rgba8UnormSrgb
+            })
         })
         .or_else(|| caps.formats.first().copied())
         .ok_or(AppError::NoSurfaceFormat)
@@ -623,12 +622,14 @@ fn request_compatible_adapter(
         (wgpu::PowerPreference::LowPower, true),
     ];
     for (power_preference, force_fallback_adapter) in attempts {
-        if let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference,
-            force_fallback_adapter,
-            compatible_surface: Some(surface),
-            apply_limit_buckets: false,
-        })) {
+        if let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference,
+                force_fallback_adapter,
+                compatible_surface: Some(surface),
+                apply_limit_buckets: false,
+            }))
+        {
             return Ok(adapter);
         }
     }
@@ -768,7 +769,10 @@ impl Renderer {
     /// Finishes or cancels any active stroke/tool drag cleanly before backgrounding.
     pub fn cancel_or_end_active_input(&mut self) {
         self.cursor_screen_pos = None;
-        if self.active_brush.is_some() || self.active_tool_session.is_some() || self.select_drag.is_some() {
+        if self.active_brush.is_some()
+            || self.active_tool_session.is_some()
+            || self.select_drag.is_some()
+        {
             self.end_stroke();
         }
         self.transform_drag = None;
@@ -833,7 +837,8 @@ impl Renderer {
             paint_gpu.set_brush_tip(&device, preset.tip.as_ref());
             paint_gpu.set_brush_grain(&device, preset.texture.as_ref());
         }
-        let ref_3d_gpu = Ref3dGpuPipeline::new(&device, surface_format, width, height, &self.mesh_3d);
+        let ref_3d_gpu =
+            Ref3dGpuPipeline::new(&device, surface_format, width, height, &self.mesh_3d);
         let egui_renderer = egui_wgpu::Renderer::new(
             &device,
             surface_format,
@@ -893,7 +898,10 @@ impl Renderer {
     /// Switches active tool, committing any open transform or beginning a new one when needed.
     pub fn set_active_tool(&mut self, next: ToolKind) {
         let prev = self.studio.active_tool;
-        if prev == ToolKind::Transform && next != ToolKind::Transform && self.floating_transform.is_some() {
+        if prev == ToolKind::Transform
+            && next != ToolKind::Transform
+            && self.floating_transform.is_some()
+        {
             self.commit_transform_session();
         }
         self.studio.active_tool = next;
@@ -1055,7 +1063,8 @@ impl Renderer {
                 dispatched_count: 0,
                 last_dab_pos: None,
                 stabilized_pos: canvas_pos,
-                stroke_seed: (timestamp_ms as u32) ^ (self.studio.total_strokes as u32).wrapping_mul(2_654_435_761),
+                stroke_seed: (timestamp_ms as u32)
+                    ^ (self.studio.total_strokes as u32).wrapping_mul(2_654_435_761),
                 step_counter: 0,
                 tilt,
                 touched_tiles: HashSet::new(),
@@ -1119,7 +1128,9 @@ impl Renderer {
             return;
         };
         if self.is_3d_paint_viewport_active() {
-            let seam_jump = (self.studio.document_size[0].max(self.studio.document_size[1]) as f32 * 0.22).max(48.0);
+            let seam_jump = (self.studio.document_size[0].max(self.studio.document_size[1]) as f32
+                * 0.22)
+                .max(48.0);
             if let Some(prev_uv) = self.last_3d_uv_pos
                 && prev_uv.distance(canvas_pos) > seam_jump
             {
@@ -1161,10 +1172,10 @@ impl Renderer {
         if let Some(stroke) = &mut self.active_brush {
             let stab = self.studio.brush_dynamics.stabilization;
             let anchor = self.snap_lock.anchor.unwrap_or(stroke.stabilized_pos);
-            let snapped = self
-                .studio
-                .ruler
-                .snap_stroke_point(anchor, canvas_pos, &mut self.snap_lock);
+            let snapped =
+                self.studio
+                    .ruler
+                    .snap_stroke_point(anchor, canvas_pos, &mut self.snap_lock);
             let pos = stabilize_point(stroke.stabilized_pos, snapped, stab);
             stroke.stabilized_pos = pos;
             stroke.tilt = tilt;
@@ -1180,10 +1191,10 @@ impl Renderer {
 
         if self.active_tool_session.is_some() {
             let anchor = self.snap_lock.anchor.unwrap_or(canvas_pos);
-            let target_pos = self
-                .studio
-                .ruler
-                .snap_stroke_point(anchor, canvas_pos, &mut self.snap_lock);
+            let target_pos =
+                self.studio
+                    .ruler
+                    .snap_stroke_point(anchor, canvas_pos, &mut self.snap_lock);
             let push = match self.studio.active_tool {
                 ToolKind::LassoFill => self
                     .pending_tool_points
@@ -1369,7 +1380,9 @@ impl Renderer {
             let base_dab = all_dabs[rel_idx];
             let dab_pos = Vec2::new(base_dab.pos[0], base_dab.pos[1]);
             let prev_pos = stroke.last_dab_pos.unwrap_or(dab_pos);
-            let dt_px = stroke.last_dab_pos.map_or(0.0, |prev| (dab_pos - prev).length());
+            let dt_px = stroke
+                .last_dab_pos
+                .map_or(0.0, |prev| (dab_pos - prev).length());
             let tangent = if rel_idx > 0 {
                 dab_pos - Vec2::new(all_dabs[rel_idx - 1].pos[0], all_dabs[rel_idx - 1].pos[1])
             } else if rel_idx + 1 < all_dabs.len() {
@@ -1397,9 +1410,10 @@ impl Renderer {
             });
             let mut reservoir_params = *params;
             reservoir_params.pickup_rate = shape_pickup_curve(params.pickup_rate);
-            let remaining = stroke
-                .reservoir
-                .step_pickup_and_deplete(&reservoir_params, dt_px, surface);
+            let remaining =
+                stroke
+                    .reservoir
+                    .step_pickup_and_deplete(&reservoir_params, dt_px, surface);
 
             // Compute start/end taper envelope across current known stroke arc.
             let prog = rel_idx as f32 / (total_len.saturating_sub(1).max(1) as f32);
@@ -1486,8 +1500,7 @@ impl Renderer {
                     }
                     + (r_ang * 0.5 * dyn_cfg.angle_jitter_deg.to_radians());
 
-                let rnd = (dyn_cfg.roundness
-                    * (1.0 - dyn_cfg.roundness_jitter * r_rnd))
+                let rnd = (dyn_cfg.roundness * (1.0 - dyn_cfg.roundness_jitter * r_rnd))
                     .max(dyn_cfg.min_roundness.min(dyn_cfg.roundness))
                     .clamp(0.02, 1.0);
 
@@ -1550,23 +1563,41 @@ impl Renderer {
     }
 
     /// Cancels an in-progress tentative touch stroke cleanly (e.g. when multi-finger gesture starts).
+    ///
+    /// Pixels already applied by an aborted session (BucketFill paints at pointer-down;
+    /// Eraser/Smudge/Blur/Liquify dabs during moves; brush dabs) are rolled back
+    /// directly so the `UndoStack` stays untouched — a cancelled stroke leaves no
+    /// history entry and no painted residue.
     pub fn cancel_stroke(&mut self) {
         self.select_drag = None;
         self.transform_drag = None;
         self.pending_tool_points.clear();
-        self.active_tool_session = None;
-        if let Some(stroke) = self.active_brush.take() {
-            let entry = if let Some(layer) = self.doc.find_layer_mut(stroke.layer_id)
-                && let LayerKind::Raster(grid) = &mut layer.kind
-            {
-                Some(stroke.history.finish(grid))
-            } else {
-                None
-            };
-            if let Some(e) = entry {
-                self.history.push(e);
-                self.undo();
-                let _ = self.history.pop_redo();
+        if let Some((layer_id, session)) = self.active_tool_session.take()
+            // LassoFill only mutates the grid inside `end()` and Eyedropper/Select/
+            // Transform never mutate, so dropping those sessions needs no rollback.
+            && !matches!(
+                session.tool,
+                ToolKind::LassoFill | ToolKind::Eyedropper | ToolKind::Select | ToolKind::Transform
+            )
+            && let Some(layer) = self.doc.find_layer_mut(layer_id)
+            && let LayerKind::Raster(grid) = &mut layer.kind
+        {
+            let commit = session.end(grid);
+            if let Some(entry) = commit.history_entry {
+                let touched = HistoryStack::apply_entry(grid, &entry, true);
+                if !touched.is_empty() {
+                    self.recomposite_tiles(Some(&touched));
+                }
+            }
+        }
+        if let Some(stroke) = self.active_brush.take()
+            && let Some(layer) = self.doc.find_layer_mut(stroke.layer_id)
+            && let LayerKind::Raster(grid) = &mut layer.kind
+        {
+            let entry = stroke.history.finish(grid);
+            let touched = HistoryStack::apply_entry(grid, &entry, true);
+            if !touched.is_empty() {
+                self.recomposite_tiles(Some(&touched));
             }
         }
     }
@@ -1730,7 +1761,10 @@ impl Renderer {
 
         let target_layer_id = if in_place {
             let id = self.doc.active_layer;
-            if !matches!(self.doc.find_layer(id).map(|l| &l.kind), Some(LayerKind::Raster(_))) {
+            if !matches!(
+                self.doc.find_layer(id).map(|l| &l.kind),
+                Some(LayerKind::Raster(_))
+            ) {
                 self.doc.add_raster_layer("Pasted Layer")
             } else {
                 id
@@ -1943,7 +1977,12 @@ impl Renderer {
         let mut select_is_ellipse = false;
 
         if let Some((_, session)) = &self.active_tool_session {
-            lasso_screen_pts = session.lasso_preview().iter().copied().map(to_screen).collect();
+            lasso_screen_pts = session
+                .lasso_preview()
+                .iter()
+                .copied()
+                .map(to_screen)
+                .collect();
         } else if let Some(drag) = &self.select_drag {
             match self.studio.select_options.shape {
                 SelectShape::Rect => {
@@ -1991,7 +2030,11 @@ impl Renderer {
 
         let show_brush_ring = matches!(
             self.studio.active_tool,
-            ToolKind::Brush | ToolKind::Eraser | ToolKind::Smudge | ToolKind::Blur | ToolKind::Liquify
+            ToolKind::Brush
+                | ToolKind::Eraser
+                | ToolKind::Smudge
+                | ToolKind::Blur
+                | ToolKind::Liquify
         );
         let raw_r = if self.studio.active_tool == ToolKind::Brush {
             self.studio.brush.radius_px
@@ -2005,7 +2048,13 @@ impl Renderer {
             .ruler
             .guide_segments(doc_w as f32, doc_h as f32)
             .into_iter()
-            .map(|seg| (to_screen(Vec2::from_array(seg.a)), to_screen(Vec2::from_array(seg.b)), seg.kind))
+            .map(|seg| {
+                (
+                    to_screen(Vec2::from_array(seg.a)),
+                    to_screen(Vec2::from_array(seg.b)),
+                    seg.kind,
+                )
+            })
             .collect();
         let vanishing_points_screen: Vec<_> = if self.studio.ruler.enabled {
             self.studio
@@ -2262,7 +2311,8 @@ impl Renderer {
             self.export_layers_zip_path(std::path::Path::new(&path));
         }
         if let Some(path) = actions.load_model_3d {
-            if self.studio.studio_mode == StudioMode::TexturePaint3D || self.studio.show_home_screen {
+            if self.studio.studio_mode == StudioMode::TexturePaint3D || self.studio.show_home_screen
+            {
                 self.new_3dslop_from_model_path(std::path::Path::new(&path));
                 need_recomposite = true;
             } else {
@@ -2589,12 +2639,8 @@ impl Renderer {
             self.autosave_dirty = false;
             self.last_autosave_at = Instant::now();
             self.paint_gpu.clear_gpu_tiles();
-            self.camera = Camera2D::fit_document(
-                self.width,
-                self.height,
-                self.doc.width,
-                self.doc.height,
-            );
+            self.camera =
+                Camera2D::fit_document(self.width, self.height, self.doc.width, self.doc.height);
             self.recomposite_tiles(None);
             self.studio.status_message = Some("Restored drawing session".to_string());
         }
@@ -2630,7 +2676,10 @@ impl Renderer {
                 self.studio.status_message = Some(if manual_feedback {
                     format!("Autosaved to {}", target.display())
                 } else {
-                    format!("Autosaved ({}s interval)", self.studio.autosave_interval_secs.max(15))
+                    format!(
+                        "Autosaved ({}s interval)",
+                        self.studio.autosave_interval_secs.max(15)
+                    )
                 });
                 true
             }
@@ -2728,8 +2777,7 @@ impl Renderer {
                 }
                 DialogKind::PickAnimDir => {
                     self.studio.anim_export_dir = path.display().to_string();
-                    self.studio.status_message =
-                        Some(format!("Export folder: {}", path.display()));
+                    self.studio.status_message = Some(format!("Export folder: {}", path.display()));
                 }
                 DialogKind::ImportCanvasImage => {
                     self.import_image_to_canvas_path(&path);
@@ -2781,12 +2829,10 @@ impl Renderer {
         let prev_doc = std::mem::replace(&mut self.doc, next_doc);
         self.frame_docs.insert(self.active_anim_frame, prev_doc);
 
-        let next_hist = self
-            .frame_histories
-            .remove(&clamped)
-            .unwrap_or_default();
+        let next_hist = self.frame_histories.remove(&clamped).unwrap_or_default();
         let prev_hist = std::mem::replace(&mut self.history, next_hist);
-        self.frame_histories.insert(self.active_anim_frame, prev_hist);
+        self.frame_histories
+            .insert(self.active_anim_frame, prev_hist);
 
         self.active_anim_frame = clamped;
         self.paint_gpu.clear_gpu_tiles();
@@ -2814,10 +2860,7 @@ impl Renderer {
                 self.active_anim_frame,
                 std::mem::replace(&mut self.doc, placeholder),
             );
-            old_hists.insert(
-                self.active_anim_frame,
-                std::mem::take(&mut self.history),
-            );
+            old_hists.insert(self.active_anim_frame, std::mem::take(&mut self.history));
         }
         let mut shifted = BTreeMap::new();
         for (f, doc) in old_docs {
@@ -2912,8 +2955,10 @@ impl Renderer {
             .add_cel(track_id, target_frame, 1, Some(layer_id))
             .is_ok()
         {
-            self.studio.status_message =
-                Some(format!("Added animation keyframe on frame {}", target_frame + 1));
+            self.studio.status_message = Some(format!(
+                "Added animation keyframe on frame {}",
+                target_frame + 1
+            ));
         }
     }
 
@@ -2965,15 +3010,14 @@ impl Renderer {
                     }
                 }
                 self.studio.status_message = Some(if let Some(err) = sync_err {
-                    format!("PNG export saved locally ({} files), Android sync error: {err}", paths.len())
+                    format!(
+                        "PNG export saved locally ({} files), Android sync error: {err}",
+                        paths.len()
+                    )
                 } else if synced > 0 {
                     format!("Exported {synced} PNG frame(s) to selected Android folder")
                 } else {
-                    format!(
-                        "Exported {} PNG frame(s) to {}",
-                        paths.len(),
-                        dir.display()
-                    )
+                    format!("Exported {} PNG frame(s) to {}", paths.len(), dir.display())
                 });
             }
             Err(err) => {
@@ -2985,7 +3029,11 @@ impl Renderer {
     fn export_anim_sprite_sheet(&mut self) {
         let dir = std::path::PathBuf::from(&self.studio.anim_export_dir);
         let stem = self.studio.anim_export_stem.trim();
-        let stem = if stem.is_empty() { "sprite_sheet" } else { stem };
+        let stem = if stem.is_empty() {
+            "sprite_sheet"
+        } else {
+            stem
+        };
         let docs = self.snapshot_frame_docs();
         if self.studio.anim_sheet_per_layer {
             let res = build_per_layer_sprite_sheets(
@@ -3004,7 +3052,8 @@ impl Renderer {
                     frame_cnt = l.sheet.manifest.frames.len();
                     let png_p = dir.join(format!("{stem}_{}.png", l.file_stem));
                     let json_p = dir.join(format!("{stem}_{}.json", l.file_stem));
-                    let png_bytes = encode_rgba8_png(l.sheet.width, l.sheet.height, &l.sheet.rgba8)?;
+                    let png_bytes =
+                        encode_rgba8_png(l.sheet.width, l.sheet.height, &l.sheet.rgba8)?;
                     std::fs::write(&png_p, png_bytes)?;
                     std::fs::write(&json_p, l.sheet.manifest.to_json())?;
                     written.push((png_p, json_p));
@@ -3078,9 +3127,9 @@ impl Renderer {
                         manifest.sheet_height,
                         manifest.frames.len()
                     ),
-                    (Err(e), _) | (_, Err(e)) => format!(
-                        "Sprite sheet saved locally, Android sync error: {e}"
-                    ),
+                    (Err(e), _) | (_, Err(e)) => {
+                        format!("Sprite sheet saved locally, Android sync error: {e}")
+                    }
                     _ => format!(
                         "Exported {}x{} sheet ({} frames): {}, {}",
                         manifest.sheet_width,
@@ -3107,7 +3156,8 @@ impl Renderer {
         self.studio.brush = preset.params;
         self.studio.brush_dynamics = preset.dynamics;
         self.studio.active_tool = ToolKind::Brush;
-        self.paint_gpu.set_brush_tip(&self.device, preset.tip.as_ref());
+        self.paint_gpu
+            .set_brush_tip(&self.device, preset.tip.as_ref());
         self.paint_gpu
             .set_brush_grain(&self.device, preset.texture.as_ref());
         self.studio.status_message = Some(format!("Selected brush preset \"{}\"", preset.name));
@@ -3174,9 +3224,8 @@ impl Renderer {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(source_path);
-        self.studio.status_message = Some(format!(
-            "Deleted {removed_count} brush(es) from {label}"
-        ));
+        self.studio.status_message =
+            Some(format!("Deleted {removed_count} brush(es) from {label}"));
     }
 
     /// Imports an `.abr`, `.sut`, `.brush`, or `.brushset` file from disk, appends presets, and activates the first.
@@ -3187,18 +3236,14 @@ impl Renderer {
             Ok(pack) => {
                 let count = pack.brushes.len();
                 if count == 0 {
-                    self.studio.status_message = Some(format!(
-                        "No brush presets found in {}",
-                        clean.display()
-                    ));
+                    self.studio.status_message =
+                        Some(format!("No brush presets found in {}", clean.display()));
                     return;
                 }
                 let src_key = clean.display().to_string();
                 let first_idx = self.studio.presets.len();
                 self.studio.presets.extend(pack.brushes);
-                self.studio
-                    .preset_sources
-                    .resize_with(first_idx, || None);
+                self.studio.preset_sources.resize_with(first_idx, || None);
                 self.studio
                     .preset_sources
                     .extend(std::iter::repeat_n(Some(src_key.clone()), count));
@@ -3244,7 +3289,9 @@ impl Renderer {
                 self.load_3dslop_path(path);
             }
             Some("obj" | "fbx") => {
-                if self.studio.studio_mode == StudioMode::TexturePaint3D || self.studio.show_home_screen {
+                if self.studio.studio_mode == StudioMode::TexturePaint3D
+                    || self.studio.show_home_screen
+                {
                     self.new_3dslop_from_model_path(path);
                 } else {
                     self.load_model_3d_path(path);
@@ -3366,8 +3413,10 @@ impl Renderer {
             ref_img.height,
             &ref_img.linear_pixels,
         );
-        self.studio.status_message =
-            Some(format!("Placed reference \"{}\" onto new layer", ref_img.name));
+        self.studio.status_message = Some(format!(
+            "Placed reference \"{}\" onto new layer",
+            ref_img.name
+        ));
     }
 
     fn save_slop_path(&mut self, path: &std::path::Path) {
@@ -3482,12 +3531,8 @@ impl Renderer {
         self.paint_gpu.clear_gpu_tiles();
         self.autosave_dirty = false;
         self.last_autosave_at = Instant::now();
-        self.camera = Camera2D::fit_document(
-            self.width,
-            self.height,
-            self.doc.width,
-            self.doc.height,
-        );
+        self.camera =
+            Camera2D::fit_document(self.width, self.height, self.doc.width, self.doc.height);
     }
 
     fn load_slop_path(&mut self, path: &std::path::Path) {
@@ -3524,8 +3569,11 @@ impl Renderer {
                         .filter(|s| !s.is_empty())
                         .unwrap_or("Aseprite")
                         .to_string();
-                    let colors: Vec<[u8; 4]> =
-                        imported.palette.into_iter().take(MAX_PALETTE_COLORS).collect();
+                    let colors: Vec<[u8; 4]> = imported
+                        .palette
+                        .into_iter()
+                        .take(MAX_PALETTE_COLORS)
+                        .collect();
                     self.studio.palettes.push(ColorPalette {
                         name: pal_name,
                         colors,
@@ -3595,8 +3643,7 @@ impl Renderer {
         // clamped to >= 256, so failure is unreachable in practice; surface it
         // as a typed status message instead of panicking.
         let Ok(doc) = Document::new(sz.max(1), sz.max(1)) else {
-            self.studio.status_message =
-                Some("3D texture canvas could not be created".to_string());
+            self.studio.status_message = Some("3D texture canvas could not be created".to_string());
             return;
         };
         let Ok(timeline) = Timeline::new(1, 12.0) else {
@@ -3693,7 +3740,8 @@ impl Renderer {
                 save_recent_3dslop_files(&self.studio.recent_3dslop_files);
                 self.doc = proj.document;
                 if self.studio.auto_ao_on_load && proj.mesh.vertex_ao.is_empty() {
-                    proj.mesh.compute_ambient_occlusion(self.studio.ao_quality_samples);
+                    proj.mesh
+                        .compute_ambient_occlusion(self.studio.ao_quality_samples);
                 }
                 self.mesh_3d = proj.mesh;
                 self.model_3d_source = proj.model_source;
@@ -3716,8 +3764,12 @@ impl Renderer {
                 self.studio.show_timeline_bar = false;
                 self.studio.show_rulers_3d_window = false;
                 self.studio.show_home_screen = false;
-                self.camera =
-                    Camera2D::fit_document(self.width, self.height, proj.tex_width, proj.tex_height);
+                self.camera = Camera2D::fit_document(
+                    self.width,
+                    self.height,
+                    proj.tex_width,
+                    proj.tex_height,
+                );
 
                 self.ref_3d_gpu
                     .upload_mesh(&self.device, &self.queue, &self.mesh_3d);
@@ -3982,9 +4034,9 @@ impl Renderer {
         } else {
             path.to_path_buf()
         };
-        match export_psd(&self.doc).and_then(|bytes| {
-            std::fs::write(&target, bytes).map_err(layer_psd::PsdError::Io)
-        }) {
+        match export_psd(&self.doc)
+            .and_then(|bytes| std::fs::write(&target, bytes).map_err(layer_psd::PsdError::Io))
+        {
             Ok(()) => {
                 self.studio.psd_path = target.display().to_string();
                 match crate::mobile_stubs::sync_android_saved_file(&target) {
@@ -4077,7 +4129,9 @@ impl Renderer {
         let _ = self.poll_file_dialog();
 
         let now = Instant::now();
-        let dt = now.saturating_duration_since(self.last_anim_tick).as_secs_f32();
+        let dt = now
+            .saturating_duration_since(self.last_anim_tick)
+            .as_secs_f32();
         self.last_anim_tick = now;
         if let Some(new_frame) = self.timeline.tick(dt) {
             self.switch_anim_frame(new_frame);
@@ -4292,9 +4346,7 @@ fn stabilize_point(prev: Vec2, raw: Vec2, stabilization: f32) -> Vec2 {
 }
 
 fn dab_hash_u32(seed: u32, step: u32, channel: u32) -> u32 {
-    let mut x = seed
-        ^ step.wrapping_mul(0x9E37_79B9)
-        ^ channel.wrapping_mul(0x85EB_CA6B);
+    let mut x = seed ^ step.wrapping_mul(0x9E37_79B9) ^ channel.wrapping_mul(0x85EB_CA6B);
     x ^= x >> 16;
     x = x.wrapping_mul(0x7FEB_352D);
     x ^= x >> 15;
@@ -4407,7 +4459,10 @@ mod tests {
         assert!((sz_mid - 1.0).abs() < 1e-5 && (op_mid - 1.0).abs() < 1e-5);
 
         let shifted = apply_hsb_jitter([1.0, 0.0, 0.0], 0.6667, 0.0, 0.0);
-        assert!(shifted[1] > 0.5 && shifted[0] < 0.2, "shifted red hue: {shifted:?}");
+        assert!(
+            shifted[1] > 0.5 && shifted[0] < 0.2,
+            "shifted red hue: {shifted:?}"
+        );
     }
 
     #[test]
@@ -4419,7 +4474,9 @@ mod tests {
 
         let mut docs1 = BTreeMap::new();
         let mut doc1 = Document::new(64, 64).unwrap();
-        doc1.active_raster_mut().unwrap().set_pixel(2, 2, [1.0, 0.0, 0.0, 1.0]);
+        doc1.active_raster_mut()
+            .unwrap()
+            .set_pixel(2, 2, [1.0, 0.0, 0.0, 1.0]);
         docs1.insert(0, doc1);
         let p1 = SlopProject {
             width: 64,
@@ -4432,7 +4489,9 @@ mod tests {
 
         let mut docs2 = BTreeMap::new();
         let mut doc2 = Document::new(128, 96).unwrap();
-        doc2.active_raster_mut().unwrap().set_pixel(4, 4, [0.0, 0.5, 1.0, 1.0]);
+        doc2.active_raster_mut()
+            .unwrap()
+            .set_pixel(4, 4, [0.0, 0.5, 1.0, 1.0]);
         docs2.insert(0, doc2);
         let p2 = SlopProject {
             width: 128,
@@ -4459,12 +4518,36 @@ mod tests {
     #[test]
     fn off_canvas_points_disallowed_for_drawing_tools() {
         let size = [1920, 1080];
-        assert!(can_draw_at_canvas_pos(size, Vec2::new(0.0, 0.0), ToolKind::Brush));
-        assert!(can_draw_at_canvas_pos(size, Vec2::new(1919.5, 1079.5), ToolKind::Eraser));
-        assert!(!can_draw_at_canvas_pos(size, Vec2::new(-5.0, 100.0), ToolKind::Brush));
-        assert!(!can_draw_at_canvas_pos(size, Vec2::new(1920.0, 100.0), ToolKind::LassoFill));
-        assert!(!can_draw_at_canvas_pos(size, Vec2::new(100.0, 1085.0), ToolKind::BucketFill));
-        assert!(can_draw_at_canvas_pos(size, Vec2::new(-50.0, -50.0), ToolKind::Transform));
+        assert!(can_draw_at_canvas_pos(
+            size,
+            Vec2::new(0.0, 0.0),
+            ToolKind::Brush
+        ));
+        assert!(can_draw_at_canvas_pos(
+            size,
+            Vec2::new(1919.5, 1079.5),
+            ToolKind::Eraser
+        ));
+        assert!(!can_draw_at_canvas_pos(
+            size,
+            Vec2::new(-5.0, 100.0),
+            ToolKind::Brush
+        ));
+        assert!(!can_draw_at_canvas_pos(
+            size,
+            Vec2::new(1920.0, 100.0),
+            ToolKind::LassoFill
+        ));
+        assert!(!can_draw_at_canvas_pos(
+            size,
+            Vec2::new(100.0, 1085.0),
+            ToolKind::BucketFill
+        ));
+        assert!(can_draw_at_canvas_pos(
+            size,
+            Vec2::new(-50.0, -50.0),
+            ToolKind::Transform
+        ));
     }
 
     #[test]
@@ -4474,10 +4557,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let img_path = dir.join("sample.png");
         let rgba = [
-            255u8, 0, 0, 255,
-            0, 255, 0, 255,
-            0, 0, 255, 255,
-            255, 255, 255, 255,
+            255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
         ];
         let png_bytes = encode_rgba8_png(2, 2, &rgba).unwrap();
         std::fs::write(&img_path, png_bytes).unwrap();
@@ -4488,13 +4568,23 @@ mod tests {
 
         let large_path = dir.join("oversized.png");
         let large_rgba = vec![128u8; 320 * 160 * 4];
-        std::fs::write(&large_path, encode_rgba8_png(320, 160, &large_rgba).unwrap()).unwrap();
+        std::fs::write(
+            &large_path,
+            encode_rgba8_png(320, 160, &large_rgba).unwrap(),
+        )
+        .unwrap();
         let scaled = decode_image_file_rgba(&large_path, [128, 128]).unwrap();
         assert!(scaled.width <= 128 && scaled.height <= 128);
         assert_eq!((scaled.width, scaled.height), (128, 64));
 
         let mut grid = TileGrid::new();
-        write_linear_image_centered(&mut grid, [10, 10], [img.width, img.height], &img.linear, [4, 4]);
+        write_linear_image_centered(
+            &mut grid,
+            [10, 10],
+            [img.width, img.height],
+            &img.linear,
+            [4, 4],
+        );
         let (coord, lx, ly) = TileGrid::canvas_to_tile(4, 4);
         let px0 = grid.get_tile(coord).unwrap().get_pixel(lx, ly).unwrap();
         assert!(px0[0] > 0.99 && px0[1] < 0.01 && px0[3] > 0.99);
@@ -4596,7 +4686,8 @@ mod tests {
 
         // Interior click outside handles translates without scaling/rotating.
         let _ = rot_s;
-        let mut move_drag = begin_transform_drag(&ft, &cam, cam.canvas_to_screen(center_c), center_c, 1.0);
+        let mut move_drag =
+            begin_transform_drag(&ft, &cam, cam.canvas_to_screen(center_c), center_c, 1.0);
         assert_eq!(move_drag.handle, TransformHandle::Move);
         let prev_tr = ft.params.translate;
         update_transform_drag(&mut move_drag, &mut ft, center_c + Vec2::new(15.0, -5.0));
@@ -4605,10 +4696,8 @@ mod tests {
 
     #[test]
     fn soak_heavy_stroke_timeline_3d_and_psd_slop_round_trips() {
-        let dir = std::env::temp_dir().join(format!(
-            "sloppaint_phase10_soak_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("sloppaint_phase10_soak_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
 
         // 1. Multi-frame animation + high-volume stroke soak + bounded history check
@@ -4627,7 +4716,8 @@ mod tests {
                 let mut builder = HistoryBuilder::new(format!("SoakStroke {f}"), lid.0);
                 engine.clear();
                 for s in 0..64 {
-                    let pos = Vec2::new(32.0 + s as f32 * 6.0, 64.0 + (s as f32 * 0.3).sin() * 40.0);
+                    let pos =
+                        Vec2::new(32.0 + s as f32 * 6.0, 64.0 + (s as f32 * 0.3).sin() * 40.0);
                     let pt = StylusPoint::new(pos, 0.7, s as u64);
                     engine.push_point(pt);
                     let coord = TileGrid::canvas_to_tile(pt.pos.x as i32, pt.pos.y as i32).0;

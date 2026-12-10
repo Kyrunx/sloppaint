@@ -440,10 +440,9 @@ pub fn apply_smudge_dab(
         };
         let color_t = (w * mix_amt).clamp(0.0, 1.0);
         let out_rgb = if src[3] > 0.001 && dst[3] > 0.001 {
-            let diff = ((src[0] - dst[0]).powi(2)
-                + (src[1] - dst[1]).powi(2)
-                + (src[2] - dst[2]).powi(2))
-            .sqrt();
+            let diff =
+                ((src[0] - dst[0]).powi(2) + (src[1] - dst[1]).powi(2) + (src[2] - dst[2]).powi(2))
+                    .sqrt();
             if diff <= 1e-3 || matches!(params.smudge_mix_mode, SmudgeMixMode::Direct) {
                 [
                     dst[0] + (src[0] - dst[0]) * color_t,
@@ -623,7 +622,8 @@ pub fn apply_liquify_dab(
     let delta = raw_delta.clamp_length_max((params.radius_px * 1.5 + 24.0).min(256.0));
 
     let r_ceil = (params.radius_px.ceil() as i32 + 1).clamp(1, 512);
-    let margin = ((delta.length().ceil() as i32) + (params.radius_px * 0.4).ceil() as i32 + 4).min(280);
+    let margin =
+        ((delta.length().ceil() as i32) + (params.radius_px * 0.4).ceil() as i32 + 4).min(280);
     let min_x = center.x.floor() as i32 - r_ceil;
     let max_x = center.x.ceil() as i32 + r_ceil + 1;
     let min_y = center.y.floor() as i32 - r_ceil;
@@ -790,7 +790,120 @@ pub fn pick_color(grid: &TileGrid, px: i32, py: i32) -> Option<LinearRgba> {
     })
 }
 
+/// Dry-run result of [`plan_bucket_fill`]: the exact pixel set a bucket fill would
+/// paint plus the tiles they fall into, computed without mutating the grid.
+#[derive(Debug, Clone)]
+pub struct BucketFillPlan {
+    doc_width: usize,
+    visited: Vec<bool>,
+    tiles: Vec<TileCoord>,
+}
+
+impl BucketFillPlan {
+    /// Unique [`TileCoord`]s the planned fill will modify.
+    #[must_use]
+    pub fn tiles(&self) -> &[TileCoord] {
+        &self.tiles
+    }
+
+    /// Whether the plan is empty (the fill would paint nothing).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.tiles.is_empty()
+    }
+}
+
+/// Contiguous scanline flood fill dry run bounded by `[0, width) x [0, height)`.
+///
+/// Computes the [`BucketFillPlan`] a bucket fill from `seed` would produce without
+/// touching `grid`, so callers can snapshot every affected tile — including ones
+/// that do not exist yet — before any pixel write.
+#[must_use]
+pub fn plan_bucket_fill(
+    grid: &TileGrid,
+    seed: (i32, i32),
+    doc_width: u32,
+    doc_height: u32,
+    fill_color: [f32; 4],
+    tolerance: f32,
+) -> BucketFillPlan {
+    let mut plan = BucketFillPlan {
+        doc_width: doc_width as usize,
+        visited: Vec::new(),
+        tiles: Vec::new(),
+    };
+    if seed.0 < 0
+        || seed.1 < 0
+        || seed.0 >= doc_width as i32
+        || seed.1 >= doc_height as i32
+        || doc_width == 0
+        || doc_height == 0
+    {
+        return plan;
+    }
+
+    let target = read_pixel_or_zero(grid, seed.0, seed.1);
+    let tol = tolerance.clamp(0.0, 1.0);
+    if color_dist(target, fill_color) <= 1e-4 {
+        return plan;
+    }
+
+    let w = doc_width as usize;
+    let h = doc_height as usize;
+    let Some(pixel_count) = w.checked_mul(h) else {
+        return plan;
+    };
+    if pixel_count > 67_108_864 {
+        return plan;
+    }
+    plan.visited = vec![false; pixel_count];
+    let mut queue = VecDeque::new();
+    queue.push_back(seed);
+    plan.visited[(seed.1 as usize) * w + (seed.0 as usize)] = true;
+
+    let mut touched = HashSet::new();
+    while let Some((cx, cy)) = queue.pop_front() {
+        let (coord, _, _) = TileGrid::canvas_to_tile(cx, cy);
+        touched.insert(coord);
+
+        for (nx, ny) in [(cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)] {
+            if nx < 0 || ny < 0 || nx >= doc_width as i32 || ny >= doc_height as i32 {
+                continue;
+            }
+            let idx = (ny as usize) * w + (nx as usize);
+            if plan.visited[idx] {
+                continue;
+            }
+            let px_c = read_pixel_or_zero(grid, nx, ny);
+            if color_dist(target, px_c) <= tol {
+                plan.visited[idx] = true;
+                queue.push_back((nx, ny));
+            }
+        }
+    }
+    plan.tiles = touched.into_iter().collect();
+    plan
+}
+
+/// Executes a previously computed [`BucketFillPlan`], painting every planned pixel
+/// with `fill_color`. Writes go through [`TileGrid::set_pixel`] so touched tiles
+/// are marked dirty and re-uploaded to the GPU tile cache.
+pub fn execute_bucket_fill(grid: &mut TileGrid, plan: &BucketFillPlan, fill_color: [f32; 4]) {
+    let w = plan.doc_width;
+    for (idx, &seen) in plan.visited.iter().enumerate() {
+        if seen {
+            let px = (idx % w) as i32;
+            let py = (idx / w) as i32;
+            grid.set_pixel(px, py, fill_color);
+        }
+    }
+}
+
 /// Contiguous scanline flood fill bounded by `[0, width) x [0, height)`.
+///
+/// Convenience wrapper planning then executing a [`BucketFillPlan`]; returns the
+/// touched [`TileCoord`]s. Prefer [`plan_bucket_fill`] + [`execute_bucket_fill`]
+/// when the affected tiles must be snapshotted before any pixel write.
 pub fn apply_bucket_fill(
     grid: &mut TileGrid,
     seed: (i32, i32),
@@ -799,57 +912,10 @@ pub fn apply_bucket_fill(
     fill_color: [f32; 4],
     tolerance: f32,
 ) -> Vec<TileCoord> {
-    if seed.0 < 0
-        || seed.1 < 0
-        || seed.0 >= doc_width as i32
-        || seed.1 >= doc_height as i32
-        || doc_width == 0
-        || doc_height == 0
-    {
-        return Vec::new();
-    }
-
-    let target = read_pixel_or_zero(grid, seed.0, seed.1);
-    let tol = tolerance.clamp(0.0, 1.0);
-    if color_dist(target, fill_color) <= 1e-4 {
-        return Vec::new();
-    }
-
-    let w = doc_width as usize;
-    let h = doc_height as usize;
-    let Some(pixel_count) = w.checked_mul(h) else {
-        return Vec::new();
-    };
-    if pixel_count > 67_108_864 {
-        return Vec::new();
-    }
-    let mut visited = vec![false; pixel_count];
-    let mut queue = VecDeque::new();
-    queue.push_back(seed);
-    visited[(seed.1 as usize) * w + (seed.0 as usize)] = true;
-
-    let mut touched = HashSet::new();
-    while let Some((cx, cy)) = queue.pop_front() {
-        let (coord, _, _) = TileGrid::canvas_to_tile(cx, cy);
-        grid.set_pixel(cx, cy, fill_color);
-        touched.insert(coord);
-
-        for (nx, ny) in [(cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)] {
-            if nx < 0 || ny < 0 || nx >= doc_width as i32 || ny >= doc_height as i32 {
-                continue;
-            }
-            let idx = (ny as usize) * w + (nx as usize);
-            if visited[idx] {
-                continue;
-            }
-            let px_c = read_pixel_or_zero(grid, nx, ny);
-            if color_dist(target, px_c) <= tol {
-                visited[idx] = true;
-                queue.push_back((nx, ny));
-            }
-        }
-    }
-    touched.into_iter().collect()
+    let plan = plan_bucket_fill(grid, seed, doc_width, doc_height, fill_color, tolerance);
+    let tiles = plan.tiles().to_vec();
+    execute_bucket_fill(grid, &plan, fill_color);
+    tiles
 }
 
 fn color_dist(a: [f32; 4], b: [f32; 4]) -> f32 {
@@ -908,11 +974,19 @@ mod tests {
             smudge_color_mix: 1.0,
             ..Default::default()
         };
-        apply_smudge_dab(&mut grid, Vec2::new(25.0, 20.0), Vec2::new(33.0, 20.0), &params);
+        apply_smudge_dab(
+            &mut grid,
+            Vec2::new(25.0, 20.0),
+            Vec2::new(33.0, 20.0),
+            &params,
+        );
 
         let (c, lx, ly) = TileGrid::canvas_to_tile(33, 20);
         let smeared = grid.get_tile(c).unwrap().get_pixel(lx, ly).unwrap();
-        assert!(smeared[2] > 0.08 && smeared[1] > smeared[0], "got {smeared:?}");
+        assert!(
+            smeared[2] > 0.08 && smeared[1] > smeared[0],
+            "got {smeared:?}"
+        );
 
         // Direct mode & 0% color_mix leaves underlying RGB untouched.
         let mut grid2 = TileGrid::new();
@@ -922,7 +996,12 @@ mod tests {
             smudge_color_mix: 0.0,
             ..params
         };
-        apply_smudge_dab(&mut grid2, Vec2::new(25.0, 20.0), Vec2::new(33.0, 20.0), &zero_mix);
+        apply_smudge_dab(
+            &mut grid2,
+            Vec2::new(25.0, 20.0),
+            Vec2::new(33.0, 20.0),
+            &zero_mix,
+        );
         let unmixed = grid2.get_tile(c).unwrap().get_pixel(lx, ly).unwrap();
         assert!((unmixed[0] - 0.95).abs() < 1e-4);
     }
@@ -942,7 +1021,10 @@ mod tests {
         apply_blur_dab(&mut grid, Vec2::new(20.0, 20.0), &params);
         let (c, lx, ly) = TileGrid::canvas_to_tile(20, 20);
         let edge = grid.get_tile(c).unwrap().get_pixel(lx, ly).unwrap();
-        assert!(edge[0] > 0.15 && edge[0] < 0.85, "expected softened edge: {edge:?}");
+        assert!(
+            edge[0] > 0.15 && edge[0] < 0.85,
+            "expected softened edge: {edge:?}"
+        );
     }
 
     #[test]
@@ -956,10 +1038,18 @@ mod tests {
             liquify_mode: LiquifyMode::Push,
             ..Default::default()
         };
-        apply_liquify_dab(&mut grid, Vec2::new(18.0, 20.0), Vec2::new(24.0, 20.0), &params);
+        apply_liquify_dab(
+            &mut grid,
+            Vec2::new(18.0, 20.0),
+            Vec2::new(24.0, 20.0),
+            &params,
+        );
         let (c, lx, ly) = TileGrid::canvas_to_tile(22, 20);
         let pushed = grid.get_tile(c).unwrap().get_pixel(lx, ly).unwrap();
-        assert!(pushed[0] > 0.5 && pushed[3] > 0.5, "expected red pushed to x=22: {pushed:?}");
+        assert!(
+            pushed[0] > 0.5 && pushed[3] > 0.5,
+            "expected red pushed to x=22: {pushed:?}"
+        );
     }
 
     #[test]
@@ -973,7 +1063,11 @@ mod tests {
         apply_lasso_fill(&mut grid, &tri, [0.2, 0.8, 0.3, 1.0], false);
 
         let (c_in, lx_in, ly_in) = TileGrid::canvas_to_tile(25, 18);
-        let inside = grid.get_tile(c_in).unwrap().get_pixel(lx_in, ly_in).unwrap();
+        let inside = grid
+            .get_tile(c_in)
+            .unwrap()
+            .get_pixel(lx_in, ly_in)
+            .unwrap();
         assert!((inside[1] - 0.8).abs() < 1e-5 && inside[3] > 0.99);
 
         let (c_out, lx_out, ly_out) = TileGrid::canvas_to_tile(5, 5);
@@ -1027,7 +1121,11 @@ mod tests {
         assert!(touched.contains(&TileCoord { x: 1, y: 0 }));
 
         let (mid_c, mid_lx, mid_ly) = TileGrid::canvas_to_tile(384, 128);
-        let after_erase = grid.get_tile(mid_c).unwrap().get_pixel(mid_lx, mid_ly).unwrap();
+        let after_erase = grid
+            .get_tile(mid_c)
+            .unwrap()
+            .get_pixel(mid_lx, mid_ly)
+            .unwrap();
         assert!(after_erase[3] < 0.2);
 
         let entry = session.end(&mut grid).history_entry.unwrap();
@@ -1036,7 +1134,11 @@ mod tests {
         let undone = history.pop_undo().unwrap();
         crate::HistoryStack::apply_entry(&mut grid, &undone, true);
 
-        let restored = grid.get_tile(mid_c).unwrap().get_pixel(mid_lx, mid_ly).unwrap();
+        let restored = grid
+            .get_tile(mid_c)
+            .unwrap()
+            .get_pixel(mid_lx, mid_ly)
+            .unwrap();
         assert!((restored[0] - 0.9).abs() < 1e-5 && restored[3] > 0.99);
     }
 }

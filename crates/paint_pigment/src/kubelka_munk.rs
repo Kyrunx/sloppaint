@@ -65,7 +65,11 @@ pub fn ks_to_reflectance(ks: f32) -> f32 {
 ///
 /// `(K/S)_mix = (1 - t) (K/S)_A + t (K/S)_B`.
 #[must_use]
-pub fn km_mix_ks(a: [f32; SPECTRAL_BANDS], b: [f32; SPECTRAL_BANDS], t: f32) -> [f32; SPECTRAL_BANDS] {
+pub fn km_mix_ks(
+    a: [f32; SPECTRAL_BANDS],
+    b: [f32; SPECTRAL_BANDS],
+    t: f32,
+) -> [f32; SPECTRAL_BANDS] {
     let t = t.clamp(0.0, 1.0);
     core::array::from_fn(|i| a[i] * (1.0 - t) + b[i] * t)
 }
@@ -148,7 +152,10 @@ fn integrate_spectrum(spectrum: [f32; SPECTRAL_BANDS]) -> [f32; 3] {
 
 /// Affine white/black-point calibration constants.
 fn calibration() -> ([f32; 3], [f32; 3]) {
-    (integrate_spectrum(bases::WHITE), integrate_spectrum(bases::BLACK))
+    (
+        integrate_spectrum(bases::WHITE),
+        integrate_spectrum(bases::BLACK),
+    )
 }
 
 /// Spectral reflectance -> linear RGB with white-point (`[1,1,1]`) and
@@ -183,9 +190,7 @@ fn basis_signature(spectrum: [f32; SPECTRAL_BANDS]) -> [f32; 3] {
 static SIGNATURES: std::sync::OnceLock<[[f32; 3]; 5]> = std::sync::OnceLock::new();
 
 fn basis_signatures() -> &'static [[f32; 3]; 5] {
-    SIGNATURES.get_or_init(|| {
-        core::array::from_fn(|i| basis_signature(CHROMATIC_BASES[i]))
-    })
+    SIGNATURES.get_or_init(|| core::array::from_fn(|i| basis_signature(CHROMATIC_BASES[i])))
 }
 
 /// Normalizes a reflectance spectrum's white/black achromatic level.
@@ -204,13 +209,18 @@ fn achromatic_spectrum(lum: f32) -> [f32; SPECTRAL_BANDS] {
 /// projections of the residual onto each basis signature).
 #[must_use]
 pub fn rgb_to_reflectance(color: LinearRgba) -> [f32; SPECTRAL_BANDS] {
-    let rgb = [color.r.clamp(0.0, 1.0), color.g.clamp(0.0, 1.0), color.b.clamp(0.0, 1.0)];
+    let rgb = [
+        color.r.clamp(0.0, 1.0),
+        color.g.clamp(0.0, 1.0),
+        color.b.clamp(0.0, 1.0),
+    ];
     let lum = luminance(rgb);
     let achromatic = achromatic_spectrum(lum);
 
     // Chromatic residual vs. neutral gray of the same luminance.
     let residual = [rgb[0] - lum, rgb[1] - lum, rgb[2] - lum];
-    let residual_norm = (residual[0] * residual[0] + residual[1] * residual[1] + residual[2] * residual[2]).sqrt();
+    let residual_norm =
+        (residual[0] * residual[0] + residual[1] * residual[1] + residual[2] * residual[2]).sqrt();
 
     // Saturation blend factor: fully chromatic colors use the basis mix.
     let saturation = (residual_norm / 0.65).clamp(0.0, 1.0);
@@ -386,8 +396,18 @@ mod tests {
 
     #[test]
     fn km_mix_endpoints_exact() {
-        let a = rgb_to_reflectance(LinearRgba { r: 0.2, g: 0.4, b: 0.6, a: 1.0 });
-        let b = rgb_to_reflectance(LinearRgba { r: 0.9, g: 0.1, b: 0.3, a: 1.0 });
+        let a = rgb_to_reflectance(LinearRgba {
+            r: 0.2,
+            g: 0.4,
+            b: 0.6,
+            a: 1.0,
+        });
+        let b = rgb_to_reflectance(LinearRgba {
+            r: 0.9,
+            g: 0.1,
+            b: 0.3,
+            a: 1.0,
+        });
         let mixed0 = km_mix_reflectance(a, b, 0.0);
         let mixed1 = km_mix_reflectance(a, b, 1.0);
         for i in 0..SPECTRAL_BANDS {
@@ -398,22 +418,46 @@ mod tests {
 
     #[test]
     fn white_point_round_trip() {
-        let white = LinearRgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+        let white = LinearRgba {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 1.0,
+        };
         let back = rgb_round_trip(white);
-        assert!(approx(back.r, 1.0, 1e-3) && approx(back.g, 1.0, 1e-3) && approx(back.b, 1.0, 1e-3));
+        assert!(
+            approx(back.r, 1.0, 1e-3) && approx(back.g, 1.0, 1e-3) && approx(back.b, 1.0, 1e-3)
+        );
     }
 
     #[test]
     fn black_point_round_trip() {
-        let black = LinearRgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
+        let black = LinearRgba {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
         let back = rgb_round_trip(black);
-        assert!(approx(back.r, 0.0, 1e-3) && approx(back.g, 0.0, 1e-3) && approx(back.b, 0.0, 1e-3));
+        assert!(
+            approx(back.r, 0.0, 1e-3) && approx(back.g, 0.0, 1e-3) && approx(back.b, 0.0, 1e-3)
+        );
     }
 
     #[test]
     fn blue_plus_yellow_is_green_dominant() {
-        let blue = LinearRgba { r: 0.02, g: 0.08, b: 0.85, a: 1.0 };
-        let yellow = LinearRgba { r: 0.95, g: 0.85, b: 0.02, a: 1.0 };
+        let blue = LinearRgba {
+            r: 0.02,
+            g: 0.08,
+            b: 0.85,
+            a: 1.0,
+        };
+        let yellow = LinearRgba {
+            r: 0.95,
+            g: 0.85,
+            b: 0.02,
+            a: 1.0,
+        };
         let mixed = mix_pigment(blue, yellow, 0.5);
         assert!(
             mixed.g > mixed.r && mixed.g > mixed.b,
@@ -430,13 +474,31 @@ mod tests {
 
     #[test]
     fn white_white_stays_white_and_black_black_stays_black() {
-        let white = LinearRgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+        let white = LinearRgba {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 1.0,
+        };
         let mixed_white = mix_pigment(white, white, 0.5);
-        assert!(approx(mixed_white.r, 1.0, 1e-3) && approx(mixed_white.g, 1.0, 1e-3) && approx(mixed_white.b, 1.0, 1e-3));
+        assert!(
+            approx(mixed_white.r, 1.0, 1e-3)
+                && approx(mixed_white.g, 1.0, 1e-3)
+                && approx(mixed_white.b, 1.0, 1e-3)
+        );
 
-        let black = LinearRgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
+        let black = LinearRgba {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
         let mixed_black = mix_pigment(black, black, 0.5);
-        assert!(approx(mixed_black.r, 0.0, 1e-3) && approx(mixed_black.g, 0.0, 1e-3) && approx(mixed_black.b, 0.0, 1e-3));
+        assert!(
+            approx(mixed_black.r, 0.0, 1e-3)
+                && approx(mixed_black.g, 0.0, 1e-3)
+                && approx(mixed_black.b, 0.0, 1e-3)
+        );
     }
 
     #[test]
@@ -444,10 +506,30 @@ mod tests {
         // Any input must yield a spectrum strictly inside (0, 1) and a
         // finite RGB round trip.
         let probes = [
-            LinearRgba { r: 0.5, g: 0.5, b: 0.5, a: 1.0 },
-            LinearRgba { r: 1.0, g: 0.0, b: 1.0, a: 1.0 },
-            LinearRgba { r: 0.0, g: 1.0, b: 0.5, a: 1.0 },
-            LinearRgba { r: 0.03, g: 0.01, b: 0.02, a: 1.0 },
+            LinearRgba {
+                r: 0.5,
+                g: 0.5,
+                b: 0.5,
+                a: 1.0,
+            },
+            LinearRgba {
+                r: 1.0,
+                g: 0.0,
+                b: 1.0,
+                a: 1.0,
+            },
+            LinearRgba {
+                r: 0.0,
+                g: 1.0,
+                b: 0.5,
+                a: 1.0,
+            },
+            LinearRgba {
+                r: 0.03,
+                g: 0.01,
+                b: 0.02,
+                a: 1.0,
+            },
         ];
         for color in probes {
             let spectrum = rgb_to_reflectance(color);
@@ -480,8 +562,14 @@ mod tests {
 
         let green = mix_pigment(blue, yellow, 0.5);
         let green_chroma = green.r.max(green.g).max(green.b) - green.r.min(green.g).min(green.b);
-        assert!(green.g > green.r && green.g > green.b, "expected green-dominant, got {green:?}");
-        assert!(green.g > 0.25 && green_chroma > 0.15, "expected bright vivid green, got {green:?}");
+        assert!(
+            green.g > green.r && green.g > green.b,
+            "expected green-dominant, got {green:?}"
+        );
+        assert!(
+            green.g > 0.25 && green_chroma > 0.15,
+            "expected bright vivid green, got {green:?}"
+        );
 
         let purple = mix_pigment(red, blue, 0.5);
         let purple_chroma =

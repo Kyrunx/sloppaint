@@ -153,7 +153,15 @@ mod tests {
         let mut prof = FrameProfiler::default();
         for i in 1..=20 {
             prof.begin_frame();
-            prof.commit_frame_with_mem(i as f32, 0.5, 10, 24 * 1024 * 1024, 7, 14, 64 * 1024 * 1024);
+            prof.commit_frame_with_mem(
+                i as f32,
+                0.5,
+                10,
+                24 * 1024 * 1024,
+                7,
+                14,
+                64 * 1024 * 1024,
+            );
         }
         let snap = prof.snapshot();
         assert!((snap.p95_frame_ms - 19.0).abs() < 1e-4);

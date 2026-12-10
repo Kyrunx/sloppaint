@@ -41,9 +41,7 @@ impl Ref3dGpuPipeline {
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("reference_3d_wgsl"),
-            source: wgpu::ShaderSource::Wgsl(
-                include_str!("../shaders/reference_3d.wgsl").into(),
-            ),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/reference_3d.wgsl").into()),
         });
 
         let init_uni = Ref3dUniform {
@@ -175,7 +173,13 @@ impl Ref3dGpuPipeline {
     }
 
     /// Ensures the GPU painted texture matches `[tex_w, tex_h]` and clears it when recreated.
-    pub fn ensure_paint_texture(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, tex_w: u32, tex_h: u32) {
+    pub fn ensure_paint_texture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tex_w: u32,
+        tex_h: u32,
+    ) {
         let w = tex_w.clamp(64, 4096);
         let h = tex_h.clamp(64, 4096);
         if self.paint_tex_size == [w, h] {

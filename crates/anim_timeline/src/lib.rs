@@ -48,8 +48,10 @@ mod tests {
     fn timeline_holds_and_playback_modes_behave_accurately() {
         let mut tl = Timeline::new(5, 10.0).unwrap();
         let track_id = tl.tracks[0].id;
-        tl.add_cel(track_id, 0, 2, Some(layer_psd::LayerId(1))).unwrap();
-        tl.add_cel(track_id, 2, 3, Some(layer_psd::LayerId(2))).unwrap();
+        tl.add_cel(track_id, 0, 2, Some(layer_psd::LayerId(1)))
+            .unwrap();
+        tl.add_cel(track_id, 2, 3, Some(layer_psd::LayerId(2)))
+            .unwrap();
 
         // Multi-frame holds span [start, start + duration).
         assert_eq!(tl.active_layer_ids_at(0), vec![layer_psd::LayerId(1)]);
@@ -120,8 +122,18 @@ mod tests {
         tl.onion_skin.enabled = true;
         tl.onion_skin.prev_frames = 2;
         tl.onion_skin.next_frames = 1;
-        tl.onion_skin.prev_tint = LinearRgba { r: 0.0, g: 0.5, b: 1.0, a: 1.0 };
-        tl.onion_skin.next_tint = LinearRgba { r: 1.0, g: 0.1, b: 0.5, a: 1.0 };
+        tl.onion_skin.prev_tint = LinearRgba {
+            r: 0.0,
+            g: 0.5,
+            b: 1.0,
+            a: 1.0,
+        };
+        tl.onion_skin.next_tint = LinearRgba {
+            r: 1.0,
+            g: 0.1,
+            b: 0.5,
+            a: 1.0,
+        };
         tl.onion_skin.tint_strength = 1.0;
 
         // With AllFrames at frame 2: prev shows frames 0 & 1, next shows frame 3.
@@ -140,9 +152,18 @@ mod tests {
         let px_past = rgba[16 * 32 + 4];
         let px_curr = rgba[16 * 32 + 16];
         let px_next = rgba[16 * 32 + 28];
-        assert!(px_past[2] > px_past[0] && px_past[3] > 0.1, "past cyan tint: {px_past:?}");
-        assert!(px_curr[0] > 0.8 && px_curr[3] > 0.99, "active frame crisp: {px_curr:?}");
-        assert!(px_next[0] > px_next[1] && px_next[3] > 0.1, "future magenta tint: {px_next:?}");
+        assert!(
+            px_past[2] > px_past[0] && px_past[3] > 0.1,
+            "past cyan tint: {px_past:?}"
+        );
+        assert!(
+            px_curr[0] > 0.8 && px_curr[3] > 0.99,
+            "active frame crisp: {px_curr:?}"
+        );
+        assert!(
+            px_next[0] > px_next[1] && px_next[3] > 0.1,
+            "future magenta tint: {px_next:?}"
+        );
     }
 
     #[test]
@@ -198,18 +219,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         let seq = export_png_sequence(&frames, &tmp, "shot").unwrap();
         assert_eq!(seq.len(), 2);
-        assert!(std::fs::read(&seq[0]).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(
+            std::fs::read(&seq[0])
+                .unwrap()
+                .starts_with(b"\x89PNG\r\n\x1a\n")
+        );
 
-        let (png_p, json_p, _) = export_sprite_sheet_files(&tl, &doc, &sheet_cfg, &tmp, "atlas").unwrap();
-        assert!(std::fs::read(&png_p).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
-        assert!(std::fs::read_to_string(&json_p).unwrap().contains("\"frames\""));
+        let (png_p, json_p, _) =
+            export_sprite_sheet_files(&tl, &doc, &sheet_cfg, &tmp, "atlas").unwrap();
+        assert!(
+            std::fs::read(&png_p)
+                .unwrap()
+                .starts_with(b"\x89PNG\r\n\x1a\n")
+        );
+        assert!(
+            std::fs::read_to_string(&json_p)
+                .unwrap()
+                .contains("\"frames\"")
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn slop_project_round_trips_per_frame_layers_and_export_zip_honors_group_toggles() {
-        use std::collections::{BTreeMap, HashSet};
         use layer_psd::Layer;
+        use std::collections::{BTreeMap, HashSet};
 
         let mut doc0 = Document::new(16, 16).unwrap();
         let l0 = doc0.active_layer;
@@ -219,7 +253,11 @@ mod tests {
         let child_a = Layer::new_raster(doc0.alloc_id(), "Flat Color");
         let child_b = Layer::new_raster(doc0.alloc_id(), "Shadows");
         let grp_id = doc0.alloc_id();
-        doc0.layers.push(Layer::new_group(grp_id, "Character", vec![child_a, child_b]));
+        doc0.layers.push(Layer::new_group(
+            grp_id,
+            "Character",
+            vec![child_a, child_b],
+        ));
 
         let mut doc1 = Document::new(16, 16).unwrap();
         if let Some(l) = doc1.find_layer_mut(doc1.active_layer) {
@@ -316,7 +354,10 @@ mod tests {
         assert_eq!(sheets.len(), 2);
         assert_eq!(sheets[0].sheet.width, sheets[1].sheet.width);
         assert_eq!(sheets[0].sheet.height, sheets[1].sheet.height);
-        assert_eq!(sheets[0].sheet.manifest.frames, sheets[1].sheet.manifest.frames);
+        assert_eq!(
+            sheets[0].sheet.manifest.frames,
+            sheets[1].sheet.manifest.frames
+        );
     }
 
     #[test]

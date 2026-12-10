@@ -98,7 +98,10 @@ fn run_native_dialog(kind: DialogKind, default_name: &str) -> Result<Option<Path
     )))]
     {
         let _ = (kind, default_name);
-        Err("Native file explorer is unavailable on this platform; use drag & drop or path bar.".to_string())
+        Err(
+            "Native file explorer is unavailable on this platform; use drag & drop or path bar."
+                .to_string(),
+        )
     }
 }
 
@@ -194,12 +197,16 @@ fn zenity_args(kind: DialogKind, default_name: &str) -> Vec<String> {
         }
         DialogKind::OpenModel3d | DialogKind::New3dSlopModel => {
             args.push("--title=Import 3D Model (.obj, .fbx)".to_string());
-            args.push("--file-filter=3D Models (*.obj, *.fbx) | *.obj *.fbx *.OBJ *.FBX".to_string());
+            args.push(
+                "--file-filter=3D Models (*.obj, *.fbx) | *.obj *.fbx *.OBJ *.FBX".to_string(),
+            );
             args.push("--file-filter=All files | *".to_string());
         }
         DialogKind::Open3dSlop => {
             args.push("--title=Open 3D Texture Paint Project (.3dslop)".to_string());
-            args.push("--file-filter=3D sloppaint Project (*.3dslop) | *.3dslop *.3DSLOP".to_string());
+            args.push(
+                "--file-filter=3D sloppaint Project (*.3dslop) | *.3dslop *.3DSLOP".to_string(),
+            );
             args.push("--file-filter=All files | *".to_string());
         }
         DialogKind::Save3dSlop => {
@@ -207,7 +214,9 @@ fn zenity_args(kind: DialogKind, default_name: &str) -> Vec<String> {
             args.push("--confirm-overwrite".to_string());
             args.push("--title=Save 3D Texture Paint Project (.3dslop)".to_string());
             args.push(format!("--filename={default_name}"));
-            args.push("--file-filter=3D sloppaint Project (*.3dslop) | *.3dslop *.3DSLOP".to_string());
+            args.push(
+                "--file-filter=3D sloppaint Project (*.3dslop) | *.3dslop *.3DSLOP".to_string(),
+            );
         }
         DialogKind::SaveGif => {
             args.push("--save".to_string());
@@ -465,6 +474,9 @@ mod tests {
         assert!(z_zip.iter().any(|a| a.contains("*.zip")));
 
         let z_3d = zenity_args(DialogKind::OpenModel3d, "");
-        assert!(z_3d.iter().any(|a| a.contains("*.obj") && a.contains("*.fbx")));
+        assert!(
+            z_3d.iter()
+                .any(|a| a.contains("*.obj") && a.contains("*.fbx"))
+        );
     }
 }

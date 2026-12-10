@@ -131,11 +131,7 @@ impl CanvasTile {
     /// # Errors
     ///
     /// Returns [`TileError`] if either coordinate is `>= TILE_SIZE`.
-    pub fn get_medium(
-        &self,
-        local_x: u32,
-        local_y: u32,
-    ) -> Result<SurfaceMedium, TileError> {
+    pub fn get_medium(&self, local_x: u32, local_y: u32) -> Result<SurfaceMedium, TileError> {
         let index = self.index(local_x, local_y)?;
         Ok(self.medium[index])
     }
@@ -383,6 +379,46 @@ mod tests {
             grid.get_tile(TileCoord { x: 1, y: 0 }).unwrap().version(),
             1
         );
+    }
+
+    #[test]
+    fn bulk_accessors_mark_dirty_and_bump_version_for_gpu_resync() {
+        let mut grid = TileGrid::new();
+        let coord = TileCoord { x: 0, y: 0 };
+        grid.get_or_create_tile(coord);
+        grid.clear_dirty_flags();
+        let v0 = grid.get_tile(coord).unwrap().version();
+        assert!(!grid.get_tile(coord).unwrap().is_dirty());
+
+        // Undo/redo restores tiles through the bulk accessors; they must mark the
+        // tile dirty and bump the version so the GPU tile cache re-uploads it.
+        {
+            let tile = grid.get_or_create_tile(coord);
+            tile.pixels_mut()[0] = [1.0, 0.0, 0.0, 1.0];
+        }
+        let tile = grid.get_tile(coord).unwrap();
+        assert!(
+            tile.is_dirty(),
+            "pixels_mut must dirty the tile for GPU re-upload"
+        );
+        assert_eq!(tile.version(), v0 + 1);
+        grid.clear_dirty_flags();
+
+        {
+            let tile = grid.get_or_create_tile(coord);
+            tile.medium_mut()[0] = SurfaceMedium {
+                wetness: 1.0,
+                impasto: 0.0,
+                pigment_load: 0.0,
+                _pad: 0.0,
+            };
+        }
+        let tile = grid.get_tile(coord).unwrap();
+        assert!(
+            tile.is_dirty(),
+            "medium_mut must dirty the tile for GPU re-upload"
+        );
+        assert_eq!(tile.version(), v0 + 2);
     }
 
     #[test]

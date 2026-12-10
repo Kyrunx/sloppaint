@@ -47,8 +47,18 @@ impl Default for OnionSkinConfig {
             enabled: false,
             prev_frames: 2,
             next_frames: 2,
-            prev_tint: LinearRgba { r: 0.12, g: 0.55, b: 1.0, a: 1.0 },
-            next_tint: LinearRgba { r: 1.0, g: 0.25, b: 0.65, a: 1.0 },
+            prev_tint: LinearRgba {
+                r: 0.12,
+                g: 0.55,
+                b: 1.0,
+                a: 1.0,
+            },
+            next_tint: LinearRgba {
+                r: 1.0,
+                g: 0.25,
+                b: 0.65,
+                a: 1.0,
+            },
             base_opacity: 0.45,
             falloff_exponent: 1.35,
             tint_strength: 0.85,
@@ -99,9 +109,9 @@ pub fn compute_onion_slices(timeline: &Timeline, current_frame: u32) -> Vec<Onio
         let step_rank = (rev_idx + 1) as f32;
         let denom = (past_count as f32 + 1.0).max(2.0);
         let weight = (1.0 - step_rank / denom).clamp(0.05, 1.0);
-        let opacity =
-            (cfg.base_opacity.clamp(0.0, 1.0) * weight.powf(cfg.falloff_exponent.max(0.25)))
-                .clamp(0.01, 1.0);
+        let opacity = (cfg.base_opacity.clamp(0.0, 1.0)
+            * weight.powf(cfg.falloff_exponent.max(0.25)))
+        .clamp(0.01, 1.0);
         let layer_ids = timeline.active_layer_ids_at(frame);
         if !layer_ids.is_empty() {
             slices.push(OnionSlice {
@@ -129,9 +139,9 @@ pub fn compute_onion_slices(timeline: &Timeline, current_frame: u32) -> Vec<Onio
         let step_rank = (rev_idx + 1) as f32;
         let denom = (future_count as f32 + 1.0).max(2.0);
         let weight = (1.0 - step_rank / denom).clamp(0.05, 1.0);
-        let opacity =
-            (cfg.base_opacity.clamp(0.0, 1.0) * weight.powf(cfg.falloff_exponent.max(0.25)))
-                .clamp(0.01, 1.0);
+        let opacity = (cfg.base_opacity.clamp(0.0, 1.0)
+            * weight.powf(cfg.falloff_exponent.max(0.25)))
+        .clamp(0.01, 1.0);
         let layer_ids = timeline.active_layer_ids_at(frame);
         if !layer_ids.is_empty() {
             slices.push(OnionSlice {
@@ -333,7 +343,8 @@ fn composite_filtered_stack<F>(
                             let clip_buf = render_layer_buffer(clipped, width, height, is_visible);
                             for (dst, &src) in layer_buf.iter_mut().zip(clip_buf.iter()) {
                                 let masked = [src[0], src[1], src[2], src[3] * dst[3]];
-                                *dst = blend_pixel(*dst, masked, clipped.blend_mode, clipped.opacity);
+                                *dst =
+                                    blend_pixel(*dst, masked, clipped.blend_mode, clipped.opacity);
                             }
                         }
                     }
@@ -347,12 +358,7 @@ fn composite_filtered_stack<F>(
     }
 }
 
-fn render_layer_buffer<F>(
-    layer: &Layer,
-    width: u32,
-    height: u32,
-    is_visible: &F,
-) -> Vec<[f32; 4]>
+fn render_layer_buffer<F>(layer: &Layer, width: u32, height: u32, is_visible: &F) -> Vec<[f32; 4]>
 where
     F: Fn(LayerId, bool) -> bool,
 {

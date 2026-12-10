@@ -11,7 +11,9 @@ use paint_core::{TILE_SIZE, TileCoord, TileGrid};
 use paint_pigment::LinearRgba;
 
 use crate::onion_skin::OnionStepMode;
-use crate::timeline::{AnimCel, AnimError, AnimTrack, AudioCueMarker, FrameTag, PlaybackLoopMode, Timeline};
+use crate::timeline::{
+    AnimCel, AnimError, AnimTrack, AudioCueMarker, FrameTag, PlaybackLoopMode, Timeline,
+};
 
 const PROJECT_MAGIC: &[u8; 8] = b"SLOP0001";
 
@@ -144,7 +146,9 @@ pub fn decode_slop_project(bytes: &[u8]) -> Result<SlopProject, AnimError> {
     let mut r = Reader::new(bytes);
     let magic = r.read_bytes(8)?;
     if magic != PROJECT_MAGIC {
-        return Err(AnimError::InvalidConfig("invalid .slop project header magic"));
+        return Err(AnimError::InvalidConfig(
+            "invalid .slop project header magic",
+        ));
     }
 
     let width = r.read_u32()?;
@@ -326,7 +330,11 @@ fn encode_layer(w: &mut Vec<u8>, layer: &Layer) -> Result<(), AnimError> {
     Ok(())
 }
 
-pub(crate) fn decode_document(r: &mut Reader<'_>, width: u32, height: u32) -> Result<Document, AnimError> {
+pub(crate) fn decode_document(
+    r: &mut Reader<'_>,
+    width: u32,
+    height: u32,
+) -> Result<Document, AnimError> {
     let mut doc = Document::new(width.max(1), height.max(1))
         .map_err(|_| AnimError::InvalidConfig("invalid frame document dimensions"))?;
     doc.layers.clear();
@@ -409,7 +417,10 @@ fn decode_layer(r: &mut Reader<'_>) -> Result<Layer, AnimError> {
 
 fn encode_correction(w: &mut Vec<u8>, corr: &ValueCorrection) {
     match corr {
-        ValueCorrection::BrightnessContrast { brightness, contrast } => {
+        ValueCorrection::BrightnessContrast {
+            brightness,
+            contrast,
+        } => {
             w.push(0);
             write_f32(w, *brightness);
             write_f32(w, *contrast);
@@ -589,11 +600,16 @@ impl<'a> Reader<'a> {
         Self { data, pos: 0 }
     }
     pub(crate) fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], AnimError> {
-        let end = self.pos.checked_add(n).ok_or(AnimError::Overflow("project offset"))?;
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or(AnimError::Overflow("project offset"))?;
         let slice = self
             .data
             .get(self.pos..end)
-            .ok_or(AnimError::InvalidConfig("unexpected EOF reading .slop project"))?;
+            .ok_or(AnimError::InvalidConfig(
+                "unexpected EOF reading .slop project",
+            ))?;
         self.pos = end;
         Ok(slice)
     }
@@ -610,7 +626,9 @@ impl<'a> Reader<'a> {
     }
     pub(crate) fn read_u64(&mut self) -> Result<u64, AnimError> {
         let b = self.read_bytes(8)?;
-        Ok(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
     }
     pub(crate) fn read_f32(&mut self) -> Result<f32, AnimError> {
         let b = self.read_bytes(4)?;

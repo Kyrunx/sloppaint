@@ -221,11 +221,24 @@ impl Skeleton3D {
         if rest_upper_dir.length_squared() > 1e-6 && desired_upper_local.length_squared() > 1e-6 {
             let bind_q = Quat::from_euler(
                 EulerRot::YXZ,
-                self.joints[root_idx].local_bind.rotation_euler_deg.y.to_radians(),
-                self.joints[root_idx].local_bind.rotation_euler_deg.x.to_radians(),
-                self.joints[root_idx].local_bind.rotation_euler_deg.z.to_radians(),
+                self.joints[root_idx]
+                    .local_bind
+                    .rotation_euler_deg
+                    .y
+                    .to_radians(),
+                self.joints[root_idx]
+                    .local_bind
+                    .rotation_euler_deg
+                    .x
+                    .to_radians(),
+                self.joints[root_idx]
+                    .local_bind
+                    .rotation_euler_deg
+                    .z
+                    .to_radians(),
             );
-            let q_root = Quat::from_rotation_arc(rest_upper_dir, desired_upper_local) * bind_q.inverse();
+            let q_root =
+                Quat::from_rotation_arc(rest_upper_dir, desired_upper_local) * bind_q.inverse();
             let (y, x, z) = q_root.to_euler(EulerRot::YXZ);
             self.joints[root_idx].pose_euler_deg =
                 Vec3::new(x.to_degrees(), y.to_degrees(), z.to_degrees());
@@ -233,7 +246,10 @@ impl Skeleton3D {
 
         let updated_world = self.compute_world_matrices();
         let root_world_q = Quat::from_mat4(&updated_world[root_idx]);
-        let rest_lower_dir = self.joints[end_idx].local_bind.translation.normalize_or_zero();
+        let rest_lower_dir = self.joints[end_idx]
+            .local_bind
+            .translation
+            .normalize_or_zero();
         let desired_lower_local = (root_world_q.inverse() * lower_dir).normalize_or_zero();
         if rest_lower_dir.length_squared() > 1e-6 && desired_lower_local.length_squared() > 1e-6 {
             let q_mid = Quat::from_rotation_arc(rest_lower_dir, desired_lower_local);
@@ -291,7 +307,9 @@ impl Mesh3D {
                 continue;
             }
             let start = part.first_index as usize;
-            let end = start.saturating_add(part.index_count as usize).min(self.indices.len());
+            let end = start
+                .saturating_add(part.index_count as usize)
+                .min(self.indices.len());
             if start < end {
                 out.extend_from_slice(&self.indices[start..end]);
             }
@@ -343,9 +361,8 @@ impl Mesh3D {
         (0..count)
             .map(|i| {
                 let bp = Vec3::from_array(shaped_pos[i]);
-                let bn = Vec3::from_array(
-                    self.bind_normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]),
-                );
+                let bn =
+                    Vec3::from_array(self.bind_normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]));
                 let sw = self.skin_weights[i];
                 let mut pos = Vec3::ZERO;
                 let mut norm = Vec3::ZERO;
@@ -404,9 +421,7 @@ impl Mesh3D {
         }
         let has_authored = self.uvs.len() == n
             && self.uvs.iter().any(|uv| {
-                uv[0].is_finite()
-                    && uv[1].is_finite()
-                    && (uv[0].abs() > 1e-4 || uv[1].abs() > 1e-4)
+                uv[0].is_finite() && uv[1].is_finite() && (uv[0].abs() > 1e-4 || uv[1].abs() > 1e-4)
             });
         let (min_p, max_p) = self.bounding_box();
         let ext = (max_p - min_p).max(Vec3::splat(1e-4));
@@ -435,9 +450,7 @@ impl Mesh3D {
     /// 6-panel box-projection UV for vertex `i`, packed into a non-overlapping 3x2 atlas.
     fn box_project_uv(&self, i: usize, min_p: Vec3, ext: Vec3) -> [f32; 2] {
         let p = (Vec3::from_array(self.bind_positions[i]) - min_p) / ext;
-        let nm = Vec3::from_array(
-            self.bind_normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]),
-        );
+        let nm = Vec3::from_array(self.bind_normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]));
         let ax = nm.x.abs();
         let ay = nm.y.abs();
         let az = nm.z.abs();
@@ -445,7 +458,12 @@ impl Mesh3D {
         let (cell_u, cell_v, u_loc, v_loc) = if az >= ax && az >= ay {
             (if nm.z >= 0.0 { 0.0 } else { 1.0 }, 0.0, p.x, p.y)
         } else if ax >= ay {
-            (if nm.x >= 0.0 { 2.0 } else { 0.0 }, if nm.x >= 0.0 { 0.0 } else { 1.0 }, p.z, p.y)
+            (
+                if nm.x >= 0.0 { 2.0 } else { 0.0 },
+                if nm.x >= 0.0 { 0.0 } else { 1.0 },
+                p.z,
+                p.y,
+            )
         } else {
             (if nm.y >= 0.0 { 1.0 } else { 2.0 }, 1.0, p.x, p.z)
         };
@@ -484,7 +502,8 @@ impl Mesh3D {
 
         for tri in active.as_chunks::<3>().0.iter() {
             let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-            let (Some(v0), Some(v1), Some(v2)) = (verts.get(i0), verts.get(i1), verts.get(i2)) else {
+            let (Some(v0), Some(v1), Some(v2)) = (verts.get(i0), verts.get(i1), verts.get(i2))
+            else {
                 continue;
             };
             adj[i0].push(i1);
@@ -692,9 +711,15 @@ pub fn raycast_vertices_to_uv(
 
     let mut best: Option<MeshHit3D> = None;
     for (tri_idx, tri) in indices.as_chunks::<3>().0.iter().enumerate() {
-        let Some(v0) = verts.get(tri[0] as usize) else { continue };
-        let Some(v1) = verts.get(tri[1] as usize) else { continue };
-        let Some(v2) = verts.get(tri[2] as usize) else { continue };
+        let Some(v0) = verts.get(tri[0] as usize) else {
+            continue;
+        };
+        let Some(v1) = verts.get(tri[1] as usize) else {
+            continue;
+        };
+        let Some(v2) = verts.get(tri[2] as usize) else {
+            continue;
+        };
 
         let p0 = Vec3::from_array(v0.position);
         let p1 = Vec3::from_array(v1.position);
@@ -734,7 +759,7 @@ pub fn raycast_vertices_to_uv(
             let n = (Vec3::from_array(v0.normal) * w0
                 + Vec3::from_array(v1.normal) * w1
                 + Vec3::from_array(v2.normal) * w2)
-            .normalize_or_zero();
+                .normalize_or_zero();
             best = Some(MeshHit3D {
                 distance_t: t,
                 world_pos: origin + dir * t,
@@ -769,7 +794,8 @@ pub fn render_mesh_to_rgba(
     let l = Vec3::from_array(camera.light_dir).normalize_or(Vec3::Y);
     let ao_strength = camera.ao_strength.clamp(0.0, 1.0);
     let base = mesh.material_color;
-    let has_tex = tex_w > 0 && tex_h > 0 && tex_rgba8.len() == (tex_w as usize * tex_h as usize * 4);
+    let has_tex =
+        tex_w > 0 && tex_h > 0 && tex_rgba8.len() == (tex_w as usize * tex_h as usize * 4);
 
     let proj_pts: Vec<(glam::Vec4, Vec3, [f32; 2], f32)> = verts
         .iter()
@@ -780,9 +806,15 @@ pub fn render_mesh_to_rgba(
         .collect();
 
     for tri in active_indices.as_chunks::<3>().0 {
-        let Some(&(c0, n0, uv0, ao0)) = proj_pts.get(tri[0] as usize) else { continue };
-        let Some(&(c1, n1, uv1, ao1)) = proj_pts.get(tri[1] as usize) else { continue };
-        let Some(&(c2, n2, uv2, ao2)) = proj_pts.get(tri[2] as usize) else { continue };
+        let Some(&(c0, n0, uv0, ao0)) = proj_pts.get(tri[0] as usize) else {
+            continue;
+        };
+        let Some(&(c1, n1, uv1, ao1)) = proj_pts.get(tri[1] as usize) else {
+            continue;
+        };
+        let Some(&(c2, n2, uv2, ao2)) = proj_pts.get(tri[2] as usize) else {
+            continue;
+        };
         if c0.w <= 1e-4 || c1.w <= 1e-4 || c2.w <= 1e-4 {
             continue;
         }
@@ -790,26 +822,56 @@ pub fn render_mesh_to_rgba(
         let inv_w1 = 1.0 / c1.w;
         let inv_w2 = 1.0 / c2.w;
 
-        let s0 = [((c0.x * inv_w0 + 1.0) * 0.5) * w as f32, ((1.0 - c0.y * inv_w0) * 0.5) * h as f32, c0.z * inv_w0];
-        let s1 = [((c1.x * inv_w1 + 1.0) * 0.5) * w as f32, ((1.0 - c1.y * inv_w1) * 0.5) * h as f32, c1.z * inv_w1];
-        let s2 = [((c2.x * inv_w2 + 1.0) * 0.5) * w as f32, ((1.0 - c2.y * inv_w2) * 0.5) * h as f32, c2.z * inv_w2];
+        let s0 = [
+            ((c0.x * inv_w0 + 1.0) * 0.5) * w as f32,
+            ((1.0 - c0.y * inv_w0) * 0.5) * h as f32,
+            c0.z * inv_w0,
+        ];
+        let s1 = [
+            ((c1.x * inv_w1 + 1.0) * 0.5) * w as f32,
+            ((1.0 - c1.y * inv_w1) * 0.5) * h as f32,
+            c1.z * inv_w1,
+        ];
+        let s2 = [
+            ((c2.x * inv_w2 + 1.0) * 0.5) * w as f32,
+            ((1.0 - c2.y * inv_w2) * 0.5) * h as f32,
+            c2.z * inv_w2,
+        ];
 
         let area = (s1[0] - s0[0]) * (s2[1] - s0[1]) - (s1[1] - s0[1]) * (s2[0] - s0[0]);
         if area.abs() < 1e-4 {
             continue;
         }
-        let min_x = s0[0].min(s1[0]).min(s2[0]).floor().clamp(0.0, (w - 1) as f32) as usize;
-        let max_x = s0[0].max(s1[0]).max(s2[0]).ceil().clamp(0.0, (w - 1) as f32) as usize;
-        let min_y = s0[1].min(s1[1]).min(s2[1]).floor().clamp(0.0, (h - 1) as f32) as usize;
-        let max_y = s0[1].max(s1[1]).max(s2[1]).ceil().clamp(0.0, (h - 1) as f32) as usize;
+        let min_x = s0[0]
+            .min(s1[0])
+            .min(s2[0])
+            .floor()
+            .clamp(0.0, (w - 1) as f32) as usize;
+        let max_x = s0[0]
+            .max(s1[0])
+            .max(s2[0])
+            .ceil()
+            .clamp(0.0, (w - 1) as f32) as usize;
+        let min_y = s0[1]
+            .min(s1[1])
+            .min(s2[1])
+            .floor()
+            .clamp(0.0, (h - 1) as f32) as usize;
+        let max_y = s0[1]
+            .max(s1[1])
+            .max(s2[1])
+            .ceil()
+            .clamp(0.0, (h - 1) as f32) as usize;
         let inv_area = 1.0 / area;
 
         for py in min_y..=max_y {
             let cy = py as f32 + 0.5;
             for px in min_x..=max_x {
                 let cx = px as f32 + 0.5;
-                let e0 = ((s2[0] - s1[0]) * (cy - s1[1]) - (s2[1] - s1[1]) * (cx - s1[0])) * inv_area;
-                let e1 = ((s0[0] - s2[0]) * (cy - s2[1]) - (s0[1] - s2[1]) * (cx - s2[0])) * inv_area;
+                let e0 =
+                    ((s2[0] - s1[0]) * (cy - s1[1]) - (s2[1] - s1[1]) * (cx - s1[0])) * inv_area;
+                let e1 =
+                    ((s0[0] - s2[0]) * (cy - s2[1]) - (s0[1] - s2[1]) * (cx - s2[0])) * inv_area;
                 let e2 = 1.0 - e0 - e1;
                 if e0 < -1e-4 || e1 < -1e-4 || e2 < -1e-4 {
                     continue;
@@ -886,7 +948,9 @@ pub fn render_turntable_frames(
         let mut cam = *base_camera;
         let deg = base_camera.yaw_deg + (i as f32 / count as f32) * 360.0;
         cam.yaw_deg = ((deg + 180.0).rem_euclid(360.0)) - 180.0;
-        frames.push(render_mesh_to_rgba(mesh, &cam, tex_rgba8, tex_w, tex_h, width, height));
+        frames.push(render_mesh_to_rgba(
+            mesh, &cam, tex_rgba8, tex_w, tex_h, width, height,
+        ));
     }
     frames
 }
@@ -1055,8 +1119,14 @@ impl MannequinBuilder {
                 self.uvs.push(uv);
                 self.skin.push(sw);
             }
-            self.indices
-                .extend_from_slice(&[vbase, vbase + 1, vbase + 2, vbase, vbase + 2, vbase + 3]);
+            self.indices.extend_from_slice(&[
+                vbase,
+                vbase + 1,
+                vbase + 2,
+                vbase,
+                vbase + 2,
+                vbase + 3,
+            ]);
         }
     }
 }
@@ -1235,31 +1305,91 @@ pub fn builtin_mannequin() -> Mesh3D {
     };
 
     track("Torso & Pelvis", &|b| {
-        b.append_box(bind[0].transform_point3(Vec3::new(0.0, 0.05, 0.0)), Vec3::new(0.14, 0.09, 0.09), 0);
-        b.append_box(bind[1].transform_point3(Vec3::new(0.0, 0.11, 0.0)), Vec3::new(0.17, 0.17, 0.10), 1);
+        b.append_box(
+            bind[0].transform_point3(Vec3::new(0.0, 0.05, 0.0)),
+            Vec3::new(0.14, 0.09, 0.09),
+            0,
+        );
+        b.append_box(
+            bind[1].transform_point3(Vec3::new(0.0, 0.11, 0.0)),
+            Vec3::new(0.17, 0.17, 0.10),
+            1,
+        );
     });
     track("Head", &|b| {
-        b.append_box(bind[2].transform_point3(Vec3::new(0.0, 0.14, 0.0)), Vec3::new(0.095, 0.115, 0.105), 2);
+        b.append_box(
+            bind[2].transform_point3(Vec3::new(0.0, 0.14, 0.0)),
+            Vec3::new(0.095, 0.115, 0.105),
+            2,
+        );
     });
     track("Left Arm", &|b| {
-        b.append_box(bind[3].transform_point3(Vec3::new(0.0, -0.14, 0.0)), Vec3::new(0.045, 0.135, 0.045), 3);
-        b.append_box(bind[4].transform_point3(Vec3::new(0.0, -0.13, 0.0)), Vec3::new(0.038, 0.125, 0.038), 4);
-        b.append_box(bind[5].transform_point3(Vec3::new(0.0, -0.05, 0.0)), Vec3::new(0.03, 0.05, 0.02), 5);
+        b.append_box(
+            bind[3].transform_point3(Vec3::new(0.0, -0.14, 0.0)),
+            Vec3::new(0.045, 0.135, 0.045),
+            3,
+        );
+        b.append_box(
+            bind[4].transform_point3(Vec3::new(0.0, -0.13, 0.0)),
+            Vec3::new(0.038, 0.125, 0.038),
+            4,
+        );
+        b.append_box(
+            bind[5].transform_point3(Vec3::new(0.0, -0.05, 0.0)),
+            Vec3::new(0.03, 0.05, 0.02),
+            5,
+        );
     });
     track("Right Arm", &|b| {
-        b.append_box(bind[6].transform_point3(Vec3::new(0.0, -0.14, 0.0)), Vec3::new(0.045, 0.135, 0.045), 6);
-        b.append_box(bind[7].transform_point3(Vec3::new(0.0, -0.13, 0.0)), Vec3::new(0.038, 0.125, 0.038), 7);
-        b.append_box(bind[8].transform_point3(Vec3::new(0.0, -0.05, 0.0)), Vec3::new(0.03, 0.05, 0.02), 8);
+        b.append_box(
+            bind[6].transform_point3(Vec3::new(0.0, -0.14, 0.0)),
+            Vec3::new(0.045, 0.135, 0.045),
+            6,
+        );
+        b.append_box(
+            bind[7].transform_point3(Vec3::new(0.0, -0.13, 0.0)),
+            Vec3::new(0.038, 0.125, 0.038),
+            7,
+        );
+        b.append_box(
+            bind[8].transform_point3(Vec3::new(0.0, -0.05, 0.0)),
+            Vec3::new(0.03, 0.05, 0.02),
+            8,
+        );
     });
     track("Left Leg", &|b| {
-        b.append_box(bind[9].transform_point3(Vec3::new(0.0, -0.21, 0.0)), Vec3::new(0.062, 0.20, 0.062), 9);
-        b.append_box(bind[10].transform_point3(Vec3::new(0.0, -0.21, 0.0)), Vec3::new(0.048, 0.20, 0.048), 10);
-        b.append_box(bind[11].transform_point3(Vec3::new(0.0, -0.04, 0.05)), Vec3::new(0.048, 0.035, 0.10), 11);
+        b.append_box(
+            bind[9].transform_point3(Vec3::new(0.0, -0.21, 0.0)),
+            Vec3::new(0.062, 0.20, 0.062),
+            9,
+        );
+        b.append_box(
+            bind[10].transform_point3(Vec3::new(0.0, -0.21, 0.0)),
+            Vec3::new(0.048, 0.20, 0.048),
+            10,
+        );
+        b.append_box(
+            bind[11].transform_point3(Vec3::new(0.0, -0.04, 0.05)),
+            Vec3::new(0.048, 0.035, 0.10),
+            11,
+        );
     });
     track("Right Leg", &|b| {
-        b.append_box(bind[12].transform_point3(Vec3::new(0.0, -0.21, 0.0)), Vec3::new(0.062, 0.20, 0.062), 12);
-        b.append_box(bind[13].transform_point3(Vec3::new(0.0, -0.21, 0.0)), Vec3::new(0.048, 0.20, 0.048), 13);
-        b.append_box(bind[14].transform_point3(Vec3::new(0.0, -0.04, 0.05)), Vec3::new(0.048, 0.035, 0.10), 14);
+        b.append_box(
+            bind[12].transform_point3(Vec3::new(0.0, -0.21, 0.0)),
+            Vec3::new(0.062, 0.20, 0.062),
+            12,
+        );
+        b.append_box(
+            bind[13].transform_point3(Vec3::new(0.0, -0.21, 0.0)),
+            Vec3::new(0.048, 0.20, 0.048),
+            13,
+        );
+        b.append_box(
+            bind[14].transform_point3(Vec3::new(0.0, -0.04, 0.05)),
+            Vec3::new(0.048, 0.035, 0.10),
+            14,
+        );
     });
 
     // Built-in hero-chest & broad-shoulders morph targets (vert indices 24..48 = torso box).
@@ -1269,7 +1399,12 @@ pub fn builtin_mannequin() -> Mesh3D {
         .enumerate()
         .skip(24)
         .take(24)
-        .map(|(i, p)| (i as u32, [p[0].signum() * 0.055, 0.02, p[2].signum() * 0.03]))
+        .map(|(i, p)| {
+            (
+                i as u32,
+                [p[0].signum() * 0.055, 0.02, p[2].signum() * 0.03],
+            )
+        })
         .collect();
 
     Mesh3D {
@@ -1309,7 +1444,10 @@ mod tests {
         let world = mesh.skeleton.compute_world_matrices();
         let hand_pos = world[8].transform_point3(Vec3::ZERO);
         let err = (hand_pos - tgt).length();
-        assert!(err < 0.12, "IK error too high: {err} (hand={hand_pos:?}, tgt={tgt:?})");
+        assert!(
+            err < 0.12,
+            "IK error too high: {err} (hand={hand_pos:?}, tgt={tgt:?})"
+        );
 
         let verts = mesh.posed_vertices();
         assert_eq!(verts.len(), mesh.bind_positions.len());
@@ -1381,9 +1519,10 @@ mod tests {
         assert!((hit.world_pos.y).abs() < 1e-3);
         assert!(hit.uv[0] > 0.0 && hit.uv[0] < 1.0);
         // Miss corner outside quad cleanly.
-        assert!(mesh
-            .raycast_screen_to_uv([5.0, 5.0], [800.0, 600.0], &cam)
-            .is_none());
+        assert!(
+            mesh.raycast_screen_to_uv([5.0, 5.0], [800.0, 600.0], &cam)
+                .is_none()
+        );
 
         // Software turntable renderer outputs distinct valid RGBA8 frames.
         let tex = [240u8, 60, 40, 255].repeat(16 * 16);
@@ -1413,10 +1552,17 @@ mod tests {
 
         man.compute_ambient_occlusion(12);
         assert_eq!(man.vertex_ao.len(), man.bind_positions.len());
-        assert!(man.vertex_ao.iter().all(|&v| v.is_finite() && (0.0..=1.0).contains(&v)));
+        assert!(
+            man.vertex_ao
+                .iter()
+                .all(|&v| v.is_finite() && (0.0..=1.0).contains(&v))
+        );
         // Enclosed crevice joints must darken below unoccluded crown (1.0).
         let min_ao = man.vertex_ao.iter().copied().fold(1.0f32, f32::min);
-        assert!(min_ao < 0.99, "expected crevice darkening in mannequin AO, got min={min_ao}");
+        assert!(
+            min_ao < 0.99,
+            "expected crevice darkening in mannequin AO, got min={min_ao}"
+        );
     }
 
     #[test]
@@ -1451,8 +1597,14 @@ mod tests {
         // non-origin values.
         for i in [0usize, 1, 3] {
             let uv = mesh.uvs[i];
-            assert!(uv[0].is_finite() && uv[1].is_finite(), "vert {i} non-finite");
-            assert!(uv[0] >= 0.0 && uv[0] <= 1.0 && uv[1] >= 0.0 && uv[1] <= 1.0, "vert {i} out of range");
+            assert!(
+                uv[0].is_finite() && uv[1].is_finite(),
+                "vert {i} non-finite"
+            );
+            assert!(
+                uv[0] >= 0.0 && uv[0] <= 1.0 && uv[1] >= 0.0 && uv[1] <= 1.0,
+                "vert {i} out of range"
+            );
             assert!(
                 uv[0].abs() > 1e-4 || uv[1].abs() > 1e-4,
                 "vert {i} still degenerate: {uv:?}"

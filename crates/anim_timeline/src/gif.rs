@@ -15,14 +15,20 @@ pub fn encode_animated_gif(
     delay_cs: u16,
 ) -> Result<Vec<u8>, AnimError> {
     if frames_rgba8.is_empty() {
-        return Err(AnimError::InvalidConfig("no frames provided for GIF export"));
+        return Err(AnimError::InvalidConfig(
+            "no frames provided for GIF export",
+        ));
     }
-    let w_u16 = u16::try_from(width.max(1)).map_err(|_| AnimError::Overflow("GIF width > 65535"))?;
-    let h_u16 = u16::try_from(height.max(1)).map_err(|_| AnimError::Overflow("GIF height > 65535"))?;
+    let w_u16 =
+        u16::try_from(width.max(1)).map_err(|_| AnimError::Overflow("GIF width > 65535"))?;
+    let h_u16 =
+        u16::try_from(height.max(1)).map_err(|_| AnimError::Overflow("GIF height > 65535"))?;
     let expected = (width as usize) * (height as usize) * 4;
     for f in frames_rgba8 {
         if f.len() != expected {
-            return Err(AnimError::InvalidConfig("frame buffer size mismatch for GIF export"));
+            return Err(AnimError::InvalidConfig(
+                "frame buffer size mismatch for GIF export",
+            ));
         }
     }
 
@@ -43,8 +49,8 @@ pub fn encode_animated_gif(
 
     // NETSCAPE2.0 application extension for infinite looping.
     out.extend_from_slice(&[
-        0x21, 0xFF, 0x0B, b'N', b'E', b'T', b'S', b'C', b'A', b'P', b'E', b'2', b'.', b'0',
-        0x03, 0x01, 0x00, 0x00, 0x00,
+        0x21, 0xFF, 0x0B, b'N', b'E', b'T', b'S', b'C', b'A', b'P', b'E', b'2', b'.', b'0', 0x03,
+        0x01, 0x00, 0x00, 0x00,
     ]);
 
     let delay = delay_cs.max(2);
@@ -131,7 +137,8 @@ fn build_median_cut_palette_and_lut(frames: &[Vec<u8>]) -> (Vec<[u8; 3]>, Vec<u8
             .enumerate()
             .filter(|(_, b)| b.len() > 1)
             .max_by_key(|(_, b)| {
-                let (mut r0, mut r1, mut g0, mut g1, mut b0, mut b1) = (255u8, 0u8, 255u8, 0u8, 255u8, 0u8);
+                let (mut r0, mut r1, mut g0, mut g1, mut b0, mut b1) =
+                    (255u8, 0u8, 255u8, 0u8, 255u8, 0u8);
                 for &(c, _) in *b {
                     r0 = r0.min(c[0]);
                     r1 = r1.max(c[0]);
@@ -226,15 +233,16 @@ fn lzw_encode_8bit(indices: &[u8]) -> Vec<u8> {
     let mut bit_buf: u32 = 0;
     let mut bit_cnt: u8 = 0;
 
-    let write_bits = |out: &mut Vec<u8>, bit_buf: &mut u32, bit_cnt: &mut u8, code: u16, width: u8| {
-        *bit_buf |= u32::from(code) << *bit_cnt;
-        *bit_cnt += width;
-        while *bit_cnt >= 8 {
-            out.push((*bit_buf & 0xFF) as u8);
-            *bit_buf >>= 8;
-            *bit_cnt -= 8;
-        }
-    };
+    let write_bits =
+        |out: &mut Vec<u8>, bit_buf: &mut u32, bit_cnt: &mut u8, code: u16, width: u8| {
+            *bit_buf |= u32::from(code) << *bit_cnt;
+            *bit_cnt += width;
+            while *bit_cnt >= 8 {
+                out.push((*bit_buf & 0xFF) as u8);
+                *bit_buf >>= 8;
+                *bit_cnt -= 8;
+            }
+        };
 
     let mut code_size: u8 = 9;
     let mut next_code: u16 = 258;

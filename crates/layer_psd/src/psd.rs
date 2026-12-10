@@ -164,12 +164,12 @@ pub fn import_psd(bytes: &[u8]) -> Result<Document, PsdError> {
     // Layer and Mask info
     let layer_mask_len = read_u32(&mut cur)?;
     if (layer_mask_len as usize) > bytes.len() {
-        return Err(PsdError::Malformed("PSD layer mask length exceeds file size"));
+        return Err(PsdError::Malformed(
+            "PSD layer mask length exceeds file size",
+        ));
     }
-    let mut doc = Document::new(width, height).map_err(|_| PsdError::InvalidDimensions {
-        width,
-        height,
-    })?;
+    let mut doc =
+        Document::new(width, height).map_err(|_| PsdError::InvalidDimensions { width, height })?;
 
     if layer_mask_len > 0 {
         let mut lm_buf = vec![0u8; layer_mask_len as usize];
@@ -639,8 +639,7 @@ fn parse_extra_data(extra: &[u8]) -> Result<(String, Option<u32>), PsdError> {
         }
 
         if &key == b"luni" && block.len() >= 4 {
-            let char_count =
-                u32::from_be_bytes([block[0], block[1], block[2], block[3]]) as usize;
+            let char_count = u32::from_be_bytes([block[0], block[1], block[2], block[3]]) as usize;
             if 4 + char_count * 2 <= block.len() {
                 let units: Vec<u16> = (0..char_count)
                     .map(|i| u16::from_be_bytes([block[4 + i * 2], block[4 + i * 2 + 1]]))
@@ -648,9 +647,7 @@ fn parse_extra_data(extra: &[u8]) -> Result<(String, Option<u32>), PsdError> {
                 name = String::from_utf16_lossy(&units);
             }
         } else if &key == b"lsct" && block.len() >= 4 {
-            divider = Some(u32::from_be_bytes([
-                block[0], block[1], block[2], block[3],
-            ]));
+            divider = Some(u32::from_be_bytes([block[0], block[1], block[2], block[3]]));
         }
     }
 
@@ -692,7 +689,11 @@ fn populate_grid_from_planes(
                 continue;
             }
             let lin = LinearRgba::from_srgb_u8(planes[0][idx], planes[1][idx], planes[2][idx], a);
-            grid.set_pixel(left + x as i32, top + y as i32, [lin.r, lin.g, lin.b, lin.a]);
+            grid.set_pixel(
+                left + x as i32,
+                top + y as i32,
+                [lin.r, lin.g, lin.b, lin.a],
+            );
         }
     }
 }
@@ -736,7 +737,9 @@ fn decode_planar_image<R: Read>(
                 for r in 0..row_count {
                     let cnt = counts[c * row_count + r];
                     if cnt > max_packed_row {
-                        return Err(PsdError::Malformed("excessive PackBits scanline byte count"));
+                        return Err(PsdError::Malformed(
+                            "excessive PackBits scanline byte count",
+                        ));
                     }
                     let mut packed = vec![0u8; cnt];
                     reader.read_exact(&mut packed)?;
@@ -948,7 +951,10 @@ mod tests {
 
     #[test]
     fn malformed_psd_returns_typed_errors_without_panicking() {
-        assert!(matches!(import_psd(b"NOTP"), Err(PsdError::InvalidSignature)));
+        assert!(matches!(
+            import_psd(b"NOTP"),
+            Err(PsdError::InvalidSignature)
+        ));
         assert!(import_psd(b"8BPS\x00\x02").is_err());
 
         // Header claiming giant layer mask length larger than file size must reject cleanly without OOM.

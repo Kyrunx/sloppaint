@@ -113,7 +113,9 @@ pub fn save_brush_library(
 }
 
 /// Loads saved brush presets from `path`.
-pub fn load_brush_library(path: &Path) -> Result<Vec<(ImportedBrush, Option<String>)>, BrushIoError> {
+pub fn load_brush_library(
+    path: &Path,
+) -> Result<Vec<(ImportedBrush, Option<String>)>, BrushIoError> {
     let bytes = std::fs::read(path)?;
     decode_brush_library(&bytes)
 }
@@ -290,7 +292,10 @@ impl Cursor<'_> {
             .pos
             .checked_add(n)
             .ok_or(BrushIoError::Overflow("cursor read"))?;
-        let slice = self.data.get(self.pos..end).ok_or(BrushIoError::InvalidHeader)?;
+        let slice = self
+            .data
+            .get(self.pos..end)
+            .ok_or(BrushIoError::InvalidHeader)?;
         self.pos = end;
         Ok(slice)
     }
@@ -356,8 +361,8 @@ mod tests {
             tip: Some(tip),
             texture: None,
         };
-        let encoded = encode_brush_library(&[(brush.clone(), Some("/packs/ink.brush".to_string()))])
-            .unwrap();
+        let encoded =
+            encode_brush_library(&[(brush.clone(), Some("/packs/ink.brush".to_string()))]).unwrap();
         let decoded = decode_brush_library(&encoded).unwrap();
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].0, brush);

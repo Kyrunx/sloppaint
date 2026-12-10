@@ -358,26 +358,44 @@ fn build_sprite_sheet_with_crops(
             let cell_h = prepared.iter().map(|p| p.crop_h).max().unwrap_or(1);
             let min_rows = n.div_ceil(cols).max(1);
             let rows = rows.map_or(min_rows, |r| r.max(min_rows));
-            let stride_x = cell_w.checked_add(pad).ok_or(AnimError::Overflow("sheet stride x"))?;
-            let stride_y = cell_h.checked_add(pad).ok_or(AnimError::Overflow("sheet stride y"))?;
+            let stride_x = cell_w
+                .checked_add(pad)
+                .ok_or(AnimError::Overflow("sheet stride x"))?;
+            let stride_y = cell_h
+                .checked_add(pad)
+                .ok_or(AnimError::Overflow("sheet stride y"))?;
             for idx in 0..prepared.len() {
                 let c = (idx as u32) % cols;
                 let r = (idx as u32) / cols;
                 let x = pad
-                    .checked_add(c.checked_mul(stride_x).ok_or(AnimError::Overflow("sheet cell x"))?)
+                    .checked_add(
+                        c.checked_mul(stride_x)
+                            .ok_or(AnimError::Overflow("sheet cell x"))?,
+                    )
                     .ok_or(AnimError::Overflow("sheet cell x"))?;
                 let y = pad
-                    .checked_add(r.checked_mul(stride_y).ok_or(AnimError::Overflow("sheet cell y"))?)
+                    .checked_add(
+                        r.checked_mul(stride_y)
+                            .ok_or(AnimError::Overflow("sheet cell y"))?,
+                    )
                     .ok_or(AnimError::Overflow("sheet cell y"))?;
                 placements.push((x, y));
             }
             let w = cols
                 .checked_mul(cell_w)
-                .and_then(|cw| (cols + 1).checked_mul(pad).and_then(|pw| cw.checked_add(pw)))
+                .and_then(|cw| {
+                    (cols + 1)
+                        .checked_mul(pad)
+                        .and_then(|pw| cw.checked_add(pw))
+                })
                 .ok_or(AnimError::Overflow("sprite sheet width"))?;
             let h = rows
                 .checked_mul(cell_h)
-                .and_then(|ch| (rows + 1).checked_mul(pad).and_then(|ph| ch.checked_add(ph)))
+                .and_then(|ch| {
+                    (rows + 1)
+                        .checked_mul(pad)
+                        .and_then(|ph| ch.checked_add(ph))
+                })
                 .ok_or(AnimError::Overflow("sprite sheet height"))?;
             (w.max(1), h.max(1))
         }
@@ -405,7 +423,10 @@ fn build_sprite_sheet_with_crops(
                 used_w = used_w.max(cur_x);
                 shelf_h = shelf_h.max(p.crop_h);
             }
-            (used_w.max(1), cur_y.saturating_add(shelf_h).saturating_add(pad))
+            (
+                used_w.max(1),
+                cur_y.saturating_add(shelf_h).saturating_add(pad),
+            )
         }
     };
 
@@ -510,7 +531,8 @@ pub fn build_per_layer_sprite_sheets(
 
     // Collect distinct raster layer slots keyed by `(layer.name, duplicate_rank)` in draw order.
     let mut ordered_keys: Vec<(String, usize)> = Vec::new();
-    let mut seen_keys: std::collections::HashSet<(String, usize)> = std::collections::HashSet::new();
+    let mut seen_keys: std::collections::HashSet<(String, usize)> =
+        std::collections::HashSet::new();
     for frame in start..=end {
         let doc = frame_docs.get(&frame).unwrap_or(fallback_doc);
         let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -813,7 +835,9 @@ pub fn export_layers_zip(
         &mut entries,
     )?;
     if entries.is_empty() {
-        return Err(AnimError::InvalidConfig("no exportable raster layers enabled"));
+        return Err(AnimError::InvalidConfig(
+            "no exportable raster layers enabled",
+        ));
     }
 
     let exported_names: Vec<String> = entries.iter().map(|(n, _)| n.clone()).collect();

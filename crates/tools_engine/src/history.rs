@@ -78,7 +78,9 @@ pub const DEFAULT_HISTORY_MAX_BYTES: usize = 512 * 1024 * 1024;
 
 fn single_tile_bytes() -> usize {
     let pixels = (paint_core::TILE_SIZE * paint_core::TILE_SIZE) as usize;
-    pixels * (std::mem::size_of::<[f32; 4]>() + std::mem::size_of::<paint_core::wet_paint::SurfaceMedium>())
+    pixels
+        * (std::mem::size_of::<[f32; 4]>()
+            + std::mem::size_of::<paint_core::wet_paint::SurfaceMedium>())
 }
 
 fn entry_bytes(entry: &HistoryEntry) -> usize {

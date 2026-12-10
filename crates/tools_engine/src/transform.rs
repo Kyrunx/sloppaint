@@ -459,9 +459,8 @@ impl FloatingTransform {
 
                 for py in cy0..cy1 {
                     let row = (py - oy) as usize * ts_u;
-                    let mut src_p = inv_origin
-                        + step_x * (cx0 as f32 + 0.5)
-                        + step_y * (py as f32 + 0.5);
+                    let mut src_p =
+                        inv_origin + step_x * (cx0 as f32 + 0.5) + step_y * (py as f32 + 0.5);
                     for px in cx0..cx1 {
                         let sampled = self.sample_src_bilinear(src_p);
                         src_p += step_x;
@@ -683,10 +682,19 @@ mod tests {
         ft.preview_into(&mut grid);
 
         let (c, lx_old, ly_old) = TileGrid::canvas_to_tile(15, 15);
-        assert_eq!(grid.get_tile(c).unwrap().get_pixel(lx_old, ly_old).unwrap()[3], 0.0);
+        assert_eq!(
+            grid.get_tile(c).unwrap().get_pixel(lx_old, ly_old).unwrap()[3],
+            0.0
+        );
 
         let (c2, lx_new, ly_new) = TileGrid::canvas_to_tile(45, 15);
-        assert!(grid.get_tile(c2).unwrap().get_pixel(lx_new, ly_new).unwrap()[0] > 0.8);
+        assert!(
+            grid.get_tile(c2)
+                .unwrap()
+                .get_pixel(lx_new, ly_new)
+                .unwrap()[0]
+                > 0.8
+        );
 
         let (entry, _) = ft.commit(&mut grid);
         assert_eq!(entry.label, "Transform");
@@ -714,6 +722,13 @@ mod tests {
         ft.params.translate = Vec2::new(20.0, 0.0);
         ft.preview_into(&mut paste_grid);
         let (pc, plx, ply) = TileGrid::canvas_to_tile(26, 6);
-        assert!(paste_grid.get_tile(pc).unwrap().get_pixel(plx, ply).unwrap()[2] > 0.8);
+        assert!(
+            paste_grid
+                .get_tile(pc)
+                .unwrap()
+                .get_pixel(plx, ply)
+                .unwrap()[2]
+                > 0.8
+        );
     }
 }

@@ -177,7 +177,8 @@ impl Document {
         correction: ValueCorrection,
     ) -> LayerId {
         let id = self.alloc_id();
-        self.layers.push(Layer::new_adjustment(id, name, correction));
+        self.layers
+            .push(Layer::new_adjustment(id, name, correction));
         id
     }
 
@@ -413,8 +414,7 @@ fn composite_stack(layers: &[Layer], width: u32, height: u32, target: &mut [[f32
                                         clipped.opacity,
                                     );
                                     // Clipping mask preserves base alpha.
-                                    layer_buf[idx] =
-                                        [blended[0], blended[1], blended[2], base_a];
+                                    layer_buf[idx] = [blended[0], blended[1], blended[2], base_a];
                                 }
                             }
                         }
@@ -422,12 +422,8 @@ fn composite_stack(layers: &[Layer], width: u32, height: u32, target: &mut [[f32
                 }
 
                 for idx in 0..pixel_count {
-                    target[idx] = blend_pixel(
-                        target[idx],
-                        layer_buf[idx],
-                        base.blend_mode,
-                        base.opacity,
-                    );
+                    target[idx] =
+                        blend_pixel(target[idx], layer_buf[idx], base.blend_mode, base.opacity);
                 }
             }
         }

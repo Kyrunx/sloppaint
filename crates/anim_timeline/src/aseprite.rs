@@ -269,7 +269,9 @@ pub fn import_aseprite(bytes: &[u8]) -> Result<ImportedAseprite, AnimError> {
                 .map_err(|_| AnimError::AsepriteParse("chunk size overflow".to_string()))?;
             let chunk_type = cur.read_u16()?;
             if chunk_size < 6 {
-                return Err(AnimError::AsepriteParse("invalid chunk size < 6".to_string()));
+                return Err(AnimError::AsepriteParse(
+                    "invalid chunk size < 6".to_string(),
+                ));
             }
             let payload_len = chunk_size - 6;
             if payload_len > frame_end.saturating_sub(cur.pos) {
@@ -320,7 +322,11 @@ pub fn import_aseprite(bytes: &[u8]) -> Result<ImportedAseprite, AnimError> {
                             }
                             color_idx = color_idx.saturating_add(usize::from(pc.read_u8()?));
                             let raw_cnt = pc.read_u8()?;
-                            let cnt = if raw_cnt == 0 { 256 } else { usize::from(raw_cnt) };
+                            let cnt = if raw_cnt == 0 {
+                                256
+                            } else {
+                                usize::from(raw_cnt)
+                            };
                             for _ in 0..cnt {
                                 if pc.remaining() < 3 {
                                     break;
@@ -344,7 +350,9 @@ pub fn import_aseprite(bytes: &[u8]) -> Result<ImportedAseprite, AnimError> {
                 }
                 CHUNK_LAYER => {
                     if layers_meta.len() >= MAX_LAYERS {
-                        return Err(AnimError::AsepriteParse("layer count exceeds safety limit".to_string()));
+                        return Err(AnimError::AsepriteParse(
+                            "layer count exceeds safety limit".to_string(),
+                        ));
                     }
                     let flags = pc.read_u16()?;
                     let layer_type = pc.read_u16()?;
@@ -661,7 +669,8 @@ fn resolve_cel_pixels(
                     return None;
                 }
                 cur_frame = next;
-                if let Some(target_cel) = frame_cels.get(cur_frame).and_then(|m| m.get(&layer_index))
+                if let Some(target_cel) =
+                    frame_cels.get(cur_frame).and_then(|m| m.get(&layer_index))
                 {
                     cur_opacity = cur_opacity.min(f32::from(target_cel.opacity) / 255.0);
                 }
@@ -847,7 +856,14 @@ mod tests {
         wrap_chunk(CHUNK_LAYER, &p)
     }
 
-    fn make_zlib_cel_chunk(layer_idx: u16, x: i16, y: i16, w: u16, h: u16, pixels: &[u8]) -> Vec<u8> {
+    fn make_zlib_cel_chunk(
+        layer_idx: u16,
+        x: i16,
+        y: i16,
+        w: u16,
+        h: u16,
+        pixels: &[u8],
+    ) -> Vec<u8> {
         let mut p = Vec::new();
         p.extend_from_slice(&layer_idx.to_le_bytes());
         p.extend_from_slice(&x.to_le_bytes());
@@ -978,7 +994,13 @@ mod tests {
         // Corrupt magic / truncated payloads return typed error without panicking.
         let mut bad = file.clone();
         bad[4] = 0x00;
-        assert!(matches!(import_aseprite(&bad), Err(AnimError::AsepriteParse(_))));
-        assert!(matches!(import_aseprite(b"short"), Err(AnimError::AsepriteParse(_))));
+        assert!(matches!(
+            import_aseprite(&bad),
+            Err(AnimError::AsepriteParse(_))
+        ));
+        assert!(matches!(
+            import_aseprite(b"short"),
+            Err(AnimError::AsepriteParse(_))
+        ));
     }
 }

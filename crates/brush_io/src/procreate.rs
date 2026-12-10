@@ -312,9 +312,7 @@ fn read_zip_entries(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, BrushIoError
     }
 
     // Prefer Central Directory via End-Of-Central-Directory (`PK\x05\x06`) so data descriptors work too.
-    if let Some(eocd_off) = bytes
-        .windows(4)
-        .rposition(|w| w == b"PK\x05\x06")
+    if let Some(eocd_off) = bytes.windows(4).rposition(|w| w == b"PK\x05\x06")
         && eocd_off + 22 <= bytes.len()
     {
         let cd_size = u32::from_le_bytes([
@@ -368,19 +366,24 @@ fn read_zip_entries(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, BrushIoError
                 if name.ends_with('/') {
                     continue;
                 }
-                if local_off + 30 > bytes.len() || &bytes[local_off..local_off + 4] != b"PK\x03\x04" {
+                if local_off + 30 > bytes.len() || &bytes[local_off..local_off + 4] != b"PK\x03\x04"
+                {
                     return Err(BrushIoError::MalformedProcreate(format!(
                         "invalid local header for ZIP entry {name}"
                     )));
                 }
-                let l_fname_len =
-                    usize::from(u16::from_le_bytes([bytes[local_off + 26], bytes[local_off + 27]]));
-                let l_extra_len =
-                    usize::from(u16::from_le_bytes([bytes[local_off + 28], bytes[local_off + 29]]));
+                let l_fname_len = usize::from(u16::from_le_bytes([
+                    bytes[local_off + 26],
+                    bytes[local_off + 27],
+                ]));
+                let l_extra_len = usize::from(u16::from_le_bytes([
+                    bytes[local_off + 28],
+                    bytes[local_off + 29],
+                ]));
                 let data_start = local_off + 30 + l_fname_len + l_extra_len;
-                let data_end = data_start.checked_add(comp_size).ok_or(BrushIoError::Overflow(
-                    "ZIP entry size",
-                ))?;
+                let data_end = data_start
+                    .checked_add(comp_size)
+                    .ok_or(BrushIoError::Overflow("ZIP entry size"))?;
                 if data_end > bytes.len() {
                     return Err(BrushIoError::MalformedProcreate(format!(
                         "ZIP entry {name} extends past EOF"
@@ -400,9 +403,12 @@ fn read_zip_entries(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, BrushIoError
     let mut pos = 0usize;
     while pos + 30 <= bytes.len() && &bytes[pos..pos + 4] == b"PK\x03\x04" {
         let method = u16::from_le_bytes([bytes[pos + 8], bytes[pos + 9]]);
-        let comp_size =
-            u32::from_le_bytes([bytes[pos + 18], bytes[pos + 19], bytes[pos + 20], bytes[pos + 21]])
-                as usize;
+        let comp_size = u32::from_le_bytes([
+            bytes[pos + 18],
+            bytes[pos + 19],
+            bytes[pos + 20],
+            bytes[pos + 21],
+        ]) as usize;
         let fname_len = usize::from(u16::from_le_bytes([bytes[pos + 26], bytes[pos + 27]]));
         let extra_len = usize::from(u16::from_le_bytes([bytes[pos + 28], bytes[pos + 29]]));
         let fname_start = pos + 30;
@@ -415,7 +421,8 @@ fn read_zip_entries(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, BrushIoError
                 "truncated ZIP local entry".to_string(),
             ));
         }
-        let name = String::from_utf8_lossy(&bytes[fname_start..fname_start + fname_len]).into_owned();
+        let name =
+            String::from_utf8_lossy(&bytes[fname_start..fname_start + fname_len]).into_owned();
         if !name.ends_with('/') {
             let payload = decompress_zip_entry(method, &bytes[data_start..data_end])?;
             out.push((name, payload));
@@ -474,7 +481,10 @@ impl ProcreateProps {
         match key {
             "name" | "brushName" => {
                 if self.name.is_none() {
-                    let s = val.as_str().map(str::trim).filter(|s| !s.is_empty() && *s != "$null");
+                    let s = val
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && *s != "$null");
                     self.name = s.map(str::to_string);
                 }
             }
@@ -638,7 +648,8 @@ fn extract_props_from_plist(
             // Check NSKeyedArchiver `$objects` array first, visiting `$top -> root` UID
             // before sweeping residual `$objects` so root brush name/settings take precedence.
             if let Some((_, PlistVal::Array(objs))) = pairs.iter().find(|(k, _)| k == "$objects") {
-                if let Some((_, PlistVal::Dict(top_pairs))) = pairs.iter().find(|(k, _)| k == "$top")
+                if let Some((_, PlistVal::Dict(top_pairs))) =
+                    pairs.iter().find(|(k, _)| k == "$top")
                 {
                     for (_, top_val) in top_pairs {
                         if let PlistVal::Uid(root_idx) = top_val
@@ -659,7 +670,10 @@ fn extract_props_from_plist(
                     _ => v,
                 };
                 props.ingest_key_val(k, resolved);
-                if matches!(resolved, PlistVal::Dict(_) | PlistVal::Array(_) | PlistVal::Uid(_)) {
+                if matches!(
+                    resolved,
+                    PlistVal::Dict(_) | PlistVal::Array(_) | PlistVal::Uid(_)
+                ) {
                     extract_props_from_plist(resolved, objects, props, depth + 1);
                 }
             }
@@ -679,19 +693,22 @@ fn parse_bplist(bytes: &[u8]) -> Result<PlistVal, BrushIoError> {
     let object_ref_size = usize::from(trailer[7]);
     let num_objects = u64::from_be_bytes(trailer[8..16].try_into().unwrap_or([0; 8])) as usize;
     let top_object = u64::from_be_bytes(trailer[16..24].try_into().unwrap_or([0; 8])) as usize;
-    let offset_table_off = u64::from_be_bytes(trailer[24..32].try_into().unwrap_or([0; 8])) as usize;
+    let offset_table_off =
+        u64::from_be_bytes(trailer[24..32].try_into().unwrap_or([0; 8])) as usize;
 
     let max_table_end = bytes.len().saturating_sub(32);
-    let table_bytes = num_objects
-        .checked_mul(offset_int_size)
-        .ok_or_else(|| BrushIoError::MalformedProcreate("bplist object table overflow".to_string()))?;
+    let table_bytes = num_objects.checked_mul(offset_int_size).ok_or_else(|| {
+        BrushIoError::MalformedProcreate("bplist object table overflow".to_string())
+    })?;
 
     if !(1..=8).contains(&offset_int_size)
         || !(1..=8).contains(&object_ref_size)
         || num_objects == 0
         || num_objects > 1_000_000
         || top_object >= num_objects
-        || offset_table_off.checked_add(table_bytes).is_none_or(|end| end > max_table_end)
+        || offset_table_off
+            .checked_add(table_bytes)
+            .is_none_or(|end| end > max_table_end)
     {
         return Err(BrushIoError::MalformedProcreate(
             "corrupt bplist00 trailer offsets".to_string(),
@@ -776,7 +793,9 @@ fn parse_bplist_object(
             let (len, hdr) = read_bplist_len(bytes, off, info)?;
             let start = off + hdr;
             if start + len > bytes.len() {
-                return Err(BrushIoError::MalformedProcreate("truncated bplist data".into()));
+                return Err(BrushIoError::MalformedProcreate(
+                    "truncated bplist data".into(),
+                ));
             }
             Ok(PlistVal::Null)
         }
@@ -785,7 +804,9 @@ fn parse_bplist_object(
             let slice = bytes
                 .get(off + hdr..off + hdr + len)
                 .ok_or_else(|| BrushIoError::MalformedProcreate("truncated bplist ASCII".into()))?;
-            Ok(PlistVal::String(String::from_utf8_lossy(slice).into_owned()))
+            Ok(PlistVal::String(
+                String::from_utf8_lossy(slice).into_owned(),
+            ))
         }
         0x6 | 0x7 => {
             let (char_len, hdr) = read_bplist_len(bytes, off, info)?;
@@ -793,7 +814,9 @@ fn parse_bplist_object(
                 let slice = bytes.get(off + hdr..off + hdr + char_len).ok_or_else(|| {
                     BrushIoError::MalformedProcreate("truncated bplist UTF-8".into())
                 })?;
-                return Ok(PlistVal::String(String::from_utf8_lossy(slice).into_owned()));
+                return Ok(PlistVal::String(
+                    String::from_utf8_lossy(slice).into_owned(),
+                ));
             }
             let byte_len = char_len * 2;
             let slice = bytes.get(off + hdr..off + hdr + byte_len).ok_or_else(|| {

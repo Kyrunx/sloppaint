@@ -3,15 +3,15 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-#[cfg(target_os = "android")]
-use std::sync::{mpsc, Mutex};
 use std::sync::OnceLock;
+#[cfg(target_os = "android")]
+use std::sync::{Mutex, mpsc};
 #[cfg(any(target_os = "android", test))]
 use winit::event::DeviceId;
 use winit::event::{Force, Touch, TouchPhase};
 
-use crate::native_dialog::DialogKind;
 use crate::AppError;
+use crate::native_dialog::DialogKind;
 
 static ANDROID_STORAGE_DIRS: OnceLock<(Option<PathBuf>, Option<PathBuf>)> = OnceLock::new();
 
@@ -171,24 +171,26 @@ pub extern "system" fn Java_com_sloppaint_app_SlopPaintActivity_nativeOnFileDial
     error_message: jni::objects::JString<'local>,
 ) {
     let parsed = unowned_env
-        .with_env(|env| -> jni::errors::Result<Option<(String, String, String)>> {
-            let lp = if local_path.is_null() {
-                String::new()
-            } else {
-                local_path.try_to_string(env)?
-            };
-            let uri = if content_uri.is_null() {
-                String::new()
-            } else {
-                content_uri.try_to_string(env)?
-            };
-            let err = if error_message.is_null() {
-                String::new()
-            } else {
-                error_message.try_to_string(env)?
-            };
-            Ok(Some((lp, uri, err)))
-        })
+        .with_env(
+            |env| -> jni::errors::Result<Option<(String, String, String)>> {
+                let lp = if local_path.is_null() {
+                    String::new()
+                } else {
+                    local_path.try_to_string(env)?
+                };
+                let uri = if content_uri.is_null() {
+                    String::new()
+                } else {
+                    content_uri.try_to_string(env)?
+                };
+                let err = if error_message.is_null() {
+                    String::new()
+                } else {
+                    error_message.try_to_string(env)?
+                };
+                Ok(Some((lp, uri, err)))
+            },
+        )
         .resolve::<jni::errors::LogErrorAndDefault>();
 
     let sender = {
@@ -286,14 +288,11 @@ pub fn sync_android_saved_file(path: &std::path::Path) -> Result<bool, String> {
                 if obj.is_null() {
                     return Ok(String::new());
                 }
-                env.cast_local::<jni::objects::JString>(obj)?.try_to_string(env)
+                env.cast_local::<jni::objects::JString>(obj)?
+                    .try_to_string(env)
             })
             .map_err(|e| format!("Failed flushing Android file: {e}"))?;
-        if err.is_empty() {
-            Ok(true)
-        } else {
-            Err(err)
-        }
+        if err.is_empty() { Ok(true) } else { Err(err) }
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -350,11 +349,7 @@ pub fn sync_android_anim_file(path: &std::path::Path, mime_type: &str) -> Result
                 env.cast_local::<jni::objects::JString>(obj)?.try_to_string(env)
             })
             .map_err(|e| format!("Failed copying animation export to Android folder: {e}"))?;
-        if err.is_empty() {
-            Ok(true)
-        } else {
-            Err(err)
-        }
+        if err.is_empty() { Ok(true) } else { Err(err) }
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -515,10 +510,8 @@ pub fn pinch_zoom_factor(
     curr_a: [f32; 2],
     curr_b: [f32; 2],
 ) -> (f32, [f32; 2]) {
-    let prev_dist =
-        ((prev_a[0] - prev_b[0]).powi(2) + (prev_a[1] - prev_b[1]).powi(2)).sqrt();
-    let curr_dist =
-        ((curr_a[0] - curr_b[0]).powi(2) + (curr_a[1] - curr_b[1]).powi(2)).sqrt();
+    let prev_dist = ((prev_a[0] - prev_b[0]).powi(2) + (prev_a[1] - prev_b[1]).powi(2)).sqrt();
+    let curr_dist = ((curr_a[0] - curr_b[0]).powi(2) + (curr_a[1] - curr_b[1]).powi(2)).sqrt();
     let factor = if prev_dist > 4.0 && curr_dist > 4.0 {
         (curr_dist / prev_dist).clamp(0.85, 1.2)
     } else {
@@ -608,8 +601,14 @@ fn query_android_input_device_is_stylus(device_id: i32) -> Option<bool> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum GestureOutput {
     None,
-    BeginStroke { pos: [f32; 2], stylus: StylusReading },
-    MoveStroke { pos: [f32; 2], stylus: StylusReading },
+    BeginStroke {
+        pos: [f32; 2],
+        stylus: StylusReading,
+    },
+    MoveStroke {
+        pos: [f32; 2],
+        stylus: StylusReading,
+    },
     EndStroke,
     /// Two+ fingers arrived right after finger-1 touchdown: cancel tentative stroke before transforming.
     CancelStrokeForGesture,
@@ -628,17 +627,39 @@ struct TrackedTouch {
     start_pos: [f32; 2],
     curr_pos: [f32; 2],
     prev_pos: [f32; 2],
+    /// Touchdown timestamp (ms) of this individual finger.
+    start_ms: u64,
 }
+
+/// A second/third finger landing within this many ms of finger #1 — and before
+/// finger #1 drifts beyond [`STROKE_CANCEL_MAX_DRIFT_PX`] — cancels the tentative
+/// single-finger stroke (stray dab) instead of letting it reach the undo history.
+const STROKE_CANCEL_WINDOW_MS: u64 = 250;
+/// Maximum finger-#1 drift (px) that keeps a multi-touch stroke cancel eligible.
+const STROKE_CANCEL_MAX_DRIFT_PX: f32 = 20.0;
+/// Two-finger tap undo must complete (first touchdown -> last lift) within this window.
+const TWO_FINGER_TAP_WINDOW_MS: u64 = 340;
+/// Three-finger tap redo must complete (first touchdown -> last lift) within this window.
+const THREE_FINGER_TAP_WINDOW_MS: u64 = 300;
+/// Every finger of a tap must move less than this many pixels for it to count.
+const TAP_MAX_DRIFT_PX: f32 = 24.0;
 
 /// Stateful multi-touch gesture state machine supporting stylus-only palm rejection,
 /// pinch-zoom, two-finger canvas pan & rotate, two-finger tap Undo, and three-finger tap Redo.
+///
+/// Gesture recognition is strictly decoupled from the `palm_rejection` flag: taps are
+/// recognized without reading or mutating it, so a 3-finger tap never clears palm
+/// rejection, and contacts ignored by stylus-lock palm rejection are never tracked
+/// (they cannot draw nor form a false multi-finger gesture).
 #[derive(Debug, Default)]
 pub struct TouchGestureRecognizer {
     touches: HashMap<u64, TrackedTouch>,
     primary_id: Option<u64>,
     primary_is_stylus: bool,
     gesture_start_ms: u64,
-    max_fingers: usize,
+    /// Peak simultaneous finger count across the current touch cluster
+    /// (from first finger down until all fingers lift).
+    peak_fingers: usize,
     painting: bool,
     multi_touch_active: bool,
     max_drift_px: f32,
@@ -655,7 +676,7 @@ impl TouchGestureRecognizer {
         self.primary_is_stylus = false;
         self.painting = false;
         self.multi_touch_active = false;
-        self.max_fingers = 0;
+        self.peak_fingers = 0;
         self.max_drift_px = 0.0;
     }
 
@@ -663,6 +684,12 @@ impl TouchGestureRecognizer {
     #[must_use]
     pub fn is_dragging(&self) -> bool {
         self.painting || self.multi_touch_active
+    }
+
+    /// Touchdown timestamp (ms) of the still-tracked finger `id`, if any.
+    #[must_use]
+    pub fn touch_start_ms(&self, id: u64) -> Option<u64> {
+        self.touches.get(&id).map(|t| t.start_ms)
     }
 
     /// Returns `true` if `touch` originates from a stylus/pen rather than a finger/palm.
@@ -702,7 +729,12 @@ impl TouchGestureRecognizer {
 
         // When Palm Rejection is enabled and the stylus is already painting on canvas,
         // completely ignore secondary palm/finger resting touches so strokes never interrupt.
-        if self.palm_rejection && self.painting && self.primary_is_stylus && Some(touch.id) != self.primary_id && !touch_is_stylus {
+        if self.palm_rejection
+            && self.painting
+            && self.primary_is_stylus
+            && Some(touch.id) != self.primary_id
+            && !touch_is_stylus
+        {
             return GestureOutput::None;
         }
 
@@ -715,7 +747,7 @@ impl TouchGestureRecognizer {
                 }
                 if self.touches.is_empty() {
                     self.gesture_start_ms = now_ms;
-                    self.max_fingers = 1;
+                    self.peak_fingers = 1;
                     self.max_drift_px = 0.0;
                     self.multi_touch_active = false;
                     self.touches.insert(
@@ -724,6 +756,7 @@ impl TouchGestureRecognizer {
                             start_pos: pos,
                             curr_pos: pos,
                             prev_pos: pos,
+                            start_ms: now_ms,
                         },
                     );
 
@@ -744,15 +777,21 @@ impl TouchGestureRecognizer {
                         start_pos: pos,
                         curr_pos: pos,
                         prev_pos: pos,
+                        start_ms: now_ms,
                     });
-                    self.max_fingers = self.max_fingers.max(self.touches.len());
+                    self.peak_fingers = self.peak_fingers.max(self.touches.len());
                     let was_painting = self.painting;
                     self.painting = false;
                     self.primary_is_stylus = false;
                     self.multi_touch_active = true;
                     if was_painting {
+                        // Finger #1 started a tentative stroke. A second/third finger
+                        // landing inside the tap window cancels it (rollback without an
+                        // undo entry); anything later commits it as a normal stroke end.
                         let dt = now_ms.saturating_sub(self.gesture_start_ms);
-                        if dt <= 160 && self.max_drift_px < 18.0 {
+                        if dt < STROKE_CANCEL_WINDOW_MS
+                            && self.max_drift_px < STROKE_CANCEL_MAX_DRIFT_PX
+                        {
                             return GestureOutput::CancelStrokeForGesture;
                         }
                         return GestureOutput::EndStroke;
@@ -800,19 +839,25 @@ impl TouchGestureRecognizer {
                 if self.touches.is_empty() {
                     let was_painting = self.painting;
                     let dt = now_ms.saturating_sub(self.gesture_start_ms);
-                    let tap_eligible = matches!(touch.phase, TouchPhase::Ended)
-                        && dt <= 340
-                        && self.max_drift_px < 24.0;
-                    let fingers = self.max_fingers;
+                    // `max_drift_px` is the per-finger maximum movement across the
+                    // cluster, so `< TAP_MAX_DRIFT_PX` means every finger moved less
+                    // than the tap threshold. Tap recognition never reads or mutates
+                    // `palm_rejection`.
+                    let ended_clean = matches!(touch.phase, TouchPhase::Ended)
+                        && self.max_drift_px < TAP_MAX_DRIFT_PX;
+                    let fingers = self.peak_fingers;
                     self.reset();
 
                     if was_painting {
                         return GestureOutput::EndStroke;
                     }
-                    if tap_eligible && fingers == 2 {
+                    if ended_clean && fingers == 2 && dt <= TWO_FINGER_TAP_WINDOW_MS {
                         return GestureOutput::TwoFingerTapUndo;
                     }
-                    if tap_eligible && fingers >= 3 {
+                    // Three-finger tap: exactly three fingers, the whole cluster
+                    // (first touchdown -> last lift) inside the window, every finger
+                    // still (moved < TAP_MAX_DRIFT_PX). Emits Redo cleanly.
+                    if ended_clean && fingers == 3 && dt < THREE_FINGER_TAP_WINDOW_MS {
                         return GestureOutput::ThreeFingerTapRedo;
                     }
                     GestureOutput::None
@@ -964,15 +1009,42 @@ mod tests {
 
         // Finger touch (no force or Normalized(1.0)) is rejected for drawing.
         assert_eq!(
-            rec.on_touch(&mk_touch(1, TouchPhase::Started, 50.0, 50.0, Some(Force::Normalized(1.0))), 10),
+            rec.on_touch(
+                &mk_touch(
+                    1,
+                    TouchPhase::Started,
+                    50.0,
+                    50.0,
+                    Some(Force::Normalized(1.0))
+                ),
+                10
+            ),
             GestureOutput::None
         );
         assert_eq!(
-            rec.on_touch(&mk_touch(1, TouchPhase::Moved, 80.0, 80.0, Some(Force::Normalized(1.0))), 25),
+            rec.on_touch(
+                &mk_touch(
+                    1,
+                    TouchPhase::Moved,
+                    80.0,
+                    80.0,
+                    Some(Force::Normalized(1.0))
+                ),
+                25
+            ),
             GestureOutput::None
         );
         assert_eq!(
-            rec.on_touch(&mk_touch(1, TouchPhase::Ended, 80.0, 80.0, Some(Force::Normalized(1.0))), 40),
+            rec.on_touch(
+                &mk_touch(
+                    1,
+                    TouchPhase::Ended,
+                    80.0,
+                    80.0,
+                    Some(Force::Normalized(1.0))
+                ),
+                40
+            ),
             GestureOutput::None
         );
 
@@ -983,7 +1055,10 @@ mod tests {
             altitude_angle: Some(0.9),
         });
         assert!(matches!(
-            rec.on_touch(&mk_touch(2, TouchPhase::Started, 100.0, 100.0, pen_force), 100),
+            rec.on_touch(
+                &mk_touch(2, TouchPhase::Started, 100.0, 100.0, pen_force),
+                100
+            ),
             GestureOutput::BeginStroke { .. }
         ));
         assert_eq!(
@@ -991,11 +1066,17 @@ mod tests {
             GestureOutput::None
         );
         assert!(matches!(
-            rec.on_touch(&mk_touch(2, TouchPhase::Moved, 120.0, 120.0, pen_force), 130),
+            rec.on_touch(
+                &mk_touch(2, TouchPhase::Moved, 120.0, 120.0, pen_force),
+                130
+            ),
             GestureOutput::MoveStroke { .. }
         ));
         assert_eq!(
-            rec.on_touch(&mk_touch(2, TouchPhase::Ended, 120.0, 120.0, pen_force), 150),
+            rec.on_touch(
+                &mk_touch(2, TouchPhase::Ended, 120.0, 120.0, pen_force),
+                150
+            ),
             GestureOutput::EndStroke
         );
     }
@@ -1026,6 +1107,189 @@ mod tests {
         assert_eq!(
             rec.on_touch(&mk_touch(3, TouchPhase::Ended, 180.0, 100.0, None), 290),
             GestureOutput::ThreeFingerTapRedo
+        );
+    }
+
+    #[test]
+    fn three_finger_tap_cancels_stray_dab_and_emits_redo_cleanly() {
+        // Finger #1 starts a tentative stroke (stray dab would follow).
+        let mut rec = TouchGestureRecognizer::default();
+        assert!(matches!(
+            rec.on_touch(&mk_touch(1, TouchPhase::Started, 100.0, 100.0, None), 10),
+            GestureOutput::BeginStroke { .. }
+        ));
+        // Finger #2 lands inside the tap window -> the dab is cancelled, never
+        // reaching the UndoStack (CancelStrokeForGesture, no EndStroke commit).
+        assert_eq!(
+            rec.on_touch(&mk_touch(2, TouchPhase::Started, 140.0, 100.0, None), 40),
+            GestureOutput::CancelStrokeForGesture
+        );
+        // Finger #3 joins; per-finger start timestamps are tracked.
+        assert_eq!(
+            rec.on_touch(&mk_touch(3, TouchPhase::Started, 180.0, 100.0, None), 60),
+            GestureOutput::None
+        );
+        assert_eq!(rec.touch_start_ms(1), Some(10));
+        assert_eq!(rec.touch_start_ms(2), Some(40));
+        assert_eq!(rec.touch_start_ms(3), Some(60));
+
+        // All three lift within 200 ms of touchdown with negligible movement.
+        let _ = rec.on_touch(&mk_touch(1, TouchPhase::Ended, 100.0, 100.0, None), 150);
+        let _ = rec.on_touch(&mk_touch(2, TouchPhase::Ended, 140.0, 100.0, None), 170);
+        assert_eq!(
+            rec.on_touch(&mk_touch(3, TouchPhase::Ended, 180.0, 100.0, None), 190),
+            GestureOutput::ThreeFingerTapRedo
+        );
+    }
+
+    #[test]
+    fn three_finger_tap_preserves_palm_rejection_enabled() {
+        let mut rec = TouchGestureRecognizer {
+            palm_rejection: true,
+            ..Default::default()
+        };
+        // With palm rejection on, no finger may begin a stroke...
+        assert_eq!(
+            rec.on_touch(&mk_touch(1, TouchPhase::Started, 100.0, 100.0, None), 10),
+            GestureOutput::None
+        );
+        assert_eq!(
+            rec.on_touch(&mk_touch(2, TouchPhase::Started, 140.0, 100.0, None), 30),
+            GestureOutput::None
+        );
+        assert_eq!(
+            rec.on_touch(&mk_touch(3, TouchPhase::Started, 180.0, 100.0, None), 50),
+            GestureOutput::None
+        );
+        // ...but the 3-finger tap is still recognized and leaves the palm
+        // rejection state strictly untouched.
+        let _ = rec.on_touch(&mk_touch(1, TouchPhase::Ended, 100.0, 100.0, None), 120);
+        let _ = rec.on_touch(&mk_touch(2, TouchPhase::Ended, 140.0, 100.0, None), 140);
+        assert_eq!(
+            rec.on_touch(&mk_touch(3, TouchPhase::Ended, 180.0, 100.0, None), 160),
+            GestureOutput::ThreeFingerTapRedo
+        );
+        assert!(
+            rec.palm_rejection,
+            "3-finger tap must not clear palm rejection"
+        );
+    }
+
+    #[test]
+    fn palm_contact_during_stylus_lock_is_rejected_and_never_triggers_false_tap() {
+        let mut rec = TouchGestureRecognizer {
+            palm_rejection: true,
+            ..Default::default()
+        };
+        let pen = Some(Force::Calibrated {
+            force: 0.4,
+            max_possible_force: 1.0,
+            altitude_angle: Some(0.9),
+        });
+        // Stylus starts painting (stylus lock active).
+        assert!(matches!(
+            rec.on_touch(&mk_touch(1, TouchPhase::Started, 100.0, 100.0, pen), 100),
+            GestureOutput::BeginStroke { .. }
+        ));
+        // Palm + two extra fingers land during the lock: all rejected before
+        // tracking, so they can neither draw nor form a false multi-finger gesture.
+        for (id, t) in [(2u64, 110u64), (3, 120), (4, 130)] {
+            assert_eq!(
+                rec.on_touch(
+                    &mk_touch(id, TouchPhase::Started, 300.0 + id as f64, 400.0, None),
+                    t
+                ),
+                GestureOutput::None
+            );
+        }
+        // Stylus stroke continues uninterrupted...
+        assert!(matches!(
+            rec.on_touch(&mk_touch(1, TouchPhase::Moved, 120.0, 120.0, pen), 140),
+            GestureOutput::MoveStroke { .. }
+        ));
+        // ...and ends cleanly.
+        assert_eq!(
+            rec.on_touch(&mk_touch(1, TouchPhase::Ended, 120.0, 120.0, pen), 150),
+            GestureOutput::EndStroke
+        );
+        // The ignored contacts lifting late must not emit a false 3-finger tap.
+        for (id, t) in [(2u64, 160u64), (3, 170), (4, 180)] {
+            assert_eq!(
+                rec.on_touch(
+                    &mk_touch(id, TouchPhase::Ended, 300.0 + id as f64, 400.0, None),
+                    t
+                ),
+                GestureOutput::None
+            );
+        }
+        assert!(rec.palm_rejection);
+    }
+
+    #[test]
+    fn multi_touch_cancel_window_is_250ms_and_20px() {
+        // Inside the window in time: cancel the tentative stroke.
+        let mut rec = TouchGestureRecognizer::default();
+        assert!(matches!(
+            rec.on_touch(&mk_touch(1, TouchPhase::Started, 100.0, 100.0, None), 0),
+            GestureOutput::BeginStroke { .. }
+        ));
+        assert_eq!(
+            rec.on_touch(&mk_touch(2, TouchPhase::Started, 130.0, 100.0, None), 249),
+            GestureOutput::CancelStrokeForGesture
+        );
+
+        // Outside the window in time (250 ms): commit the stroke instead.
+        let mut rec2 = TouchGestureRecognizer::default();
+        let _ = rec2.on_touch(&mk_touch(1, TouchPhase::Started, 100.0, 100.0, None), 0);
+        assert_eq!(
+            rec2.on_touch(&mk_touch(2, TouchPhase::Started, 130.0, 100.0, None), 250),
+            GestureOutput::EndStroke
+        );
+
+        // Outside the window in drift (40 px > 20 px): commit instead.
+        let mut rec3 = TouchGestureRecognizer::default();
+        let _ = rec3.on_touch(&mk_touch(1, TouchPhase::Started, 100.0, 100.0, None), 0);
+        let _ = rec3.on_touch(&mk_touch(1, TouchPhase::Moved, 140.0, 100.0, None), 50);
+        assert_eq!(
+            rec3.on_touch(&mk_touch(2, TouchPhase::Started, 130.0, 100.0, None), 100),
+            GestureOutput::EndStroke
+        );
+    }
+
+    #[test]
+    fn three_finger_tap_rejects_slow_or_dirty_lifts() {
+        // Movement beyond 24 px on any finger -> no tap.
+        let mut rec = TouchGestureRecognizer::default();
+        for (id, x, t) in [(1u64, 100.0f64, 0u64), (2, 140.0, 20), (3, 180.0, 40)] {
+            let _ = rec.on_touch(&mk_touch(id, TouchPhase::Started, x, 100.0, None), t);
+        }
+        let _ = rec.on_touch(&mk_touch(2, TouchPhase::Moved, 175.0, 100.0, None), 60); // 35 px drift
+        let _ = rec.on_touch(&mk_touch(1, TouchPhase::Ended, 100.0, 100.0, None), 80);
+        let _ = rec.on_touch(&mk_touch(2, TouchPhase::Ended, 175.0, 100.0, None), 90);
+        assert_eq!(
+            rec.on_touch(&mk_touch(3, TouchPhase::Ended, 180.0, 100.0, None), 100),
+            GestureOutput::None
+        );
+
+        // Cluster completing beyond 300 ms -> no tap.
+        let mut rec2 = TouchGestureRecognizer::default();
+        for (id, t) in [(1u64, 0u64), (2, 20), (3, 40)] {
+            let _ = rec2.on_touch(
+                &mk_touch(
+                    id,
+                    TouchPhase::Started,
+                    100.0 + id as f64 * 40.0,
+                    100.0,
+                    None,
+                ),
+                t,
+            );
+        }
+        let _ = rec2.on_touch(&mk_touch(1, TouchPhase::Ended, 100.0, 100.0, None), 200);
+        let _ = rec2.on_touch(&mk_touch(2, TouchPhase::Ended, 140.0, 100.0, None), 300);
+        assert_eq!(
+            rec2.on_touch(&mk_touch(3, TouchPhase::Ended, 180.0, 100.0, None), 310),
+            GestureOutput::None
         );
     }
 
@@ -1073,7 +1337,10 @@ mod tests {
         let pen_force = Some(winit::event::Force::Normalized(0.5));
         // Stylus lands while palm is still resting: must start stylus stroke, not pinch/pan.
         assert!(matches!(
-            rec.on_touch(&mk_touch(2, TouchPhase::Started, 100.0, 100.0, pen_force), 25),
+            rec.on_touch(
+                &mk_touch(2, TouchPhase::Started, 100.0, 100.0, pen_force),
+                25
+            ),
             GestureOutput::BeginStroke { .. }
         ));
         assert!(matches!(

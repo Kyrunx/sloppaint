@@ -71,7 +71,10 @@ impl Camera2D {
     /// Converts screen physical coordinates to canvas pixel coordinates.
     #[must_use]
     pub fn screen_to_canvas(self, sx: f32, sy: f32) -> glam::Vec2 {
-        let rel = glam::Vec2::new((sx - self.pan[0]) / self.zoom, (sy - self.pan[1]) / self.zoom);
+        let rel = glam::Vec2::new(
+            (sx - self.pan[0]) / self.zoom,
+            (sy - self.pan[1]) / self.zoom,
+        );
         Self::rotate_vec(rel, -self.rotation_rad)
     }
 
@@ -246,7 +249,11 @@ impl PaintGpuPipeline {
         let compute_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("paint_dab_bgl"),
             entries: &[
-                bgl_buffer(0, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Uniform),
+                bgl_buffer(
+                    0,
+                    wgpu::ShaderStages::COMPUTE,
+                    wgpu::BufferBindingType::Uniform,
+                ),
                 bgl_buffer(
                     1,
                     wgpu::ShaderStages::COMPUTE,
@@ -303,7 +310,11 @@ impl PaintGpuPipeline {
         let composite_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("layer_composite_bgl"),
             entries: &[
-                bgl_buffer(0, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Uniform),
+                bgl_buffer(
+                    0,
+                    wgpu::ShaderStages::COMPUTE,
+                    wgpu::BufferBindingType::Uniform,
+                ),
                 bgl_buffer(
                     1,
                     wgpu::ShaderStages::COMPUTE,
@@ -425,11 +436,7 @@ impl PaintGpuPipeline {
 
         let tile_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("canvas_tile_layout"),
-            bind_group_layouts: &[
-                Some(&canvas_bgl),
-                Some(&tile_tex_bgl),
-                Some(&tile_push_bgl),
-            ],
+            bind_group_layouts: &[Some(&canvas_bgl), Some(&tile_tex_bgl), Some(&tile_push_bgl)],
             immediate_size: 0,
         });
 
@@ -505,8 +512,7 @@ impl PaintGpuPipeline {
             contents: bytemuck::cast_slice(&[1.0f32]),
             usage: wgpu::BufferUsages::STORAGE,
         });
-        let (grain_mask_buf, grain_width, grain_height) =
-            create_default_grain_buffer(device);
+        let (grain_mask_buf, grain_width, grain_height) = create_default_grain_buffer(device);
 
         Self {
             compute_pipeline,
@@ -548,7 +554,10 @@ impl PaintGpuPipeline {
     ) {
         let (sin_rot, cos_rot) = camera.rotation_rad.sin_cos();
         let uniforms = CanvasUniforms {
-            viewport_size: [viewport_size[0].max(1) as f32, viewport_size[1].max(1) as f32],
+            viewport_size: [
+                viewport_size[0].max(1) as f32,
+                viewport_size[1].max(1) as f32,
+            ],
             camera_pan: camera.pan,
             camera_zoom: camera.zoom,
             tile_size: TILE_SIZE as f32,
@@ -652,7 +661,8 @@ impl PaintGpuPipeline {
         grid: &mut TileGrid,
     ) {
         let cpu_tile = grid.get_or_create_tile(coord);
-        let needs_upload = !self.layer_tiles.contains_key(&(layer_id, coord)) || cpu_tile.is_dirty();
+        let needs_upload =
+            !self.layer_tiles.contains_key(&(layer_id, coord)) || cpu_tile.is_dirty();
 
         let entry = self
             .layer_tiles
@@ -678,7 +688,11 @@ impl PaintGpuPipeline {
 
         if needs_upload {
             queue.write_buffer(&entry.pixel_buf, 0, bytemuck::cast_slice(cpu_tile.pixels()));
-            queue.write_buffer(&entry.medium_buf, 0, bytemuck::cast_slice(cpu_tile.medium()));
+            queue.write_buffer(
+                &entry.medium_buf,
+                0,
+                bytemuck::cast_slice(cpu_tile.medium()),
+            );
             cpu_tile.mark_clean();
         }
     }
@@ -902,8 +916,20 @@ impl PaintGpuPipeline {
                 self.layer_tiles.get(&(LayerId(0), coord)),
                 self.composed_tiles.get(&coord),
             ) {
-                encoder.copy_buffer_to_buffer(&src.pixel_buf, 0, &dst.pixel_buf, 0, TILE_BUFFER_BYTES);
-                encoder.copy_buffer_to_buffer(&src.medium_buf, 0, &dst.medium_buf, 0, TILE_BUFFER_BYTES);
+                encoder.copy_buffer_to_buffer(
+                    &src.pixel_buf,
+                    0,
+                    &dst.pixel_buf,
+                    0,
+                    TILE_BUFFER_BYTES,
+                );
+                encoder.copy_buffer_to_buffer(
+                    &src.medium_buf,
+                    0,
+                    &dst.medium_buf,
+                    0,
+                    TILE_BUFFER_BYTES,
+                );
                 encoder.copy_buffer_to_texture(
                     wgpu::TexelCopyBufferInfo {
                         buffer: &dst.pixel_buf,
@@ -937,14 +963,7 @@ impl PaintGpuPipeline {
         dabs: &[BrushDabGpu],
     ) -> Vec<TileCoord> {
         self.dispatch_dabs_on_layer_with_shape(
-            device,
-            queue,
-            grid,
-            layer_id,
-            alpha_lock,
-            0.0,
-            1.0,
-            dabs,
+            device, queue, grid, layer_id, alpha_lock, 0.0, 1.0, dabs,
         )
     }
 
@@ -1151,7 +1170,8 @@ impl PaintGpuPipeline {
                 active_ids.extend(slice.layer_ids.iter().copied());
             }
             let before_layers = self.layer_tiles.len();
-            self.layer_tiles.retain(|(lid, _), _| active_ids.contains(lid));
+            self.layer_tiles
+                .retain(|(lid, _), _| active_ids.contains(lid));
             self.evicted_tile_count += before_layers.saturating_sub(self.layer_tiles.len()) as u64;
         }
 
@@ -1282,7 +1302,12 @@ impl PaintGpuPipeline {
                         opacity: slice.opacity,
                         flags: 8, // onion tint bit
                         adj_kind: 0,
-                        adj_p0: [slice.tint.r, slice.tint.g, slice.tint.b, slice.tint_strength],
+                        adj_p0: [
+                            slice.tint.r,
+                            slice.tint.g,
+                            slice.tint.b,
+                            slice.tint_strength,
+                        ],
                         adj_p1: [0.0; 4],
                     },
                 );
@@ -1413,7 +1438,8 @@ impl PaintGpuPipeline {
                                     }
                                 }
                                 LayerKind::Adjustment(corr) => {
-                                    if let Some(params) = adjustment_to_params(corr, clipped.opacity)
+                                    if let Some(params) =
+                                        adjustment_to_params(corr, clipped.opacity)
                                     {
                                         self.dispatch_composite_pass(
                                             device,
@@ -1590,7 +1616,13 @@ impl PaintGpuPipeline {
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("readback_encoder"),
             });
-            encoder.copy_buffer_to_buffer(&gpu_tile.pixel_buf, 0, &staging_px, 0, TILE_BUFFER_BYTES);
+            encoder.copy_buffer_to_buffer(
+                &gpu_tile.pixel_buf,
+                0,
+                &staging_px,
+                0,
+                TILE_BUFFER_BYTES,
+            );
             encoder.copy_buffer_to_buffer(
                 &gpu_tile.medium_buf,
                 0,
@@ -1883,8 +1915,11 @@ pub(crate) mod tests {
 
     static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    pub(crate) fn create_headless_gpu()
-    -> Option<(std::sync::MutexGuard<'static, ()>, wgpu::Device, wgpu::Queue)> {
+    pub(crate) fn create_headless_gpu() -> Option<(
+        std::sync::MutexGuard<'static, ()>,
+        wgpu::Device,
+        wgpu::Queue,
+    )> {
         let guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -2312,7 +2347,10 @@ pub(crate) mod tests {
         let at_10 = px_slice[10 * 256 + 10];
         let at_20 = px_slice[20 * 256 + 20];
         assert!((at_10[0] - 0.5).abs() < 1e-4 && (at_10[1] - 0.25).abs() < 1e-4);
-        assert_eq!(at_20[3], 0.0, "clipped pixel outside base must stay transparent");
+        assert_eq!(
+            at_20[3], 0.0,
+            "clipped pixel outside base must stay transparent"
+        );
     }
 
     #[test]
@@ -2331,16 +2369,8 @@ pub(crate) mod tests {
             256,
         );
         // 3x3 tip bitmap: center texel is transparent (0.0), corners/edges opaque (1.0).
-        let tip = brush_io::TipBitmap::new(
-            3,
-            3,
-            vec![
-                1.0, 1.0, 1.0,
-                1.0, 0.0, 1.0,
-                1.0, 1.0, 1.0,
-            ],
-        )
-        .unwrap();
+        let tip = brush_io::TipBitmap::new(3, 3, vec![1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0])
+            .unwrap();
         pipe.set_brush_tip(&device, Some(&tip));
 
         let mut grid = TileGrid::new();
@@ -2368,8 +2398,14 @@ pub(crate) mod tests {
         let tile = grid.get_tile(TileCoord { x: 0, y: 0 }).unwrap();
         let center = tile.get_pixel(64, 64).unwrap();
         let ring = tile.get_pixel(74, 64).unwrap();
-        assert!(center[3] < 0.05, "center cutout expected transparent, got {center:?}");
-        assert!(ring[3] > 0.7, "outer tip ring expected opaque, got {ring:?}");
+        assert!(
+            center[3] < 0.05,
+            "center cutout expected transparent, got {center:?}"
+        );
+        assert!(
+            ring[3] > 0.7,
+            "outer tip ring expected opaque, got {ring:?}"
+        );
 
         // Now verify roundness squashes Y extent when set to 0.25 (at a fresh center).
         let mut grid2 = TileGrid::new();
@@ -2393,7 +2429,10 @@ pub(crate) mod tests {
         let tile2 = grid2.get_tile(TileCoord { x: 0, y: 0 }).unwrap();
         let along_x = tile2.get_pixel(72, 64).unwrap();
         let along_y = tile2.get_pixel(64, 72).unwrap();
-        assert!(along_x[3] > 0.8, "oval x axis should stay painted: {along_x:?}");
+        assert!(
+            along_x[3] > 0.8,
+            "oval x axis should stay painted: {along_x:?}"
+        );
         assert!(along_y[3] < 0.01, "oval y axis should clip: {along_y:?}");
     }
 
@@ -2439,7 +2478,14 @@ pub(crate) mod tests {
             256,
             256,
         );
-        pipe.recomposite_document_with_onion(&device, &queue, &mut doc, None, std::slice::from_ref(&onion_slice), true);
+        pipe.recomposite_document_with_onion(
+            &device,
+            &queue,
+            &mut doc,
+            None,
+            std::slice::from_ref(&onion_slice),
+            true,
+        );
         let composed = pipe.composed_tiles.get(&TileCoord { x: 0, y: 0 }).unwrap();
 
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2463,7 +2509,10 @@ pub(crate) mod tests {
         let px_slice: &[[f32; 4]] = bytemuck::cast_slice(&view);
         let ghost_px = px_slice[12 * 256 + 12];
         let active_px = px_slice[12 * 256 + 30];
-        assert!(ghost_px[2] > ghost_px[0] + 0.5 && (ghost_px[3] - 0.5).abs() < 0.05, "{ghost_px:?}");
+        assert!(
+            ghost_px[2] > ghost_px[0] + 0.5 && (ghost_px[3] - 0.5).abs() < 0.05,
+            "{ghost_px:?}"
+        );
         assert!(active_px[0] > 0.8 && active_px[3] > 0.95, "{active_px:?}");
 
         // Verify onion ghost still renders even when active layer has zero tiles yet.
@@ -2541,7 +2590,10 @@ pub(crate) mod tests {
         let tile = grid.get_tile(TileCoord { x: 0, y: 0 }).unwrap();
         let p00 = tile.get_pixel(64, 64).unwrap();
         let p10 = tile.get_pixel(65, 64).unwrap();
-        assert!((p00[3] - p10[3]).abs() > 0.2, "grain should modulate texels: {p00:?} vs {p10:?}");
+        assert!(
+            (p00[3] - p10[3]).abs() > 0.2,
+            "grain should modulate texels: {p00:?} vs {p10:?}"
+        );
     }
 
     #[test]
@@ -2661,10 +2713,16 @@ pub(crate) mod tests {
         let mut frame0 = Document::new(256, 256).unwrap();
         let mut frame1 = Document::new(256, 256).unwrap();
         // Both frames allocate LayerId(1), with distinct content at pixel (16, 16).
-        if let Some(LayerKind::Raster(g)) = frame0.find_layer_mut(frame0.active_layer).map(|l| &mut l.kind) {
+        if let Some(LayerKind::Raster(g)) = frame0
+            .find_layer_mut(frame0.active_layer)
+            .map(|l| &mut l.kind)
+        {
             g.set_pixel(16, 16, [0.9, 0.1, 0.1, 1.0]);
         }
-        if let Some(LayerKind::Raster(g)) = frame1.find_layer_mut(frame1.active_layer).map(|l| &mut l.kind) {
+        if let Some(LayerKind::Raster(g)) = frame1
+            .find_layer_mut(frame1.active_layer)
+            .map(|l| &mut l.kind)
+        {
             g.set_pixel(16, 16, [0.1, 0.2, 0.9, 1.0]);
         }
         let ghost_ids = pipe.sync_external_onion_layers(&device, &queue, 0, &mut frame0.layers);
@@ -2752,7 +2810,10 @@ pub(crate) mod tests {
         let view = slice.get_mapped_range().unwrap();
         let floats: &[[f32; 4]] = bytemuck::cast_slice(&view);
         let px = floats[(12 * TILE_SIZE + 12) as usize];
-        assert!(px[3] <= 1e-5, "expected cleared alpha after undo, got {px:?}");
+        assert!(
+            px[3] <= 1e-5,
+            "expected cleared alpha after undo, got {px:?}"
+        );
     }
 
     #[test]
@@ -2764,8 +2825,14 @@ pub(crate) mod tests {
             ("paint_dab.wgsl", PAINT_DAB_SHADER),
             ("canvas_compose.wgsl", CANVAS_COMPOSE_SHADER),
             ("layer_composite.wgsl", LAYER_COMPOSITE_SHADER),
-            ("checkerboard.wgsl", include_str!("../shaders/checkerboard.wgsl")),
-            ("reference_3d.wgsl", include_str!("../shaders/reference_3d.wgsl")),
+            (
+                "checkerboard.wgsl",
+                include_str!("../shaders/checkerboard.wgsl"),
+            ),
+            (
+                "reference_3d.wgsl",
+                include_str!("../shaders/reference_3d.wgsl"),
+            ),
         ];
         for (name, source) in shaders {
             let _module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -2875,7 +2942,10 @@ pub(crate) mod tests {
         for i in 0..2_000usize {
             let t = i as f32 / 2_000.0;
             dabs.push(BrushDabGpu {
-                pos: [64.0 + t * 880.0, 128.0 + (t * 25.0).sin() * 96.0 + t * 700.0],
+                pos: [
+                    64.0 + t * 880.0,
+                    128.0 + (t * 25.0).sin() * 96.0 + t * 700.0,
+                ],
                 radius: 14.0,
                 hardness: 0.7,
                 color: [0.95, 0.35, 0.2, 0.45],

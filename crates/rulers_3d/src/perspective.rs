@@ -22,7 +22,9 @@ pub enum SymmetryMode {
     MirrorHorizontal,
     MirrorVertical,
     Quadrant,
-    Radial { spokes: u32 },
+    Radial {
+        spokes: u32,
+    },
 }
 
 /// Semantic type of generated viewport guide line.
@@ -98,7 +100,10 @@ impl PerspectiveRuler {
             PerspectiveMode::None => Vec::new(),
             PerspectiveMode::OnePoint => vec![[width * 0.5, self.horizon_y]],
             PerspectiveMode::TwoPoint => {
-                vec![[-width * 0.10, self.horizon_y], [width * 1.10, self.horizon_y]]
+                vec![
+                    [-width * 0.10, self.horizon_y],
+                    [width * 1.10, self.horizon_y],
+                ]
             }
             PerspectiveMode::ThreePoint | PerspectiveMode::Curvilinear => vec![
                 [-width * 0.15, self.horizon_y],
@@ -229,12 +234,7 @@ impl PerspectiveRuler {
     /// Snaps `current` onto the best matching perspective ray / axis relative to `prev`,
     /// latching the direction in `lock` for the remainder of the stroke.
     #[must_use]
-    pub fn snap_stroke_point(
-        &self,
-        prev: Vec2,
-        current: Vec2,
-        lock: &mut SnapStrokeLock,
-    ) -> Vec2 {
+    pub fn snap_stroke_point(&self, prev: Vec2, current: Vec2, lock: &mut SnapStrokeLock) -> Vec2 {
         if !self.enabled
             || !self.snap_enabled
             || self.mode == PerspectiveMode::None

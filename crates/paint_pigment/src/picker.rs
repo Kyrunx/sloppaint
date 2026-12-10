@@ -25,8 +25,18 @@ pub struct BetweenColorPicker {
 impl Default for BetweenColorPicker {
     fn default() -> Self {
         Self {
-            primary: LinearRgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
-            secondary: LinearRgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+            primary: LinearRgba {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 1.0,
+            },
+            secondary: LinearRgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
             bridge_t: 0.5,
             mode: MixMode::Pigment,
             steps: 9,
@@ -98,11 +108,21 @@ mod tests {
     }
 
     fn blue() -> LinearRgba {
-        LinearRgba { r: 0.02, g: 0.08, b: 0.85, a: 1.0 }
+        LinearRgba {
+            r: 0.02,
+            g: 0.08,
+            b: 0.85,
+            a: 1.0,
+        }
     }
 
     fn yellow() -> LinearRgba {
-        LinearRgba { r: 0.95, g: 0.85, b: 0.02, a: 1.0 }
+        LinearRgba {
+            r: 0.95,
+            g: 0.85,
+            b: 0.02,
+            a: 1.0,
+        }
     }
 
     #[test]
@@ -145,7 +165,13 @@ mod tests {
         }
         // Midpoint of the strip is green-dominant (pigment mode).
         let mid = strip[4];
-        assert!(mid.g > mid.r && mid.g > mid.b, "mid was r={} g={} b={}", mid.r, mid.g, mid.b);
+        assert!(
+            mid.g > mid.r && mid.g > mid.b,
+            "mid was r={} g={} b={}",
+            mid.r,
+            mid.g,
+            mid.b
+        );
     }
 
     #[test]

@@ -9,8 +9,9 @@ use paint_pigment::LinearRgba;
 
 use crate::history::{HistoryBuilder, HistoryEntry};
 use crate::tools::{
-    ToolKind, ToolParams, apply_blur_dab, apply_bucket_fill, apply_eraser_dab, apply_lasso_fill,
-    apply_liquify_dab, apply_smudge_dab, pick_color, tiles_in_radius, tiles_in_rect,
+    ToolKind, ToolParams, apply_blur_dab, apply_eraser_dab, apply_lasso_fill, apply_liquify_dab,
+    apply_smudge_dab, execute_bucket_fill, pick_color, plan_bucket_fill, tiles_in_radius,
+    tiles_in_rect,
 };
 
 /// Outcome of a completed tool interaction.
@@ -69,12 +70,11 @@ impl ToolSession {
             }
             ToolKind::BucketFill => {
                 let seed = (pos.x.floor() as i32, pos.y.floor() as i32);
-                if let Some(builder) = &mut session.active_builder {
-                    // Snapshot all existing tiles up front for bounded flood fill.
-                    let existing: Vec<TileCoord> = grid.tiles().keys().copied().collect();
-                    builder.snapshot_many(grid, &existing);
-                }
-                let coords = apply_bucket_fill(
+                // Plan the flood fill before mutating so every affected tile —
+                // including ones that do not exist yet — is snapshotted with its
+                // true pre-fill state (`None` for newly allocated tiles), letting
+                // undo cleanly restore existing pixels and clear new tiles.
+                let plan = plan_bucket_fill(
                     grid,
                     seed,
                     doc_size[0],
@@ -83,9 +83,10 @@ impl ToolSession {
                     params.fill_tolerance,
                 );
                 if let Some(builder) = &mut session.active_builder {
-                    builder.snapshot_many(grid, &coords);
+                    builder.snapshot_many(grid, plan.tiles());
                 }
-                session.touched_tiles.extend(coords);
+                execute_bucket_fill(grid, &plan, fill_color);
+                session.touched_tiles.extend(plan.tiles().iter().copied());
             }
             ToolKind::Brush | ToolKind::Eyedropper | ToolKind::Select | ToolKind::Transform => {}
         }
@@ -142,7 +143,11 @@ impl ToolSession {
                         min_y = min_y.min(p.y);
                         max_y = max_y.max(p.y);
                     }
-                    if min_x.is_finite() && max_x.is_finite() && min_y.is_finite() && max_y.is_finite() {
+                    if min_x.is_finite()
+                        && max_x.is_finite()
+                        && min_y.is_finite()
+                        && max_y.is_finite()
+                    {
                         let x0 = min_x.floor() as i32;
                         let x1 = (max_x.ceil() as i32 + 1).min(x0.saturating_add(8192));
                         let y0 = min_y.floor() as i32;
@@ -247,6 +252,16 @@ impl ToolSession {
 mod tests {
     use super::*;
     use crate::history::HistoryStack;
+    use paint_core::wet_paint::SurfaceMedium;
+
+    fn distinctive_medium() -> SurfaceMedium {
+        SurfaceMedium {
+            wetness: 0.5,
+            impasto: 0.25,
+            pigment_load: 0.75,
+            _pad: 0.0,
+        }
+    }
 
     #[test]
     fn lasso_session_commits_undoable_fill() {
@@ -276,5 +291,200 @@ mod tests {
         let undone = history.pop_undo().unwrap();
         HistoryStack::apply_entry(&mut grid, &undone, true);
         assert!(grid.get_tile(c).is_none());
+    }
+
+    #[test]
+    fn bucket_fill_multi_tile_undo_redo_restores_pixels_medium_and_clears_new_tiles() {
+        let mut grid = TileGrid::new();
+        // Pre-painted band inside tile (0,0) with a distinctive surface medium.
+        // Tile (1,0) is unallocated before the fill.
+        let patch = [0.8f32, 0.2, 0.1, 1.0];
+        for y in 60..=200 {
+            for x in 200..=255 {
+                grid.set_pixel(x, y, patch);
+            }
+        }
+        let (c0, lx0, ly0) = TileGrid::canvas_to_tile(220, 128);
+        grid.get_or_create_tile(c0)
+            .set_medium(lx0, ly0, distinctive_medium())
+            .unwrap();
+
+        // Bucket fill from inside the band with a tolerance wide enough to also
+        // absorb the transparent (unallocated) pixels of tile (1,0), spanning both tiles.
+        let fill = [0.1f32, 0.9, 0.4, 1.0];
+        let session = ToolSession::begin(
+            ToolKind::BucketFill,
+            ToolParams {
+                fill_tolerance: 0.7,
+                ..Default::default()
+            },
+            [512, 256],
+            fill,
+            1,
+            Vec2::new(220.0, 128.0),
+            &mut grid,
+        );
+        let commit = session.end(&mut grid);
+
+        assert_eq!(commit.touched_tiles.len(), 2);
+        let entry = commit.history_entry.unwrap();
+        // The newly allocated tile snapshots as absent before and filled after.
+        let new_patch = entry
+            .patches
+            .iter()
+            .find(|p| p.coord == TileCoord { x: 1, y: 0 })
+            .unwrap();
+        assert!(new_patch.before.is_none());
+        assert!(new_patch.after.is_some());
+
+        let (c1, lx1, ly1) = TileGrid::canvas_to_tile(300, 128);
+        assert_eq!(
+            grid.get_tile(c0).unwrap().get_pixel(lx0, ly0).unwrap(),
+            fill
+        );
+        assert_eq!(
+            grid.get_tile(c1).unwrap().get_pixel(lx1, ly1).unwrap(),
+            fill
+        );
+
+        let mut history = HistoryStack::default();
+        history.push(entry);
+
+        // --- Undo: pre-fill pixels + medium restored exactly, new tile cleared. ---
+        let undone = history.pop_undo().unwrap();
+        let restored = HistoryStack::apply_entry(&mut grid, &undone, true);
+        history.push_redo(undone);
+        assert!(restored.contains(&TileCoord { x: 1, y: 0 }));
+        assert!(
+            grid.get_tile(TileCoord { x: 1, y: 0 }).is_none(),
+            "undo must remove the newly allocated tile"
+        );
+        assert_eq!(
+            grid.get_tile(c0).unwrap().get_pixel(lx0, ly0).unwrap(),
+            patch,
+            "undo must restore exact pre-fill pixels"
+        );
+        let (c0b, lxb, lyb) = TileGrid::canvas_to_tile(10, 10);
+        assert_eq!(
+            grid.get_tile(c0b).unwrap().get_pixel(lxb, lyb).unwrap(),
+            [0.0; 4],
+            "transparent pixels inside the pre-existing tile must come back"
+        );
+        assert_eq!(
+            grid.get_medium_at(220, 128),
+            Some(distinctive_medium()),
+            "undo must restore the exact SurfaceMedium"
+        );
+
+        // --- Redo: filled pixels + medium restored exactly, new tile re-created. ---
+        let redone = history.pop_redo().unwrap();
+        HistoryStack::apply_entry(&mut grid, &redone, false);
+        assert_eq!(
+            grid.get_tile(c0).unwrap().get_pixel(lx0, ly0).unwrap(),
+            fill,
+            "redo must restore exact filled pixels"
+        );
+        let t1 = grid.get_tile(c1).unwrap();
+        assert_eq!(t1.get_pixel(lx1, ly1).unwrap(), fill);
+        assert_eq!(
+            grid.get_medium_at(300, 128),
+            Some(SurfaceMedium {
+                wetness: 0.0,
+                impasto: 0.0,
+                pigment_load: 0.0,
+                _pad: 0.0,
+            }),
+            "re-created tile carries a zeroed medium"
+        );
+        assert_eq!(
+            grid.get_medium_at(220, 128),
+            Some(distinctive_medium()),
+            "fill never touches the medium; redo keeps it exact"
+        );
+    }
+
+    #[test]
+    fn lasso_fill_multi_tile_undo_redo_restores_pixels_and_clears_new_tiles() {
+        let mut grid = TileGrid::new();
+        // Pre-painted band inside tile (0,0); tile (1,0) stays unallocated.
+        let patch = [0.8f32, 0.2, 0.1, 1.0];
+        for y in 80..=170 {
+            for x in 150..=250 {
+                grid.set_pixel(x, y, patch);
+            }
+        }
+        let (c0, lx0, ly0) = TileGrid::canvas_to_tile(200, 120);
+        grid.get_or_create_tile(c0)
+            .set_medium(lx0, ly0, distinctive_medium())
+            .unwrap();
+
+        let fill = [0.1f32, 0.9, 0.4, 1.0];
+        let mut session = ToolSession::begin(
+            ToolKind::LassoFill,
+            ToolParams::default(),
+            [512, 256],
+            fill,
+            1,
+            Vec2::new(100.0, 50.0),
+            &mut grid,
+        );
+        session.move_to(Vec2::new(400.0, 50.0), &mut grid);
+        session.move_to(Vec2::new(400.0, 200.0), &mut grid);
+        session.move_to(Vec2::new(100.0, 200.0), &mut grid);
+        let commit = session.end(&mut grid);
+
+        // Polygon spans the pre-existing tile (0,0) and newly allocated tile (1,0).
+        assert!(commit.touched_tiles.contains(&TileCoord { x: 0, y: 0 }));
+        assert!(commit.touched_tiles.contains(&TileCoord { x: 1, y: 0 }));
+        let entry = commit.history_entry.unwrap();
+        let new_patch = entry
+            .patches
+            .iter()
+            .find(|p| p.coord == TileCoord { x: 1, y: 0 })
+            .unwrap();
+        assert!(new_patch.before.is_none());
+        assert!(new_patch.after.is_some());
+
+        let (c1, lx1, ly1) = TileGrid::canvas_to_tile(300, 128);
+        let inside = grid.get_tile(c1).unwrap().get_pixel(lx1, ly1).unwrap();
+        assert!(inside[3] > 0.99 && (inside[1] - 0.9).abs() < 1e-3);
+
+        let mut history = HistoryStack::default();
+        history.push(entry);
+
+        // --- Undo: new tile cleared, pre-existing pixels + medium restored exactly. ---
+        let undone = history.pop_undo().unwrap();
+        HistoryStack::apply_entry(&mut grid, &undone, true);
+        history.push_redo(undone);
+        assert!(grid.get_tile(TileCoord { x: 1, y: 0 }).is_none());
+        assert_eq!(
+            grid.get_tile(c0).unwrap().get_pixel(lx0, ly0).unwrap(),
+            patch,
+            "undo must restore exact pre-fill pixels"
+        );
+        let (c0o, lxo, lyo) = TileGrid::canvas_to_tile(60, 60);
+        assert_eq!(
+            grid.get_tile(c0o).unwrap().get_pixel(lxo, lyo).unwrap(),
+            [0.0; 4],
+            "pixels outside the polygon must be transparent again"
+        );
+        assert_eq!(
+            grid.get_medium_at(200, 120),
+            Some(distinctive_medium()),
+            "undo must restore the exact SurfaceMedium"
+        );
+
+        // --- Redo: fill restored on both tiles. ---
+        let redone = history.pop_redo().unwrap();
+        HistoryStack::apply_entry(&mut grid, &redone, false);
+        let inside1 = grid.get_tile(c1).unwrap().get_pixel(lx1, ly1).unwrap();
+        assert!(inside1[3] > 0.99 && (inside1[1] - 0.9).abs() < 1e-3);
+        let inside0 = grid.get_tile(c0).unwrap().get_pixel(lx0, ly0).unwrap();
+        assert!(inside0[3] > 0.99 && (inside0[1] - 0.9).abs() < 1e-3);
+        assert_eq!(
+            grid.get_medium_at(200, 120),
+            Some(distinctive_medium()),
+            "lasso fill never touches the medium"
+        );
     }
 }

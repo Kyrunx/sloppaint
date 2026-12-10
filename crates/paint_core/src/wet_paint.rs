@@ -142,7 +142,9 @@ impl BrushReservoir {
         self.paint_remaining = (self.paint_remaining - params.depletion_rate * dt).max(0.0);
         self.distance_traveled_px += dt;
         // A dry brush (no paint left) cannot pick anything up.
-        if self.paint_remaining > 0.0 && let Some(surface) = surface {
+        if self.paint_remaining > 0.0
+            && let Some(surface) = surface
+        {
             self.loaded_color = wet_pickup(self.loaded_color, &surface, params.pickup_rate);
         }
         self.paint_remaining

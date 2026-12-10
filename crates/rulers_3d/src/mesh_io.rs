@@ -31,8 +31,9 @@ pub fn load_mesh_file(path: impl AsRef<Path>) -> Result<Mesh3D, Ruler3dError> {
 
     match ext.as_deref() {
         Some("obj") => {
-            let text = String::from_utf8(bytes)
-                .map_err(|_| Ruler3dError::MalformedObj("OBJ file is not valid UTF-8".to_string()))?;
+            let text = String::from_utf8(bytes).map_err(|_| {
+                Ruler3dError::MalformedObj("OBJ file is not valid UTF-8".to_string())
+            })?;
             let mut mtl_color = None;
             for line in text.lines() {
                 let trimmed = line.trim();
@@ -75,26 +76,22 @@ pub fn load_mesh_file(path: impl AsRef<Path>) -> Result<Mesh3D, Ruler3dError> {
 
 /// Name after the first `usemtl` statement in an OBJ document, if any.
 fn first_usemtl_name(obj_src: &str) -> Option<String> {
-    obj_src
-        .lines()
-        .find_map(|line| {
-            let t = line.trim();
-            t.strip_prefix("usemtl ")
-                .map(|n| n.trim().to_string())
-                .filter(|n| !n.is_empty())
-        })
+    obj_src.lines().find_map(|line| {
+        let t = line.trim();
+        t.strip_prefix("usemtl ")
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+    })
 }
 
 /// Name after the first `newmtl` statement in an MTL document, if any.
 fn first_newmtl_name(mtl_src: &str) -> Option<String> {
-    mtl_src
-        .lines()
-        .find_map(|line| {
-            let t = line.trim();
-            t.strip_prefix("newmtl ")
-                .map(|n| n.trim().to_string())
-                .filter(|n| !n.is_empty())
-        })
+    mtl_src.lines().find_map(|line| {
+        let t = line.trim();
+        t.strip_prefix("newmtl ")
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+    })
 }
 
 /// Parses Wavefront `.mtl` diffuse colors (`Kd r g b`) keyed by material name.
@@ -116,9 +113,18 @@ pub fn parse_mtl_str(src: &str) -> HashMap<String, [f32; 4]> {
             }
             Some("Kd") => {
                 if let Some(ref mat_name) = current {
-                    let r = parts.next().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.8);
-                    let g = parts.next().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.8);
-                    let b = parts.next().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.8);
+                    let r = parts
+                        .next()
+                        .and_then(|s| s.parse::<f32>().ok())
+                        .unwrap_or(0.8);
+                    let g = parts
+                        .next()
+                        .and_then(|s| s.parse::<f32>().ok())
+                        .unwrap_or(0.8);
+                    let b = parts
+                        .next()
+                        .and_then(|s| s.parse::<f32>().ok())
+                        .unwrap_or(0.8);
                     mats.insert(mat_name.clone(), [r, g, b, 1.0]);
                 }
             }
@@ -174,8 +180,14 @@ pub fn parse_obj_str(name: impl Into<String>, src: &str) -> Result<Mesh3D, Ruler
                 raw_pos.push([x, y, z]);
             }
             Some("vt") => {
-                let u = p_split.next().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
-                let v = p_split.next().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+                let u = p_split
+                    .next()
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .unwrap_or(0.0);
+                let v = p_split
+                    .next()
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .unwrap_or(0.0);
                 raw_uv.push([u, v]);
             }
             Some("vn") => {
@@ -193,7 +205,8 @@ pub fn parse_obj_str(name: impl Into<String>, src: &str) -> Result<Mesh3D, Ruler
                 }
                 let mut face_verts = Vec::with_capacity(face_tokens.len());
                 for tok in face_tokens {
-                    let v_idx = parse_obj_triplet(tok, raw_pos.len(), raw_uv.len(), raw_norm.len())?;
+                    let v_idx =
+                        parse_obj_triplet(tok, raw_pos.len(), raw_uv.len(), raw_norm.len())?;
                     if v_idx.2 > 0 {
                         had_normals = true;
                     }
@@ -527,7 +540,10 @@ fn parse_fbx_binary(name: String, bytes: &[u8]) -> Result<Mesh3D, Ruler3dError> 
                             model_names.insert(id, clean.clone());
                             model_transforms.insert(id, trs);
                             if mtype == "LimbNode" {
-                                limb_models.insert(id, (clean.clone(), trs.lcl_translation, trs.lcl_rotation_deg));
+                                limb_models.insert(
+                                    id,
+                                    (clean.clone(), trs.lcl_translation, trs.lcl_rotation_deg),
+                                );
                             }
                             // FBX 6.x binary stores Vertices/PolygonVertexIndex directly on Model nodes.
                             if let Some(m) = extract_fbx_raw_mesh(obj, id, clean)? {
@@ -610,8 +626,8 @@ fn parse_fbx_binary(name: String, bytes: &[u8]) -> Result<Mesh3D, Ruler3dError> 
             } else {
                 None
             };
-            if let Some((_, Some(c))) = mat_id
-                .and_then(|mid| material_nodes.iter().find(|&&(id, _)| id == mid))
+            if let Some((_, Some(c))) =
+                mat_id.and_then(|mid| material_nodes.iter().find(|&&(id, _)| id == mid))
             {
                 pick = Some(*c);
                 break;
@@ -692,7 +708,11 @@ fn parse_fbx_binary(name: String, bytes: &[u8]) -> Result<Mesh3D, Ruler3dError> 
             "FBX binary contains no renderable triangles".to_string(),
         ));
     }
-    if normals.len() != positions.len() || normals.iter().all(|n| Vec3::from_array(*n).length_squared() < 1e-6) {
+    if normals.len() != positions.len()
+        || normals
+            .iter()
+            .all(|n| Vec3::from_array(*n).length_squared() < 1e-6)
+    {
         normals = vec![[0.0, 1.0, 0.0]; positions.len()];
         recompute_smooth_normals(&positions, &indices, &mut normals);
     }
@@ -865,20 +885,20 @@ fn read_fbx_node(
 fn read_fbx_prop(bytes: &[u8], pos: &mut usize) -> Result<FbxProp, Ruler3dError> {
     let code = read_u8_at(bytes, pos)?;
     match code {
-        b'Y' => Ok(FbxProp::Int(i64::from(i16::from_le_bytes(
-            read_arr::<2>(bytes, pos)?,
-        )))),
+        b'Y' => Ok(FbxProp::Int(i64::from(i16::from_le_bytes(read_arr::<2>(
+            bytes, pos,
+        )?)))),
         b'C' => Ok(FbxProp::Int(i64::from(read_u8_at(bytes, pos)?))),
-        b'I' => Ok(FbxProp::Int(i64::from(i32::from_le_bytes(
-            read_arr::<4>(bytes, pos)?,
-        )))),
+        b'I' => Ok(FbxProp::Int(i64::from(i32::from_le_bytes(read_arr::<4>(
+            bytes, pos,
+        )?)))),
         b'L' => Ok(FbxProp::Int(i64::from_le_bytes(read_arr::<8>(bytes, pos)?))),
         b'F' => Ok(FbxProp::Float(f64::from(f32::from_le_bytes(
             read_arr::<4>(bytes, pos)?,
         )))),
-        b'D' => Ok(FbxProp::Float(f64::from_le_bytes(
-            read_arr::<8>(bytes, pos)?,
-        ))),
+        b'D' => Ok(FbxProp::Float(f64::from_le_bytes(read_arr::<8>(
+            bytes, pos,
+        )?))),
         b'S' | b'R' => {
             let len = read_u32_le(bytes, pos)? as usize;
             let end = pos
@@ -998,7 +1018,12 @@ fn extract_fbx_material_diffuse(mat: &FbxNode) -> Option<[f32; 4]> {
                     let g = p.props[5].as_f64().unwrap_or(0.8) as f32;
                     let b = p.props[6].as_f64().unwrap_or(0.8) as f32;
                     if r.is_finite() && g.is_finite() && b.is_finite() {
-                        return Some([r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0), 1.0]);
+                        return Some([
+                            r.clamp(0.0, 1.0),
+                            g.clamp(0.0, 1.0),
+                            b.clamp(0.0, 1.0),
+                            1.0,
+                        ]);
                     }
                 }
             }
@@ -1281,7 +1306,9 @@ fn collect_fbx_subdeformers(
         let mut v_idx = Vec::new();
         let mut weights = Vec::new();
         for c in &node.children {
-            if c.name == "Indexes" && let Some(FbxProp::IntArray(arr)) = c.props.first() {
+            if c.name == "Indexes"
+                && let Some(FbxProp::IntArray(arr)) = c.props.first()
+            {
                 v_idx = arr.clone();
             } else if c.name == "Weights"
                 && let Some(FbxProp::FloatArray(arr)) = c.props.first()
@@ -1358,7 +1385,13 @@ fn extract_fbx_model_transform(model: &FbxNode) -> FbxModelTransform {
                     }
                     continue;
                 }
-                let off = if p.props.len() >= 7 { 4 } else if p.props.len() >= 6 { 3 } else { continue };
+                let off = if p.props.len() >= 7 {
+                    4
+                } else if p.props.len() >= 6 {
+                    3
+                } else {
+                    continue;
+                };
                 let v = Vec3::new(
                     p.props[off].as_f64().unwrap_or(0.0) as f32,
                     p.props[off + 1].as_f64().unwrap_or(0.0) as f32,
@@ -1649,7 +1682,10 @@ fn assemble_fbx_rig(
             let Ok(local) = usize::try_from(vi) else {
                 continue;
             };
-            influences.entry(base + local).or_default().push((j16, w as f32));
+            influences
+                .entry(base + local)
+                .or_default()
+                .push((j16, w as f32));
         }
     }
 
@@ -1816,7 +1852,10 @@ fn parse_fbx_ascii(name: String, text: &str) -> Result<Mesh3D, Ruler3dError> {
     }
     // Keep authored per-face normals when the file provided any; only fall
     // back to smooth recomputation when none exist (mirrors the binary parser).
-    if normals.iter().all(|n| Vec3::from_array(*n).length_squared() < 1e-6) {
+    if normals
+        .iter()
+        .all(|n| Vec3::from_array(*n).length_squared() < 1e-6)
+    {
         normals = vec![[0.0, 1.0, 0.0]; positions.len()];
         recompute_smooth_normals(&positions, &indices, &mut normals);
     }
@@ -1875,7 +1914,10 @@ fn extract_ascii_fbx_block<'a>(text: &'a str, marker: &str) -> Result<&'a str, R
     let trimmed = rest.trim_start();
     // FBX 7.x uses `*count { a: v0,v1,... }`; FBX 6.1 places numbers directly after `Marker:`.
     if let Some(after_star) = trimmed.strip_prefix('*') {
-        let after_brace = after_star.find('{').map(|i| &after_star[i + 1..]).unwrap_or(after_star);
+        let after_brace = after_star
+            .find('{')
+            .map(|i| &after_star[i + 1..])
+            .unwrap_or(after_star);
         let body = if let Some(a_idx) = after_brace.find("a:") {
             &after_brace[a_idx + 2..]
         } else {
@@ -1888,12 +1930,13 @@ fn extract_ascii_fbx_block<'a>(text: &'a str, marker: &str) -> Result<&'a str, R
     } else if let Some(a_idx) = rest.find("a:") {
         let brace_pos = rest.find('}');
         let newline_pos = rest.find('\n');
-        let within_block = brace_pos.is_some_and(|b| a_idx < b) || newline_pos.is_none_or(|n| a_idx < n + 40);
+        let within_block =
+            brace_pos.is_some_and(|b| a_idx < b) || newline_pos.is_none_or(|n| a_idx < n + 40);
         if within_block {
             let body = &rest[a_idx + 2..];
-            let close = body
-                .find('}')
-                .ok_or_else(|| Ruler3dError::MalformedFbx(format!("unclosed block for {marker}")))?;
+            let close = body.find('}').ok_or_else(|| {
+                Ruler3dError::MalformedFbx(format!("unclosed block for {marker}"))
+            })?;
             Ok(&body[..close])
         } else {
             extract_bare_ascii_number_span(trimmed)
@@ -2006,11 +2049,7 @@ fn parse_obj_index(tok: &str, count: usize) -> Result<usize, Ruler3dError> {
     let v = tok
         .parse::<isize>()
         .map_err(|_| Ruler3dError::MalformedObj(format!("invalid OBJ index {tok}")))?;
-    let resolved = if v < 0 {
-        (count as isize) + 1 + v
-    } else {
-        v
-    };
+    let resolved = if v < 0 { (count as isize) + 1 + v } else { v };
     if resolved <= 0 || (resolved as usize) > count {
         return Err(Ruler3dError::MalformedObj(format!(
             "OBJ index {v} out of range (1..={count})"
@@ -2041,11 +2080,7 @@ fn parse_obj_triplet(
     Ok((p, t, n))
 }
 
-fn recompute_smooth_normals(
-    positions: &[[f32; 3]],
-    indices: &[u32],
-    normals: &mut [[f32; 3]],
-) {
+fn recompute_smooth_normals(positions: &[[f32; 3]], indices: &[u32], normals: &mut [[f32; 3]]) {
     let mut acc = vec![Vec3::ZERO; positions.len()];
     for tri in indices.as_chunks::<3>().0 {
         let i0 = tri[0] as usize;
@@ -2209,7 +2244,13 @@ Objects:  {
         write_prop_str(&mut uv_ref_p, "Direct");
 
         // Precompute exact child offsets by staging under each container:
-        fn finish_node(start_off: usize, name: &str, props: &[u8], num_props: u32, build_children: impl FnOnce(usize) -> Vec<u8>) -> Vec<u8> {
+        fn finish_node(
+            start_off: usize,
+            name: &str,
+            props: &[u8],
+            num_props: u32,
+            build_children: impl FnOnce(usize) -> Vec<u8>,
+        ) -> Vec<u8> {
             let child_start = start_off + 13 + name.len() + props.len();
             let children = build_children(child_start);
             let mut out = Vec::new();
@@ -2257,7 +2298,8 @@ Objects:  {
                     let m = finish_node(uc, "MappingInformationType", &uv_map_p, 1, |_| Vec::new());
                     uc += m.len();
                     u.extend_from_slice(&m);
-                    let r = finish_node(uc, "ReferenceInformationType", &uv_ref_p, 1, |_| Vec::new());
+                    let r =
+                        finish_node(uc, "ReferenceInformationType", &uv_ref_p, 1, |_| Vec::new());
                     uc += r.len();
                     u.extend_from_slice(&r);
                     let cnode = finish_node(uc, "UV", &uvp, 1, |_| Vec::new());
@@ -2304,8 +2346,11 @@ Objects:  {
         let tmp_dir = std::env::temp_dir().join("sloppaint_obj_missing_mtl");
         let _ = std::fs::create_dir_all(&tmp_dir);
         let obj_path = tmp_dir.join("missing_mtl.obj");
-        std::fs::write(&obj_path, "mtllib nonexistent.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")
-            .unwrap();
+        std::fs::write(
+            &obj_path,
+            "mtllib nonexistent.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n",
+        )
+        .unwrap();
         let obj_mesh = load_mesh_file(&obj_path).unwrap();
         assert_eq!(obj_mesh.indices, vec![0, 1, 2]);
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -2403,7 +2448,9 @@ Objects:  {
         write_prop_i64(&mut mp, id);
         write_prop_str(&mut mp, name);
         write_prop_str(&mut mp, mtype);
-        fbx_container(start, "Model", &mp, 3, |c| fbx_properties70_mixed(c, vecs, ints))
+        fbx_container(start, "Model", &mp, 3, |c| {
+            fbx_properties70_mixed(c, vecs, ints)
+        })
     }
 
     fn fbx_properties70(start: usize, entries: &[(&str, [f64; 3])]) -> Vec<u8> {
@@ -2655,19 +2702,13 @@ Objects:  {
         // Mesh A verts 0-1 follow Bone1 (joint 0), renormalized 0.7/0.3 → 1.0.
         for (v, sw) in mesh.skin_weights.iter().enumerate().take(2) {
             assert_eq!(sw.joints[0], 0, "mesh A vert {v}");
-            assert!(
-                (sw.weights[0] - 1.0).abs() < 1e-6,
-                "mesh A vert {v} weight"
-            );
+            assert!((sw.weights[0] - 1.0).abs() < 1e-6, "mesh A vert {v} weight");
         }
         // Mesh B verts 3-4 follow Bone2 (joint 1) — previously these read
         // mesh A's weight slot because cluster indexes collided.
         for (v, sw) in mesh.skin_weights.iter().enumerate().skip(3).take(2) {
             assert_eq!(sw.joints[0], 1, "mesh B vert {v}");
-            assert!(
-                (sw.weights[0] - 1.0).abs() < 1e-6,
-                "mesh B vert {v} weight"
-            );
+            assert!((sw.weights[0] - 1.0).abs() < 1e-6, "mesh B vert {v} weight");
         }
         // Unweighted vertices stay zero-weight (posed_vertices keeps them put).
         assert!(mesh.skin_weights[2].weights.iter().all(|&w| w == 0.0));
@@ -2756,10 +2797,7 @@ Objects:  {
         objects.extend_from_slice(&b);
 
         let fbx = fbx_file(objects, |cs| {
-            build_conn_nodes(
-                cs,
-                &[(6001, 6002), (6003, 6001), (6004, 6003), (6002, 0)],
-            )
+            build_conn_nodes(cs, &[(6001, 6002), (6003, 6001), (6004, 6003), (6002, 0)])
         });
         let mesh = parse_fbx_bytes("SkinXform", &fbx).unwrap();
         // World = T(10,0,0) · S(2,2,2): (1,0,0) → (12,0,0), (2,0,0) → (14,0,0).
@@ -2848,7 +2886,9 @@ Objects:  {
             }
             let m = fbx_model_node_mixed(cur, 7002, "Model::Tri", "Mesh", &vecs, &ints);
             objects.extend_from_slice(&m);
-            fbx_file(objects, |cs| build_conn_nodes(cs, &[(7001, 7002), (7002, 0)]))
+            fbx_file(objects, |cs| {
+                build_conn_nodes(cs, &[(7001, 7002), (7002, 0)])
+            })
         };
 
         // Default Xyz: Rz(90)·(1,0,0) → (0,1,0).
@@ -2856,9 +2896,11 @@ Objects:  {
         assert_close3(mesh.bind_positions[0], [0.0, 1.0, 0.0]);
 
         // PostRotation (0,90,0) composes inverted: Rz(90)·Ry(-90)·(1,0,0) → (0,0,1).
-        let mesh =
-            parse_fbx_bytes("RotPst", &build([0.0, 0.0, 90.0], Some([0.0, 90.0, 0.0]), None))
-                .unwrap();
+        let mesh = parse_fbx_bytes(
+            "RotPst",
+            &build([0.0, 0.0, 90.0], Some([0.0, 90.0, 0.0]), None),
+        )
+        .unwrap();
         assert_close3(mesh.bind_positions[0], [0.0, 0.0, 1.0]);
 
         // Order Xzy (X, then Z, then Y): Ry(90)·Rz(90)·Rx(90)·(1,0,0) → (0,1,0);

@@ -11,9 +11,9 @@ pub use history::{HistoryBuilder, HistoryEntry, HistoryStack, TilePatch};
 pub use selection::{SelectShape, SelectionMask, SelectionOp, SelectionOptions};
 pub use session::{ToolCommit, ToolSession};
 pub use tools::{
-    LiquifyMode, SmudgeMixMode, ToolKind, ToolParams, apply_blur_dab, apply_bucket_fill,
-    apply_eraser_dab, apply_lasso_fill, apply_liquify_dab, apply_smudge_dab, pick_color,
-    tiles_in_radius,
+    BucketFillPlan, LiquifyMode, SmudgeMixMode, ToolKind, ToolParams, apply_blur_dab,
+    apply_bucket_fill, apply_eraser_dab, apply_lasso_fill, apply_liquify_dab, apply_smudge_dab,
+    execute_bucket_fill, pick_color, plan_bucket_fill, tiles_in_radius,
 };
 pub use transform::{
     CanvasClipboard, FloatingTransform, TransformParams, copy_selected_pixels, cut_selected_pixels,

@@ -157,8 +157,7 @@ impl SelectionMask {
                         hits += 1;
                     }
                 }
-                data[(py - y0) as usize * w + (px - x0) as usize] =
-                    hits as f32 / offs.len() as f32;
+                data[(py - y0) as usize * w + (px - x0) as usize] = hits as f32 / offs.len() as f32;
             }
         }
         trim_mask([x0, y0, x1, y1], data)
@@ -205,8 +204,7 @@ impl SelectionMask {
                         hits += 1;
                     }
                 }
-                data[(py - y0) as usize * w + (px - x0) as usize] =
-                    hits as f32 / offs.len() as f32;
+                data[(py - y0) as usize * w + (px - x0) as usize] = hits as f32 / offs.len() as f32;
             }
         }
         trim_mask([x0, y0, x1, y1], data)

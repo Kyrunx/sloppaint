@@ -8,13 +8,18 @@ use std::collections::HashMap;
 
 use paint_core::wet_paint::BrushPresetParams;
 
-use crate::preset::{BrushDynamics, BrushIoError, BrushPack, BrushSourceFormat, ImportedBrush, TipBitmap};
+use crate::preset::{
+    BrushDynamics, BrushIoError, BrushPack, BrushSourceFormat, ImportedBrush, TipBitmap,
+};
 
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
 /// Parses a Clip Studio Paint `.sut` SQLite 3 archive from raw bytes.
-pub fn import_sut_bytes(pack_name: impl Into<String>, bytes: &[u8]) -> Result<BrushPack, BrushIoError> {
+pub fn import_sut_bytes(
+    pack_name: impl Into<String>,
+    bytes: &[u8],
+) -> Result<BrushPack, BrushIoError> {
     let pack_name = pack_name.into();
     let db = SqliteDb::parse(bytes)?;
 
@@ -234,9 +239,8 @@ pub fn import_sut_bytes(pack_name: impl Into<String>, bytes: &[u8]) -> Result<Br
                         .map(|m| m.tip.clone())
                 });
 
-            let wants_texture = use_texture.unwrap_or_else(|| {
-                explicit_tex_id.is_some() || dynamics.grain_depth > 0.0
-            });
+            let wants_texture = use_texture
+                .unwrap_or_else(|| explicit_tex_id.is_some() || dynamics.grain_depth > 0.0);
             let texture = if wants_texture {
                 explicit_tex_id
                     .and_then(|id| tex_by_id.get(&id).cloned())
@@ -289,7 +293,10 @@ fn bytes_contain_ascii_or_utf16le(haystack: &[u8], needle: &str) -> bool {
         .encode_utf16()
         .flat_map(|u| u.to_le_bytes())
         .collect();
-    !utf16_bytes.is_empty() && haystack.windows(utf16_bytes.len()).any(|w| w == utf16_bytes.as_slice())
+    !utf16_bytes.is_empty()
+        && haystack
+            .windows(utf16_bytes.len())
+            .any(|w| w == utf16_bytes.as_slice())
 }
 
 fn header_looks_like_thumbnail(preceding: &[u8]) -> bool {
@@ -460,13 +467,8 @@ impl<'a> SqliteDb<'a> {
                 _ => "",
             };
             let columns = parse_create_table_columns(sql);
-            db.tables.insert(
-                name,
-                SqliteTableMeta {
-                    root_page,
-                    columns,
-                },
-            );
+            db.tables
+                .insert(name, SqliteTableMeta { root_page, columns });
         }
 
         Ok(db)
@@ -509,7 +511,10 @@ impl<'a> SqliteDb<'a> {
         })
     }
 
-    fn collect_btree_rows(&self, page_num: u32) -> Result<Vec<(i64, Vec<SqliteValue>)>, BrushIoError> {
+    fn collect_btree_rows(
+        &self,
+        page_num: u32,
+    ) -> Result<Vec<(i64, Vec<SqliteValue>)>, BrushIoError> {
         let mut rows = Vec::new();
         self.visit_btree_page(page_num, &mut rows, 0)?;
         Ok(rows)
@@ -530,8 +535,10 @@ impl<'a> SqliteDb<'a> {
         let page = self.page_slice(page_num)?;
         let header_off = if page_num == 1 { 100 } else { 0 };
         let page_type = page[header_off];
-        let cell_count =
-            usize::from(u16::from_be_bytes([page[header_off + 3], page[header_off + 4]]));
+        let cell_count = usize::from(u16::from_be_bytes([
+            page[header_off + 3],
+            page[header_off + 4],
+        ]));
 
         match page_type {
             // Interior table B-tree page.
@@ -545,7 +552,8 @@ impl<'a> SqliteDb<'a> {
                 ]);
                 for i in 0..cell_count {
                     let ptr_off = ptr_start + i * 2;
-                    let cell_off = usize::from(u16::from_be_bytes([page[ptr_off], page[ptr_off + 1]]));
+                    let cell_off =
+                        usize::from(u16::from_be_bytes([page[ptr_off], page[ptr_off + 1]]));
                     if cell_off + 4 > self.page_size {
                         return Err(BrushIoError::InvalidSqlite(
                             "interior B-tree cell pointer out of bounds".to_string(),
@@ -573,7 +581,8 @@ impl<'a> SqliteDb<'a> {
                             "cell pointer array out of bounds".to_string(),
                         ));
                     }
-                    let cell_off = usize::from(u16::from_be_bytes([page[ptr_off], page[ptr_off + 1]]));
+                    let cell_off =
+                        usize::from(u16::from_be_bytes([page[ptr_off], page[ptr_off + 1]]));
                     let mut p = cell_off;
                     let (payload_len, p_len_sz) = read_varint(page, p)?;
                     p += p_len_sz;
@@ -583,12 +592,18 @@ impl<'a> SqliteDb<'a> {
                     let payload_size = usize::try_from(payload_len)
                         .map_err(|_| BrushIoError::Overflow("SQLite payload length"))?;
                     if payload_size > self.bytes.len().saturating_mul(2).min(64 * 1024 * 1024) {
-                        return Err(BrushIoError::Overflow("SQLite cell payload exceeds database size"));
+                        return Err(BrushIoError::Overflow(
+                            "SQLite cell payload exceeds database size",
+                        ));
                     }
                     let payload = if payload_size <= max_local {
-                        page.get(p..p + payload_size).ok_or_else(|| {
-                            BrushIoError::InvalidSqlite("inline cell payload out of bounds".to_string())
-                        })?.to_vec()
+                        page.get(p..p + payload_size)
+                            .ok_or_else(|| {
+                                BrushIoError::InvalidSqlite(
+                                    "inline cell payload out of bounds".to_string(),
+                                )
+                            })?
+                            .to_vec()
                     } else {
                         let k = min_local + ((payload_size - min_local) % (self.page_size - 4));
                         let inline_len = if k <= max_local { k } else { min_local };
@@ -677,9 +692,9 @@ fn decode_record(payload: &[u8]) -> Result<Vec<SqliteValue>, BrushIoError> {
         match st {
             0 => values.push(SqliteValue::Null),
             1 => {
-                let b = *payload
-                    .get(bp)
-                    .ok_or_else(|| BrushIoError::InvalidSqlite("truncated i8 column".to_string()))?;
+                let b = *payload.get(bp).ok_or_else(|| {
+                    BrushIoError::InvalidSqlite("truncated i8 column".to_string())
+                })?;
                 bp += 1;
                 values.push(SqliteValue::Int(i64::from(b as i8)));
             }
@@ -688,7 +703,9 @@ fn decode_record(payload: &[u8]) -> Result<Vec<SqliteValue>, BrushIoError> {
                     BrushIoError::InvalidSqlite("truncated i16 column".to_string())
                 })?;
                 bp += 2;
-                values.push(SqliteValue::Int(i64::from(i16::from_be_bytes([sl[0], sl[1]]))));
+                values.push(SqliteValue::Int(i64::from(i16::from_be_bytes([
+                    sl[0], sl[1],
+                ]))));
             }
             3 => {
                 let sl = payload.get(bp..bp + 3).ok_or_else(|| {
@@ -891,7 +908,11 @@ mod tests {
         rec
     }
 
-    fn build_leaf_page(page_size: usize, header_offset: usize, rows: &[(i64, Vec<SqliteValue>)]) -> Vec<u8> {
+    fn build_leaf_page(
+        page_size: usize,
+        header_offset: usize,
+        rows: &[(i64, Vec<SqliteValue>)],
+    ) -> Vec<u8> {
         let mut page = vec![0u8; page_size];
         page[header_offset] = 0x0D; // leaf table B-tree
         page[header_offset + 3..header_offset + 5]
@@ -911,8 +932,7 @@ mod tests {
             let ptr_off = header_offset + 8 + i * 2;
             page[ptr_off..ptr_off + 2].copy_from_slice(&(cursor as u16).to_be_bytes());
         }
-        page[header_offset + 5..header_offset + 7]
-            .copy_from_slice(&(cursor as u16).to_be_bytes());
+        page[header_offset + 5..header_offset + 7].copy_from_slice(&(cursor as u16).to_be_bytes());
         page
     }
 
@@ -1064,16 +1084,21 @@ mod tests {
             enc.set_depth(png::BitDepth::Eight);
             let mut writer = enc.write_header().expect("png header");
             let pixels = [
-                255, 255, 255, 255,
-                255,   0,   0, 255,
-                255,   0,   0, 255,
-                255, 255, 255, 255,
+                255, 255, 255, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 255, 255, 255,
             ];
             writer.write_image_data(&pixels).expect("png data");
         }
         let tip = TipBitmap::decode_tip_png(&png_bytes).expect("decode white-bg tip");
-        assert!(tip.alpha[0] < 0.01, "white corner must become transparent: {}", tip.alpha[0]);
-        assert!(tip.alpha[5] > 0.99, "black ink center must become opaque: {}", tip.alpha[5]);
+        assert!(
+            tip.alpha[0] < 0.01,
+            "white corner must become transparent: {}",
+            tip.alpha[0]
+        );
+        assert!(
+            tip.alpha[5] > 0.99,
+            "black ink center must become opaque: {}",
+            tip.alpha[5]
+        );
     }
 
     #[test]

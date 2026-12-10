@@ -147,7 +147,9 @@ fn apply_blend_rgb(b: [f32; 3], s: [f32; 3], mode: BlendMode) -> [f32; 3] {
         BlendMode::LinearBurn => core::array::from_fn(|i| (b[i] + s[i] - 1.0).max(0.0)),
         BlendMode::SoftLight => core::array::from_fn(|i| soft_light_ch(b[i], s[i])),
         BlendMode::HardLight => core::array::from_fn(|i| hard_light_ch(b[i], s[i])),
-        BlendMode::LinearLight => core::array::from_fn(|i| (b[i] + 2.0 * s[i] - 1.0).clamp(0.0, 1.0)),
+        BlendMode::LinearLight => {
+            core::array::from_fn(|i| (b[i] + 2.0 * s[i] - 1.0).clamp(0.0, 1.0))
+        }
         BlendMode::Difference => core::array::from_fn(|i| (b[i] - s[i]).abs()),
         BlendMode::Exclusion => core::array::from_fn(|i| b[i] + s[i] - 2.0 * b[i] * s[i]),
         BlendMode::Hue => set_lum(set_sat(s, sat(b)), lum(b)),
@@ -220,7 +222,11 @@ fn clip_color(mut c: [f32; 3]) -> [f32; 3] {
             *ch = l + ((*ch - l) * (1.0 - l)) / (x - l);
         }
     }
-    [c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0)]
+    [
+        c[0].clamp(0.0, 1.0),
+        c[1].clamp(0.0, 1.0),
+        c[2].clamp(0.0, 1.0),
+    ]
 }
 
 fn set_lum(c: [f32; 3], target_l: f32) -> [f32; 3] {
