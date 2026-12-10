@@ -160,6 +160,18 @@ public class SlopPaintActivity extends NativeActivity {
                 i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
                 return i;
             }
+            case KIND_OPEN_MODEL_3D:
+            case KIND_NEW_3DSLOP_MODEL:
+            case KIND_OPEN_3DSLOP: {
+                // .obj/.fbx/.3dslop have no registered MIME type on Android, so
+                // SAF can only offer all files; the staged name keeps the right
+                // extension via ensureDefaultExtension for the native loader.
+                Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                i.addCategory(Intent.CATEGORY_OPENABLE);
+                i.setType("*/*");
+                i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+                return i;
+            }
             default: {
                 Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
                 i.addCategory(Intent.CATEGORY_OPENABLE);
@@ -486,6 +498,11 @@ public class SlopPaintActivity extends NativeActivity {
             case KIND_OPEN_3DSLOP:
             case KIND_SAVE_3DSLOP:
                 return name + ".3dslop";
+            case KIND_OPEN_BRUSH:
+                return name + ".sut";
+            case KIND_OPEN_MODEL_3D:
+            case KIND_NEW_3DSLOP_MODEL:
+                return name + ".obj";
             default:
                 return name;
         }

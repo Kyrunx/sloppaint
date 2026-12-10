@@ -6,7 +6,8 @@ use std::collections::HashMap;
 use crate::timeline::AnimError;
 
 /// Encodes `frames_rgba8` (`width x height`) as a looping GIF89a animation with `delay_cs`
-/// hundredths-of-a-second per frame.
+/// hundredths-of-a-second per frame. Delays below 2cs are clamped to 2 — the GIF
+/// decoder minimum — which caps playback at 50 fps.
 pub fn encode_animated_gif(
     frames_rgba8: &[Vec<u8>],
     width: u32,

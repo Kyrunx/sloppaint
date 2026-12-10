@@ -715,7 +715,9 @@ impl Default for StudioState {
             recent_3dslop_files: Vec::new(),
             launcher_tab: 0,
             auto_ao_on_load: true,
-            ao_quality_samples: 16,
+            // Must be one of the AO Samples options (12/20/32) so a button
+            // renders selected on first open.
+            ao_quality_samples: 20,
             show_3d_scene_panel: false,
         }
     }
