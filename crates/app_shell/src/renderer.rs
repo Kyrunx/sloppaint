@@ -3591,11 +3591,21 @@ impl Renderer {
             .studio
             .tex_paint_size_preset
             .clamp(256, self.studio.max_gpu_tex_dim.clamp(256, 4096));
-        let doc = Document::new(sz, sz)
-            .unwrap_or_else(|_| Document::new(1, 1).unwrap_or_else(|_| unreachable!()));
+        // Both constructors only fail on zero/invalid dimensions and `sz` is
+        // clamped to >= 256, so failure is unreachable in practice; surface it
+        // as a typed status message instead of panicking.
+        let Ok(doc) = Document::new(sz.max(1), sz.max(1)) else {
+            self.studio.status_message =
+                Some("3D texture canvas could not be created".to_string());
+            return;
+        };
+        let Ok(timeline) = Timeline::new(1, 12.0) else {
+            self.studio.status_message =
+                Some("3D texture timeline could not be created".to_string());
+            return;
+        };
         self.doc = doc;
-        self.timeline = Timeline::new(1, 12.0)
-            .unwrap_or_else(|_| Timeline::new(1, 12.0).unwrap_or_else(|_| unreachable!()));
+        self.timeline = timeline;
         self.frame_docs.clear();
         self.frame_histories.clear();
         self.active_anim_frame = 0;

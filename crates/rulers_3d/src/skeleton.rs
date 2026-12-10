@@ -408,40 +408,51 @@ impl Mesh3D {
                     && uv[1].is_finite()
                     && (uv[0].abs() > 1e-4 || uv[1].abs() > 1e-4)
             });
-        if has_authored {
-            for uv in &mut self.uvs {
-                if !uv[0].is_finite() || !uv[1].is_finite() {
-                    *uv = [0.5, 0.5];
-                }
-            }
+        let (min_p, max_p) = self.bounding_box();
+        let ext = (max_p - min_p).max(Vec3::splat(1e-4));
+
+        if !has_authored {
+            self.uvs = (0..n).map(|i| self.box_project_uv(i, min_p, ext)).collect();
             return;
         }
 
-        let (min_p, max_p) = self.bounding_box();
-        let ext = (max_p - min_p).max(Vec3::splat(1e-4));
-        self.uvs = (0..n)
-            .map(|i| {
-                let p = (Vec3::from_array(self.bind_positions[i]) - min_p) / ext;
-                let nm = Vec3::from_array(
-                    self.bind_normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]),
-                );
-                let ax = nm.x.abs();
-                let ay = nm.y.abs();
-                let az = nm.z.abs();
-                // Pack 6 projection directions cleanly into a non-overlapping 3x2 UV atlas.
-                let (cell_u, cell_v, u_loc, v_loc) = if az >= ax && az >= ay {
-                    (if nm.z >= 0.0 { 0.0 } else { 1.0 }, 0.0, p.x, p.y)
-                } else if ax >= ay {
-                    (if nm.x >= 0.0 { 2.0 } else { 0.0 }, if nm.x >= 0.0 { 0.0 } else { 1.0 }, p.z, p.y)
-                } else {
-                    (if nm.y >= 0.0 { 1.0 } else { 2.0 }, 1.0, p.x, p.z)
-                };
-                let margin = 0.06f32;
-                let u = (cell_u + margin + u_loc.clamp(0.0, 1.0) * (1.0 - 2.0 * margin)) / 3.0;
-                let v = (cell_v + margin + v_loc.clamp(0.0, 1.0) * (1.0 - 2.0 * margin)) / 2.0;
-                [u, v]
-            })
-            .collect();
+        // Authored mesh: keep real UVs, but repair degenerate ones (non-finite
+        // or essentially zero) with box projection. A lone [0,0] UV in an
+        // otherwise-mapped file is a lost-UV artifact, not a real corner
+        // sample — leaving it pinned the vertex to the atlas origin, smearing
+        // whatever texel lives there across the whole panel during painting.
+        for i in 0..n {
+            let uv = self.uvs[i];
+            let degenerate = !uv[0].is_finite()
+                || !uv[1].is_finite()
+                || (uv[0].abs() <= 1e-4 && uv[1].abs() <= 1e-4);
+            if degenerate {
+                self.uvs[i] = self.box_project_uv(i, min_p, ext);
+            }
+        }
+    }
+
+    /// 6-panel box-projection UV for vertex `i`, packed into a non-overlapping 3x2 atlas.
+    fn box_project_uv(&self, i: usize, min_p: Vec3, ext: Vec3) -> [f32; 2] {
+        let p = (Vec3::from_array(self.bind_positions[i]) - min_p) / ext;
+        let nm = Vec3::from_array(
+            self.bind_normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]),
+        );
+        let ax = nm.x.abs();
+        let ay = nm.y.abs();
+        let az = nm.z.abs();
+        // Pack 6 projection directions cleanly into a non-overlapping 3x2 UV atlas.
+        let (cell_u, cell_v, u_loc, v_loc) = if az >= ax && az >= ay {
+            (if nm.z >= 0.0 { 0.0 } else { 1.0 }, 0.0, p.x, p.y)
+        } else if ax >= ay {
+            (if nm.x >= 0.0 { 2.0 } else { 0.0 }, if nm.x >= 0.0 { 0.0 } else { 1.0 }, p.z, p.y)
+        } else {
+            (if nm.y >= 0.0 { 1.0 } else { 2.0 }, 1.0, p.x, p.z)
+        };
+        let margin = 0.06f32;
+        let u = (cell_u + margin + u_loc.clamp(0.0, 1.0) * (1.0 - 2.0 * margin)) / 3.0;
+        let v = (cell_v + margin + v_loc.clamp(0.0, 1.0) * (1.0 - 2.0 * margin)) / 2.0;
+        [u, v]
     }
 
     /// Bakes soft per-vertex Ambient Occlusion (`0.0..=1.0`, `1.0` = unoccluded) over the current
@@ -471,7 +482,7 @@ impl Mesh3D {
         let mut tris: Vec<[Vec3; 3]> = Vec::with_capacity(active.len() / 3);
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); count];
 
-        for (ti, tri) in active.as_chunks::<3>().0.iter().enumerate() {
+        for tri in active.as_chunks::<3>().0.iter() {
             let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
             let (Some(v0), Some(v1), Some(v2)) = (verts.get(i0), verts.get(i1), verts.get(i2)) else {
                 continue;
@@ -488,7 +499,6 @@ impl Mesh3D {
             let p2 = Vec3::from_array(v2.position);
             let real_ti = tris.len();
             tris.push([p0, p1, p2]);
-            let _ = ti;
 
             let tmin = ((p0.min(p1).min(p2) - min_p) * inv_cell).floor();
             let tmax = ((p0.max(p1).max(p2) - min_p) * inv_cell).floor();
@@ -1407,5 +1417,49 @@ mod tests {
         // Enclosed crevice joints must darken below unoccluded crown (1.0).
         let min_ao = man.vertex_ao.iter().copied().fold(1.0f32, f32::min);
         assert!(min_ao < 0.99, "expected crevice darkening in mannequin AO, got min={min_ao}");
+    }
+
+    #[test]
+    fn ensure_valid_uvs_repairs_degenerate_zero_uvs_in_authored_meshes() {
+        // Authored mesh where two vertices lost their UVs (degenerate [0,0])
+        // and one is non-finite: the authored UVs must survive, and the
+        // degenerate ones must be box-projected instead of staying pinned to
+        // the atlas origin.
+        let mut mesh = Mesh3D {
+            name: "Mixed".to_string(),
+            bind_positions: vec![
+                [-1.0, -1.0, 0.0],
+                [1.0, -1.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [-1.0, 1.0, 0.0],
+            ],
+            bind_normals: vec![[0.0, 0.0, 1.0]; 4],
+            uvs: vec![[0.0, 0.0], [0.0, 0.0], [0.5, 0.5], [f32::NAN, 0.25]],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            skin_weights: Vec::new(),
+            material_color: [0.8, 0.8, 0.8, 1.0],
+            skeleton: Skeleton3D::default(),
+            parts: Vec::new(),
+            blendshapes: Vec::new(),
+            vertex_ao: Vec::new(),
+        };
+        mesh.ensure_valid_uvs();
+        assert_eq!(mesh.uvs.len(), 4);
+        // Authored UV untouched.
+        assert_eq!(mesh.uvs[2], [0.5, 0.5]);
+        // Degenerate + non-finite UVs are replaced with finite, in-range,
+        // non-origin values.
+        for i in [0usize, 1, 3] {
+            let uv = mesh.uvs[i];
+            assert!(uv[0].is_finite() && uv[1].is_finite(), "vert {i} non-finite");
+            assert!(uv[0] >= 0.0 && uv[0] <= 1.0 && uv[1] >= 0.0 && uv[1] <= 1.0, "vert {i} out of range");
+            assert!(
+                uv[0].abs() > 1e-4 || uv[1].abs() > 1e-4,
+                "vert {i} still degenerate: {uv:?}"
+            );
+        }
+        // The two zero-UV vertices share a normal, so they land on distinct
+        // panel cells based on position — they must not both sit at [0,0].
+        assert_ne!(mesh.uvs[0], mesh.uvs[1]);
     }
 }

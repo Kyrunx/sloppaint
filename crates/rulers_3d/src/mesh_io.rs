@@ -39,10 +39,21 @@ pub fn load_mesh_file(path: impl AsRef<Path>) -> Result<Mesh3D, Ruler3dError> {
                 if let Some(mtl_rel) = trimmed.strip_prefix("mtllib ") {
                     if let Some(parent) = path.parent() {
                         let mtl_path = parent.join(mtl_rel.trim());
-                        if let Ok(mtl_str) = std::fs::read_to_string(mtl_path)
-                            && let Some(c) = parse_mtl_str(&mtl_str).values().next()
-                        {
-                            mtl_color = Some(*c);
+                        if let Ok(mtl_str) = std::fs::read_to_string(mtl_path) {
+                            // Prefer the material the mesh actually references
+                            // (first `usemtl`), falling back to the first
+                            // material *defined* in the file. HashMap iteration
+                            // order would make multi-material picks random.
+                            let mats = parse_mtl_str(&mtl_str);
+                            mtl_color = first_usemtl_name(&text)
+                                .as_deref()
+                                .and_then(|u| mats.get(u))
+                                .or_else(|| {
+                                    first_newmtl_name(&mtl_str)
+                                        .as_deref()
+                                        .and_then(|f| mats.get(f))
+                                })
+                                .copied();
                         }
                     }
                     break;
@@ -60,6 +71,30 @@ pub fn load_mesh_file(path: impl AsRef<Path>) -> Result<Mesh3D, Ruler3dError> {
             path.display()
         ))),
     }
+}
+
+/// Name after the first `usemtl` statement in an OBJ document, if any.
+fn first_usemtl_name(obj_src: &str) -> Option<String> {
+    obj_src
+        .lines()
+        .find_map(|line| {
+            let t = line.trim();
+            t.strip_prefix("usemtl ")
+                .map(|n| n.trim().to_string())
+                .filter(|n| !n.is_empty())
+        })
+}
+
+/// Name after the first `newmtl` statement in an MTL document, if any.
+fn first_newmtl_name(mtl_src: &str) -> Option<String> {
+    mtl_src
+        .lines()
+        .find_map(|line| {
+            let t = line.trim();
+            t.strip_prefix("newmtl ")
+                .map(|n| n.trim().to_string())
+                .filter(|n| !n.is_empty())
+        })
 }
 
 /// Parses Wavefront `.mtl` diffuse colors (`Kd r g b`) keyed by material name.
@@ -305,6 +340,8 @@ struct FbxModelTransform {
     lcl_rotation_deg: Vec3,
     lcl_scaling: Vec3,
     pre_rotation_deg: Vec3,
+    post_rotation_deg: Vec3,
+    rotation_order: FbxRotationOrder,
     geom_translation: Vec3,
     geom_rotation_deg: Vec3,
     geom_scaling: Vec3,
@@ -317,6 +354,8 @@ impl Default for FbxModelTransform {
             lcl_rotation_deg: Vec3::ZERO,
             lcl_scaling: Vec3::ONE,
             pre_rotation_deg: Vec3::ZERO,
+            post_rotation_deg: Vec3::ZERO,
+            rotation_order: FbxRotationOrder::default(),
             geom_translation: Vec3::ZERO,
             geom_rotation_deg: Vec3::ZERO,
             geom_scaling: Vec3::ONE,
@@ -327,10 +366,14 @@ impl Default for FbxModelTransform {
 impl FbxModelTransform {
     fn node_matrix(self) -> Mat4 {
         let r_pre = fbx_euler_xyz_matrix(self.pre_rotation_deg);
-        let r_lcl = fbx_euler_xyz_matrix(self.lcl_rotation_deg);
+        let r_lcl = fbx_euler_matrix(self.rotation_order, self.lcl_rotation_deg);
+        // Pre/Post rotations always compose in XYZ order regardless of the
+        // node's RotationOrder (Blender import_fbx.py, assimp FBXConverter),
+        // and PostRotation applies inverted (`pst_rot.inverted_safe()`).
+        let r_pst = fbx_euler_xyz_matrix(self.post_rotation_deg).inverse();
         let t = Mat4::from_translation(self.lcl_translation);
         let s = Mat4::from_scale(safe_non_zero_scale(self.lcl_scaling));
-        t * r_pre * r_lcl * s
+        t * r_pre * r_lcl * r_pst * s
     }
 
     fn geometric_matrix(self) -> Mat4 {
@@ -356,6 +399,55 @@ fn fbx_euler_xyz_matrix(deg: Vec3) -> Mat4 {
         deg.y.to_radians(),
         deg.x.to_radians(),
     )
+}
+
+/// FBX `eEulerRotationOrder` codes (0-5 Euler, 6 spherical).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum FbxRotationOrder {
+    #[default]
+    Xyz,
+    Xzy,
+    Yzx,
+    Yxz,
+    Zxy,
+    Zyx,
+    /// FBX `eSphericXYZ` — not a real Euler composition; Blender treats it as XYZ.
+    Spherical,
+}
+
+impl FbxRotationOrder {
+    fn from_code(v: i64) -> Self {
+        match v {
+            1 => Self::Xzy,
+            2 => Self::Yzx,
+            3 => Self::Yxz,
+            4 => Self::Zxy,
+            5 => Self::Zyx,
+            6 => Self::Spherical,
+            _ => Self::Xyz,
+        }
+    }
+}
+
+/// Column-convention Euler composition for one FBX rotation order. FBX declares
+/// the axis applied *first* (`eulXYZ` applies X, then Y, then Z — matrix product
+/// Rz·Ry·Rx); glam's `from_euler` takes its arguments positionally per the order
+/// string, so each FBX order maps to the reversed glam order. Verified against
+/// assimp `GetRotationMatrix` (its `order` array is the declared order reversed
+/// for left-multiplication) and Blender's identity code→mode map with intrinsic
+/// Euler modes (`'ABC'` ≡ extrinsic `'CBA'` ≡ column product R_C·R_B·R_A).
+fn fbx_euler_matrix(order: FbxRotationOrder, deg: Vec3) -> Mat4 {
+    let (x, y, z) = (deg.x.to_radians(), deg.y.to_radians(), deg.z.to_radians());
+    match order {
+        FbxRotationOrder::Xyz | FbxRotationOrder::Spherical => {
+            Mat4::from_euler(EulerRot::ZYX, z, y, x)
+        }
+        FbxRotationOrder::Xzy => Mat4::from_euler(EulerRot::YZX, y, z, x),
+        FbxRotationOrder::Yzx => Mat4::from_euler(EulerRot::XZY, x, z, y),
+        FbxRotationOrder::Yxz => Mat4::from_euler(EulerRot::ZXY, z, x, y),
+        FbxRotationOrder::Zxy => Mat4::from_euler(EulerRot::YXZ, y, x, z),
+        FbxRotationOrder::Zyx => Mat4::from_euler(EulerRot::XYZ, x, y, z),
+    }
 }
 
 // ── Binary FBX Parser ────────────────────────────────────────────────────────────────────────────
@@ -398,6 +490,10 @@ fn parse_fbx_binary(name: String, bytes: &[u8]) -> Result<Mesh3D, Ruler3dError> 
     let mut subdeformers: HashMap<i64, (Vec<i64>, Vec<f64>)> = HashMap::new();
     let mut oo_links: Vec<(i64, i64)> = Vec::new();
     let mut material_color: Option<[f32; 4]> = None;
+    // All Material nodes in document order: (id, diffuse). The global color is
+    // resolved after Connections are parsed, preferring the material OO-linked
+    // to the first mesh instead of whichever node happens to come first.
+    let mut material_nodes: Vec<(i64, Option<[f32; 4]>)> = Vec::new();
 
     for top in &top_nodes {
         match top.name.as_str() {
@@ -438,8 +534,9 @@ fn parse_fbx_binary(name: String, bytes: &[u8]) -> Result<Mesh3D, Ruler3dError> 
                                 raw_meshes.push(m);
                             }
                         }
-                        "Material" if material_color.is_none() => {
-                            material_color = extract_fbx_material_diffuse(obj);
+                        "Material" => {
+                            let mid = obj.props.first().and_then(as_i64).unwrap_or(0);
+                            material_nodes.push((mid, extract_fbx_material_diffuse(obj)));
                         }
                         "Deformer" => {
                             // Clusters may be nested (e.g. under a `Skin` deformer
@@ -481,6 +578,51 @@ fn parse_fbx_binary(name: String, bytes: &[u8]) -> Result<Mesh3D, Ruler3dError> 
     };
 
     let parent_of: HashMap<i64, i64> = build_parent_map(&oo_links);
+
+    // Resolve the global material color deterministically: prefer the material
+    // OO-linked to the first mesh (or one of its ancestor models — exporters
+    // vary on which side of the connection the material sits); fall back to
+    // the first Material node with a diffuse in document order.
+    if material_color.is_none() && !material_nodes.is_empty() {
+        let mut candidates: Vec<i64> = Vec::new();
+        if let Some(first_geom) = raw_meshes.first().map(|m| m.geom_id) {
+            candidates.push(first_geom);
+            let mut cur = first_geom;
+            for _ in 0..16 {
+                match parent_of.get(&cur) {
+                    Some(&p) if p != 0 && !candidates.contains(&p) => {
+                        candidates.push(p);
+                        cur = p;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        let mut pick: Option<[f32; 4]> = None;
+        let is_material = |id: i64| material_nodes.iter().any(|&(mid, _)| mid == id);
+        for &(child, parent) in &oo_links {
+            // Material sits on either side of the connection depending on the
+            // exporting tool, so accept both orientations.
+            let mat_id = if candidates.contains(&child) && is_material(parent) {
+                Some(parent)
+            } else if candidates.contains(&parent) && is_material(child) {
+                Some(child)
+            } else {
+                None
+            };
+            if let Some((_, Some(c))) = mat_id
+                .and_then(|mid| material_nodes.iter().find(|&&(id, _)| id == mid))
+            {
+                pick = Some(*c);
+                break;
+            }
+        }
+        if pick.is_none() {
+            pick = material_nodes.iter().find_map(|&(_, c)| c);
+        }
+        material_color = pick;
+    }
+
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut normals: Vec<[f32; 3]> = Vec::new();
     let mut uvs: Vec<[f32; 2]> = Vec::new();
@@ -1208,6 +1350,14 @@ fn extract_fbx_model_transform(model: &FbxNode) -> FbxModelTransform {
         if c.name == "Properties70" || c.name == "Properties60" {
             for p in &c.children {
                 let pname = p.props.first().and_then(as_str).unwrap_or("");
+                if pname == "RotationOrder" {
+                    // Integer property: the value is the last numeric prop
+                    // (flag fields may add string/int entries before it).
+                    if let Some(v) = p.props.iter().rev().find_map(|q| q.as_f64()) {
+                        tr.rotation_order = FbxRotationOrder::from_code(v as i64);
+                    }
+                    continue;
+                }
                 let off = if p.props.len() >= 7 { 4 } else if p.props.len() >= 6 { 3 } else { continue };
                 let v = Vec3::new(
                     p.props[off].as_f64().unwrap_or(0.0) as f32,
@@ -1219,6 +1369,7 @@ fn extract_fbx_model_transform(model: &FbxNode) -> FbxModelTransform {
                     "Lcl Rotation" => tr.lcl_rotation_deg = v,
                     "Lcl Scaling" => tr.lcl_scaling = v,
                     "PreRotation" => tr.pre_rotation_deg = v,
+                    "PostRotation" => tr.post_rotation_deg = v,
                     "GeometricTranslation" => tr.geom_translation = v,
                     "GeometricRotation" => tr.geom_rotation_deg = v,
                     "GeometricScaling" => tr.geom_scaling = v,
@@ -1596,6 +1747,43 @@ fn parse_fbx_ascii(name: String, text: &str) -> Result<Mesh3D, Ruler3dError> {
             }
         });
 
+        // Mirror the UV layer extraction for LayerElementNormal so ASCII
+        // files with per-face (hard) normals keep them instead of collapsing
+        // to smooth-shaded vertices.
+        let n_section = find_ascii_key(local_section, "LayerElementNormal:")
+            .map(|i| &local_section[i..])
+            .unwrap_or(local_section);
+        let n_coords = extract_ascii_fbx_numbers(n_section, "Normals:").ok();
+        let n_indices = extract_ascii_fbx_ints(n_section, "NormalsIndex:").ok();
+        let n_mapping = extract_ascii_quoted_prop(n_section, "MappingInformationType:")
+            .map(|s| parse_mapping_mode(&s))
+            .unwrap_or(FbxMappingMode::ByPolygonVertex);
+        let n_ref = extract_ascii_quoted_prop(n_section, "ReferenceInformationType:")
+            .map(|s| parse_ref_mode(&s))
+            .unwrap_or(if n_indices.as_ref().is_some_and(|v| !v.is_empty()) {
+                FbxRefMode::IndexToDirect
+            } else {
+                FbxRefMode::Direct
+            });
+        let normal_layer = n_coords.and_then(|vecs| {
+            if vecs.len() < 3 {
+                None
+            } else {
+                let indices_vec = n_indices.unwrap_or_default();
+                let final_ref = if indices_vec.is_empty() && n_ref == FbxRefMode::IndexToDirect {
+                    FbxRefMode::Direct
+                } else {
+                    n_ref
+                };
+                Some(FbxLayerNormals {
+                    mapping: n_mapping,
+                    ref_mode: final_ref,
+                    vecs,
+                    indices: indices_vec,
+                })
+            }
+        });
+
         let raw_positions: Vec<[f32; 3]> = v_vals
             .as_chunks::<3>()
             .0
@@ -1608,7 +1796,7 @@ fn parse_fbx_ascii(name: String, text: &str) -> Result<Mesh3D, Ruler3dError> {
             positions: raw_positions,
             poly_indices: pidx,
             uv_layer,
-            normal_layer: None,
+            normal_layer,
         };
         build_fbx_submesh(
             &raw,
@@ -1626,8 +1814,12 @@ fn parse_fbx_ascii(name: String, text: &str) -> Result<Mesh3D, Ruler3dError> {
             "ASCII FBX contains no triangles".to_string(),
         ));
     }
-    normals = vec![[0.0, 1.0, 0.0]; positions.len()];
-    recompute_smooth_normals(&positions, &indices, &mut normals);
+    // Keep authored per-face normals when the file provided any; only fall
+    // back to smooth recomputation when none exist (mirrors the binary parser).
+    if normals.iter().all(|n| Vec3::from_array(*n).length_squared() < 1e-6) {
+        normals = vec![[0.0, 1.0, 0.0]; positions.len()];
+        recompute_smooth_normals(&positions, &indices, &mut normals);
+    }
     let idx_len = indices.len() as u32;
 
     Ok(Mesh3D {
@@ -2158,6 +2350,62 @@ Objects:  {
         fbx_leaf(start, "P", &props, 7)
     }
 
+    fn fbx_p_i64_node(start: usize, pname: &str, v: i64) -> Vec<u8> {
+        let mut props = Vec::new();
+        write_prop_str(&mut props, pname);
+        write_prop_str(&mut props, "Integer");
+        write_prop_str(&mut props, "");
+        write_prop_str(&mut props, "A+");
+        write_prop_i64(&mut props, v);
+        fbx_leaf(start, "P", &props, 5)
+    }
+
+    fn fbx_material_node(start: usize, id: i64, name: &str, kd: [f64; 3]) -> Vec<u8> {
+        let mut mp = Vec::new();
+        write_prop_i64(&mut mp, id);
+        write_prop_str(&mut mp, name);
+        write_prop_str(&mut mp, "Material");
+        fbx_container(start, "Material", &mp, 3, |c| {
+            fbx_properties70(c, &[("DiffuseColor", kd)])
+        })
+    }
+
+    fn fbx_properties70_mixed(
+        start: usize,
+        vecs: &[(&str, [f64; 3])],
+        ints: &[(&str, i64)],
+    ) -> Vec<u8> {
+        fbx_container(start, "Properties70", &[], 0, |mut pc| {
+            let mut ps = Vec::new();
+            for (pname, xyz) in vecs {
+                let p = fbx_p_node(pc, pname, *xyz);
+                pc += p.len();
+                ps.extend_from_slice(&p);
+            }
+            for (pname, v) in ints {
+                let p = fbx_p_i64_node(pc, pname, *v);
+                pc += p.len();
+                ps.extend_from_slice(&p);
+            }
+            ps
+        })
+    }
+
+    fn fbx_model_node_mixed(
+        start: usize,
+        id: i64,
+        name: &str,
+        mtype: &str,
+        vecs: &[(&str, [f64; 3])],
+        ints: &[(&str, i64)],
+    ) -> Vec<u8> {
+        let mut mp = Vec::new();
+        write_prop_i64(&mut mp, id);
+        write_prop_str(&mut mp, name);
+        write_prop_str(&mut mp, mtype);
+        fbx_container(start, "Model", &mp, 3, |c| fbx_properties70_mixed(c, vecs, ints))
+    }
+
     fn fbx_properties70(start: usize, entries: &[(&str, [f64; 3])]) -> Vec<u8> {
         fbx_container(start, "Properties70", &[], 0, |mut pc| {
             let mut ps = Vec::new();
@@ -2523,5 +2771,187 @@ Objects:  {
         assert_eq!(mesh.skin_weights[0].joints[0], 0);
         assert!((mesh.skin_weights[0].weights[0] - 1.0).abs() < 1e-6);
         assert_rest_pose_identity(&mesh);
+    }
+
+    fn assert_close3(actual: [f32; 3], expected: [f32; 3]) {
+        for (a, e) in actual.iter().zip(expected) {
+            assert!(
+                (a - e).abs() < 1e-4,
+                "got {actual:?}, expected {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fbx_euler_matrix_matches_axis_rotation_products() {
+        let deg = Vec3::new(30.0, 50.0, 70.0);
+        let (x, y, z) = (deg.x.to_radians(), deg.y.to_radians(), deg.z.to_radians());
+        let rx = Mat4::from_rotation_x(x);
+        let ry = Mat4::from_rotation_y(y);
+        let rz = Mat4::from_rotation_z(z);
+        // FBX declares the axis applied *first*, so the column-vector product
+        // is the declared order reversed. Verified against assimp
+        // GetRotationMatrix (its `order` array reverses for left-multiplication)
+        // and Blender's intrinsic Euler modes ('ABC' == extrinsic 'CBA').
+        let cases = [
+            (FbxRotationOrder::Xyz, rz * ry * rx),
+            (FbxRotationOrder::Xzy, ry * rz * rx),
+            (FbxRotationOrder::Yzx, rx * rz * ry),
+            (FbxRotationOrder::Yxz, rz * rx * ry),
+            (FbxRotationOrder::Zxy, ry * rx * rz),
+            (FbxRotationOrder::Zyx, rx * ry * rz),
+        ];
+        for (order, expected) in cases {
+            let got = fbx_euler_matrix(order, deg);
+            for col in 0..4 {
+                for row in 0..4 {
+                    assert!(
+                        (got.col(col)[row] - expected.col(col)[row]).abs() < 1e-5,
+                        "{order:?} element (col {col}, row {row}): got {} expected {}",
+                        got.col(col)[row],
+                        expected.col(col)[row]
+                    );
+                }
+            }
+        }
+        // Spherical is not a real Euler composition; treat it as XYZ.
+        assert_eq!(
+            fbx_euler_matrix(FbxRotationOrder::Spherical, deg),
+            fbx_euler_matrix(FbxRotationOrder::Xyz, deg)
+        );
+    }
+
+    #[test]
+    fn binary_fbx_honors_rotation_order_and_post_rotation() {
+        // One-triangle file whose Model node carries Lcl Rotation plus
+        // optional RotationOrder / PostRotation properties.
+        let build = |lcl_rot: [f64; 3], post: Option<[f64; 3]>, order: Option<i64>| -> Vec<u8> {
+            let mut cur = 27 + 13 + "Objects".len();
+            let mut objects = Vec::new();
+            let g = fbx_geometry_node(
+                cur,
+                7001,
+                "Geometry::Tri",
+                &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                &[0, 1, -3],
+                None,
+            );
+            cur += g.len();
+            objects.extend_from_slice(&g);
+            let mut vecs = vec![("Lcl Rotation", lcl_rot)];
+            if let Some(p) = post {
+                vecs.push(("PostRotation", p));
+            }
+            let mut ints = Vec::new();
+            if let Some(o) = order {
+                ints.push(("RotationOrder", o));
+            }
+            let m = fbx_model_node_mixed(cur, 7002, "Model::Tri", "Mesh", &vecs, &ints);
+            objects.extend_from_slice(&m);
+            fbx_file(objects, |cs| build_conn_nodes(cs, &[(7001, 7002), (7002, 0)]))
+        };
+
+        // Default Xyz: Rz(90)·(1,0,0) → (0,1,0).
+        let mesh = parse_fbx_bytes("RotXyz", &build([0.0, 0.0, 90.0], None, None)).unwrap();
+        assert_close3(mesh.bind_positions[0], [0.0, 1.0, 0.0]);
+
+        // PostRotation (0,90,0) composes inverted: Rz(90)·Ry(-90)·(1,0,0) → (0,0,1).
+        let mesh =
+            parse_fbx_bytes("RotPst", &build([0.0, 0.0, 90.0], Some([0.0, 90.0, 0.0]), None))
+                .unwrap();
+        assert_close3(mesh.bind_positions[0], [0.0, 0.0, 1.0]);
+
+        // Order Xzy (X, then Z, then Y): Ry(90)·Rz(90)·Rx(90)·(1,0,0) → (0,1,0);
+        // the naive Xyz reading (Rz·Ry·Rx) would give (0,0,-1) instead.
+        let mesh = parse_fbx_bytes("RotXzy", &build([90.0, 90.0, 90.0], None, Some(1))).unwrap();
+        assert_close3(mesh.bind_positions[0], [0.0, 1.0, 0.0]);
+        let mesh = parse_fbx_bytes("RotXyz2", &build([90.0, 90.0, 90.0], None, Some(0))).unwrap();
+        assert_close3(mesh.bind_positions[0], [0.0, 0.0, -1.0]);
+    }
+
+    #[test]
+    fn ascii_fbx_extracts_hard_normals_from_layer_element_normal() {
+        // Open-book mesh in ASCII form: two triangles sharing vertex 0 with
+        // opposite per-face normals. The ASCII parser must extract the normal
+        // layer (it previously discarded it and smooth-recomputed).
+        let ascii = "\
+; FBX 7.4.0 project file
+Objects:  {
+    Geometry: 1, \"Geometry::Book\", \"Mesh\" {
+        Vertices: *18 { a: 0,0,0, 1,0,0, 0,1,0, 0,0,0, -1,0,0, 0,-1,0 }
+        PolygonVertexIndex: *6 { a: 0,1,-3, 0,3,-5 }
+        LayerElementNormal: 0 {
+            MappingInformationType: \"ByPolygonVertex\"
+            ReferenceInformationType: \"Direct\"
+            Normals: *18 { a: 0,0,1, 0,0,1, 0,0,1, 0,0,-1, 0,0,-1, 0,0,-1 }
+        }
+    }
+}
+";
+        let mesh = parse_fbx_bytes("BookAscii", ascii.as_bytes()).unwrap();
+        // Vertex 0 appears in both faces; differing normals must not dedup it.
+        assert_eq!(mesh.bind_positions.len(), 6);
+        assert_eq!(mesh.bind_normals.len(), 6);
+        assert!((mesh.bind_normals[0][2] - 1.0).abs() < 1e-5);
+        assert!((mesh.bind_normals[3][2] + 1.0).abs() < 1e-5);
+        assert_eq!(mesh.bind_positions[0], mesh.bind_positions[3]);
+    }
+
+    #[test]
+    fn mtl_color_prefers_referenced_material_over_file_order() {
+        let mtl = "newmtl Blue\nKd 0 0 1\nnewmtl Red\nKd 1 0 0\n";
+        let obj = "usemtl Red\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+        let mats = parse_mtl_str(mtl);
+        let used = first_usemtl_name(obj);
+        let defined = first_newmtl_name(mtl);
+        assert_eq!(used.as_deref(), Some("Red"));
+        assert_eq!(defined.as_deref(), Some("Blue"));
+        // The referenced material wins over the first-defined one.
+        let picked = used
+            .as_deref()
+            .and_then(|u| mats.get(u))
+            .or_else(|| defined.as_deref().and_then(|f| mats.get(f)))
+            .copied();
+        assert_eq!(picked, Some([1.0, 0.0, 0.0, 1.0]));
+    }
+
+    #[test]
+    fn binary_fbx_picks_material_linked_to_first_mesh() {
+        // Two materials in document order; the first mesh is OO-linked to the
+        // *second* one, so the global color must come from the linked material
+        // instead of whichever Material node appears first.
+        let mut cur = 27 + 13 + "Objects".len();
+        let mut objects = Vec::new();
+        let g = fbx_geometry_node(
+            cur,
+            8001,
+            "Geometry::Tri",
+            &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            &[0, 1, -3],
+            None,
+        );
+        cur += g.len();
+        objects.extend_from_slice(&g);
+        let m = fbx_model_node(cur, 8002, "Model::Tri", "Mesh", &[]);
+        cur += m.len();
+        objects.extend_from_slice(&m);
+        // Material 9001 (green) comes first in document order but links to nothing.
+        let mat1 = fbx_material_node(cur, 9001, "Mat::Green", [0.0, 1.0, 0.0]);
+        cur += mat1.len();
+        objects.extend_from_slice(&mat1);
+        // Material 9002 (blue) is linked to Geometry::Tri.
+        let mat2 = fbx_material_node(cur, 9002, "Mat::Blue", [0.0, 0.0, 1.0]);
+        objects.extend_from_slice(&mat2);
+
+        let fbx = fbx_file(objects, |cs| {
+            build_conn_nodes(cs, &[(8001, 8002), (8002, 0), (8001, 9002)])
+        });
+        let mesh = parse_fbx_bytes("MatLink", &fbx).unwrap();
+        assert!(
+            (mesh.material_color[2] - 1.0).abs() < 1e-5,
+            "expected linked blue material, got {:?}",
+            mesh.material_color
+        );
+        assert!(mesh.material_color[0] < 1e-5 && mesh.material_color[1] < 1e-5);
     }
 }
