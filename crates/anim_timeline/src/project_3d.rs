@@ -14,6 +14,12 @@ use crate::timeline::AnimError;
 const PROJECT_3D_MAGIC_V1: &[u8; 8] = b"3DSLP001";
 const PROJECT_3D_MAGIC_V2: &[u8; 8] = b"3DSLP002";
 
+/// Texture dimension bounds for `.3dslop` projects. The paint texture is uploaded
+/// as `Rgba32Float` (16 bytes/texel), so 8192² would need ~1 GiB of VRAM and can
+/// exceed device limits; the app itself never creates documents beyond this range.
+const MIN_TEX_DIM: u32 = 64;
+const MAX_TEX_DIM: u32 = 4096;
+
 /// Complete saveable 3D texture-painting workspace holding mesh geometry, UVs, camera, and texture layers.
 #[derive(Debug, Clone)]
 pub struct Slop3dProject {
@@ -137,8 +143,15 @@ pub fn decode_slop3d_project(bytes: &[u8]) -> Result<Slop3dProject, AnimError> {
             ));
         }
     };
-    let tex_width = r.read_u32()?.clamp(64, 8192);
-    let tex_height = r.read_u32()?.clamp(64, 8192);
+    let tex_width = r.read_u32()?;
+    let tex_height = r.read_u32()?;
+    if !(MIN_TEX_DIM..=MAX_TEX_DIM).contains(&tex_width)
+        || !(MIN_TEX_DIM..=MAX_TEX_DIM).contains(&tex_height)
+    {
+        return Err(AnimError::InvalidConfig(
+            ".3dslop texture dimensions outside the supported 64..=4096 range",
+        ));
+    }
     let model_source = r.read_str()?;
 
     let target = [r.read_f32()?, r.read_f32()?, r.read_f32()?];
@@ -321,5 +334,39 @@ mod tests {
             g.get_tile(c).unwrap().get_pixel(lx, ly).unwrap(),
             [0.9, 0.3, 0.2, 1.0]
         );
+    }
+
+    #[test]
+    fn decode_rejects_texture_dims_outside_64_to_4096() {
+        let header = |w: u32, h: u32| {
+            let mut b = Vec::from(&b"3DSLP002"[..]);
+            b.extend_from_slice(&w.to_le_bytes());
+            b.extend_from_slice(&h.to_le_bytes());
+            b
+        };
+        // 8192² Rgba32Float would need ~1 GiB VRAM and desynced the paint texture
+        // from `ensure_paint_texture`'s 4096 clamp — must reject instead of clamp.
+        let err = decode_slop3d_project(&header(8192, 256)).unwrap_err();
+        let AnimError::InvalidConfig(msg) = &err else {
+            panic!("expected InvalidConfig, got {err:?}");
+        };
+        assert!(msg.contains("outside the supported"), "unexpected msg: {msg}");
+
+        // Too-small dims are rejected the same way.
+        let err = decode_slop3d_project(&header(32, 256)).unwrap_err();
+        assert!(matches!(err, AnimError::InvalidConfig(_)));
+
+        // Boundary values pass the dimension check (they then fail on the truncated
+        // buffer with the EOF error, which proves the dims were accepted).
+        let err = decode_slop3d_project(&header(64, 64)).unwrap_err();
+        let AnimError::InvalidConfig(msg) = &err else {
+            panic!("expected InvalidConfig, got {err:?}");
+        };
+        assert!(msg.contains("unexpected EOF"), "unexpected msg: {msg}");
+        let err = decode_slop3d_project(&header(4096, 4096)).unwrap_err();
+        let AnimError::InvalidConfig(msg) = &err else {
+            panic!("expected InvalidConfig, got {err:?}");
+        };
+        assert!(msg.contains("unexpected EOF"), "unexpected msg: {msg}");
     }
 }
