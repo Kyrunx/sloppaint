@@ -1,0 +1,4 @@
+module AppShellFFI {
+    header "app_shell_ios.h"
+    export *
+}

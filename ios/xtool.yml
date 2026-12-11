@@ -1,0 +1,4 @@
+version: 1
+bundleID: com.sloppaint.app
+product: SlopPaintApp
+infoPath: Info.plist
