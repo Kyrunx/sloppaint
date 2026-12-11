@@ -730,7 +730,7 @@ mod tests {
     use crate::onion_skin::OnionStepMode;
     use crate::timeline::{AudioCueMarker, FrameTag, PlaybackLoopMode};
     use layer_psd::Layer;
-    use paint_core::TileCoord;
+    use paint_core::{CanvasBackground, TileCoord};
     use std::collections::{BTreeMap, HashSet};
 
     /// Rich project exercising groups, adjustments, blend modes, opacity,
@@ -1096,6 +1096,109 @@ mod tests {
             );
             assert_eq!(m._pad, 0.0);
         }
+    }
+
+    /// Batch C.2: canvas backgrounds (checkerboard / solid / tiled texture)
+    /// round-trip through the v2 codec. Two frames share one tiled texture so
+    /// the asset-table dedup `Duplicate` path is exercised alongside `Absent`.
+    #[test]
+    fn v2_round_trip_preserves_canvas_backgrounds() {
+        let rgba: Vec<u8> = (0..4 * 4 * 4).map(|i| (i % 251) as u8).collect();
+        let tiled = || CanvasBackground::TiledTexture {
+            rgba: rgba.clone(),
+            width: 4,
+            height: 4,
+            tile_scale: 128.0,
+            tint: [0.9, 0.8, 0.7, 1.0],
+            paper_tooth: 0.65,
+        };
+
+        let mut doc0 = Document::new(64, 64).unwrap();
+        doc0.background = tiled();
+        let mut doc1 = Document::new(64, 64).unwrap();
+        doc1.background = CanvasBackground::SolidColor {
+            tint: [0.25, 0.5, 0.75, 1.0],
+        };
+        let mut doc2 = Document::new(64, 64).unwrap();
+        doc2.background = CanvasBackground::TransparentCheckerboard;
+        let mut doc3 = Document::new(64, 64).unwrap();
+        doc3.background = tiled(); // identical pixels -> asset-table duplicate
+
+        let project = SlopProject {
+            width: 64,
+            height: 64,
+            timeline: Timeline::new(4, 12.0).unwrap(),
+            frame_docs: BTreeMap::from([(0, doc0), (1, doc1), (2, doc2), (3, doc3)]),
+            export_excluded: HashSet::new(),
+        };
+
+        let v2 = encode_slop_project(&project).unwrap();
+        assert!(v2.starts_with(b"SLOP\x02"));
+        let loaded = decode_slop_project(&v2).unwrap();
+
+        // Frames 0 and 3: tiled texture survives pixel-for-pixel (Absent + Duplicate).
+        for frame in [0u32, 3] {
+            match &loaded.frame_docs[&frame].background {
+                CanvasBackground::TiledTexture {
+                    rgba: got,
+                    width,
+                    height,
+                    tile_scale,
+                    tint,
+                    paper_tooth,
+                } => {
+                    assert_eq!((*width, *height), (4, 4), "frame {frame}");
+                    assert_eq!(got, &rgba, "frame {frame}");
+                    assert!((tile_scale - 128.0).abs() < 1e-6, "frame {frame}");
+                    assert!((paper_tooth - 0.65).abs() < 1e-6, "frame {frame}");
+                    let expected = [0.9f32, 0.8, 0.7, 1.0];
+                    for c in 0..4 {
+                        assert!((tint[c] - expected[c]).abs() < 1e-6, "frame {frame}");
+                    }
+                }
+                other => panic!("frame {frame}: expected tiled background, got {other:?}"),
+            }
+        }
+
+        // Frame 1: solid color.
+        assert_eq!(
+            loaded.frame_docs[&1].background,
+            CanvasBackground::SolidColor {
+                tint: [0.25, 0.5, 0.75, 1.0]
+            }
+        );
+
+        // Frame 2: checkerboard.
+        assert_eq!(
+            loaded.frame_docs[&2].background,
+            CanvasBackground::TransparentCheckerboard
+        );
+    }
+
+    /// Batch C.2: legacy v1 files carry no background field; loading one
+    /// yields the default transparent-checkerboard background (backward
+    /// compatibility) rather than failing or reading garbage.
+    #[test]
+    fn v1_file_decodes_to_default_checkerboard_background() {
+        let mut doc = Document::new(32, 32).unwrap();
+        doc.background = CanvasBackground::SolidColor {
+            tint: [0.1, 0.2, 0.3, 1.0],
+        };
+        let project = SlopProject {
+            width: 32,
+            height: 32,
+            timeline: Timeline::new(1, 12.0).unwrap(),
+            frame_docs: BTreeMap::from([(0, doc)]),
+            export_excluded: HashSet::new(),
+        };
+
+        let v1 = encode_slop_project_v1(&project).unwrap();
+        assert!(v1.starts_with(b"SLOP0001"));
+        let loaded = decode_slop_project(&v1).unwrap();
+        assert_eq!(
+            loaded.frame_docs[&0].background,
+            CanvasBackground::TransparentCheckerboard
+        );
     }
 
     /// Batch B.2 (3): realistic 1024x1024 multi-layer canvas (16 tiles per

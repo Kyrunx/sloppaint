@@ -34,6 +34,8 @@ static ANDROID_ANIM_TREE_URI: Mutex<Option<String>> = Mutex::new(None);
 pub fn dialog_kind_to_android_id(kind: DialogKind) -> i32 {
     match kind {
         DialogKind::OpenBrush => 0,
+        DialogKind::OpenBrushTipImage => 18,
+        DialogKind::OpenBrushGrainImage => 19,
         DialogKind::PickBrushDir => 1,
         DialogKind::OpenPsd => 2,
         DialogKind::SavePsd => 3,
@@ -51,6 +53,7 @@ pub fn dialog_kind_to_android_id(kind: DialogKind) -> i32 {
         DialogKind::New3dSlopModel => 15,
         DialogKind::SaveGif => 16,
         DialogKind::Save3dRenderPng => 17,
+        DialogKind::OpenCanvasBgTexture => 20,
     }
 }
 
@@ -76,6 +79,9 @@ pub fn android_id_to_dialog_kind(id: i32) -> Option<DialogKind> {
         15 => Some(DialogKind::New3dSlopModel),
         16 => Some(DialogKind::SaveGif),
         17 => Some(DialogKind::Save3dRenderPng),
+        18 => Some(DialogKind::OpenBrushTipImage),
+        19 => Some(DialogKind::OpenBrushGrainImage),
+        20 => Some(DialogKind::OpenCanvasBgTexture),
         _ => None,
     }
 }
@@ -1314,6 +1320,9 @@ mod tests {
             DialogKind::New3dSlopModel,
             DialogKind::SaveGif,
             DialogKind::Save3dRenderPng,
+            DialogKind::OpenBrushTipImage,
+            DialogKind::OpenBrushGrainImage,
+            DialogKind::OpenCanvasBgTexture,
         ];
         for kind in all {
             let id = dialog_kind_to_android_id(kind);

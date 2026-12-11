@@ -15,11 +15,26 @@ struct CanvasUniforms {
     is_srgb_surface: u32,
     camera_cos_rot: f32,
     camera_sin_rot: f32,
+    // Phase C.2 canvas background (96-byte block; matches app_shell's
+    // `CanvasUniforms` repr(C) layout exactly).
+    bg_mode: u32,        // 0 = checkerboard paper, 1 = solid tint, 2 = tiled texture
+    bg_tile_scale: f32,  // canvas pixels per texture repeat (tiled mode)
+    bg_paper_tooth: f32, // impasto tooth coupling strength (tiled mode)
+    _bg_pad0: f32,       // align bg_tint to a 16-byte boundary
+    bg_tint: vec4<f32>,  // linear-RGBA solid tint / texture tint
+    bg_tex_size: vec2<f32>, // tiled texture pixel dimensions
+    _bg_pad1: vec2<f32>, // round the block up to 96 bytes
 }
 
 @group(0) @binding(0) var<uniform> uniforms: CanvasUniforms;
 @group(1) @binding(0) var tile_pixels: texture_2d<f32>;
 @group(1) @binding(1) var tile_medium: texture_2d<f32>;
+// Background texture + sampler (tiled mode). Declared in group 1 at bindings
+// 2/3 so the tile pipeline's group-1 layout (bindings 0/1) is untouched; the
+// bg pipeline binds a dedicated layout exposing only these two bindings and
+// always binds a 1x1 white fallback so the binding is never empty.
+@group(1) @binding(2) var bg_texture: texture_2d<f32>;
+@group(1) @binding(3) var bg_sampler: sampler;
 
 struct TilePush {
     tile_origin_x: f32,
@@ -87,7 +102,23 @@ fn fs_bg(in: VertexOut) -> @location(0) vec4<f32> {
         return vec4<f32>(encode_output(desk), 1.0);
     }
 
-    // Subtle paper-white canvas with soft grid hint
+    // Inside document bounds: render the selected canvas background mode.
+    if uniforms.bg_mode == 1u {
+        // Solid color fill (linear tint already in uniform space).
+        return vec4<f32>(encode_output(uniforms.bg_tint.rgb), 1.0);
+    }
+
+    if uniforms.bg_mode == 2u {
+        // Seamless tiled texture multiplied by its tint. UVs repeat every
+        // `bg_tile_scale` canvas pixels; the sampler address mode is Repeat.
+        let scale = max(uniforms.bg_tile_scale, 1.0);
+        let uv = canvas_px / scale;
+        let tex = textureSample(bg_texture, bg_sampler, uv);
+        let bg_linear = tex.rgb * uniforms.bg_tint.rgb;
+        return vec4<f32>(encode_output(bg_linear), 1.0);
+    }
+
+    // Mode 0 (default): subtle paper-white canvas with soft grid hint.
     let cx = floor(canvas_px.x / 32.0);
     let cy = floor(canvas_px.y / 32.0);
     let sum = cx + cy;
@@ -157,7 +188,13 @@ fn fs_tile(in: TileVertexOut) -> @location(0) vec4<f32> {
         let h_d = textureLoad(tile_medium, down, 0).y;
         let normal = normalize(vec3<f32>((h_c - h_r) * uniforms.impasto_strength, (h_c - h_d) * uniforms.impasto_strength, 1.0));
         let light_dir = normalize(vec3<f32>(-0.5, -0.6, 0.62));
-        let shade = clamp(0.85 + dot(normal, light_dir) * 0.25, 0.65, 1.25);
+        var shade = clamp(0.85 + dot(normal, light_dir) * 0.25, 0.65, 1.25);
+        // Optional paper-tooth coupling: a toothy tiled-paper background
+        // expands impasto contrast around the mid pivot so paint reads as
+        // sitting on textured paper. `bg_paper_tooth == 0` (the checkerboard
+        // and solid modes) leaves the shade an exact no-op.
+        let tooth = clamp(uniforms.bg_paper_tooth, 0.0, 1.0);
+        shade = mix(shade, clamp(0.5 + (shade - 0.5) * (1.0 + 0.6 * tooth), 0.6, 1.3), tooth);
         rgb = rgb * shade;
     }
 

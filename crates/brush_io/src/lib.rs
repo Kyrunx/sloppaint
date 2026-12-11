@@ -12,7 +12,8 @@ use std::path::Path;
 
 pub use abr::import_abr_bytes;
 pub use preset::{
-    BrushDynamics, BrushIoError, BrushPack, BrushSourceFormat, ImportedBrush, TipBitmap,
+    BrushDynamics, BrushIoError, BrushPack, BrushSourceFormat, ImportedBrush, RasterMask,
+    TipBitmap, UnifiedBrushPreset,
 };
 pub use procreate::{import_procreate_bytes, import_procreate_dir};
 pub use store::{

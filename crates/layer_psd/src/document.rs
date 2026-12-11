@@ -1,7 +1,7 @@
 //! Layer hierarchy, clipping masks, alpha lock, value-check overlay,
 //! and document compositing.
 
-use paint_core::TileGrid;
+use paint_core::{CanvasBackground, TileGrid};
 use paint_pigment::LinearRgba;
 
 use crate::adjustments::{ValueCorrection, apply_correction};
@@ -113,6 +113,8 @@ pub struct Document {
     pub active_layer: LayerId,
     /// When `true`, flattening applies a grayscale Rec. 709 value check overlay.
     pub value_check_overlay: bool,
+    /// Canvas background rendered underneath Layer 0 (checkerboard/solid/tiled).
+    pub background: CanvasBackground,
     next_id: u64,
 }
 
@@ -133,6 +135,7 @@ impl Document {
             layers: vec![first],
             active_layer: LayerId(1),
             value_check_overlay: false,
+            background: CanvasBackground::default(),
             next_id: 2,
         })
     }

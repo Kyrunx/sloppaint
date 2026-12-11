@@ -1,7 +1,7 @@
 # PHASE_STATE.md
 
-- **Current Phase:** Phase C (Custom Brush Head Textures & Base Background)
-- **Current Batch:** C.1
+- **Current Phase:** Phase D (Text Tool)
+- **Current Batch:** D.1
 - **Last Clean Commit:** `<short-sha>`
 
 ## Completed Foundation (Phases 0–7)
@@ -16,9 +16,9 @@
 - [x] **Phase B: `.slop` Project File Compression (Near-`.psd` Size)**
   - [x] **B.1–B.3:** Compact `.slop` v2 codec (`SLOP\x02` magic + header flags) with v1 (`SLOP0001`) auto-detect on load and the v1 writer preserved as `encode_slop_project_v1` fixtures: empty-tile elision (coords kept, payload dropped, reconstructed dirty on load), adaptive dry-RGBA8/wet-RGBA16F tile packing, planar channel layout + `flate2` deflate per tile, FNV-1a-64 content-addressed asset dedup (collision-safe inline fallback). `save_slop_project` always writes v2; `load_slop_project` reads v1+v2; `app_shell` marks every restored `TileCoord` dirty on install/session-restore so `GpuTileCache` re-uploads cleanly. Tests: legacy v1 full-fidelity, v2 round-trip (empty/dry/wet/negative coords), 1024²×3-layer benchmark **88,081,024 B → 6,486 B (99.99% smaller)**, corrupt/truncation typed-error suite. Gate: `cargo fmt --check` + `clippy -D warnings` clean; `cargo test --workspace` 194 passed / 0 failed / 1 ignored. *Note: the `.slop` serializer lives in `anim_timeline/src/project.rs` + new `project_v2.rs` (it owns `SlopProject`; `layer_psd` has no project IO and stays pure) — `layer_psd` gate (14 tests) passes unchanged; existing `flate2` dep reused, no new dependencies.*
 
-- [ ] **Phase C: Custom Brush Head Textures & Base Background Texture/Fill**
-  - [ ] **C.1:** Runtime custom `tip_mask` & `grain_mask` texture loading and binding in `paint_dab.wgsl` (`brush_io`, `app_shell`).
-  - [ ] **C.2:** `CanvasBackground` (`SolidColor`, `TransparentCheckerboard`, `TiledTexture`) rendered under Layer 0 in `canvas_composite.wgsl` with optional surface tooth interaction (`paint_core`, `app_shell`).
+- [x] **Phase C: Custom Brush Head Textures & Base Background Texture/Fill**
+  - [x] **C.1:** Runtime custom `tip_mask` & `grain_mask` texture loading and binding in `paint_dab.wgsl` (`brush_io`, `app_shell`). *(Shader binding 4/5 + `set_brush_tip`/`set_brush_grain` already existed; added `TipBitmap::from_rgba_bytes`/`from_image_bytes` (image crate, png/jpeg/bmp/webp), `ImportedBrush::set_custom_tip`/`set_custom_grain`, spec aliases `RasterMask = TipBitmap` / `UnifiedBrushPreset = ImportedBrush` (task naming mapped onto real types), Brush Editor ColorGrain/Taper "Load Tip/Grain Image…" + Reset buttons, `DialogKind::OpenBrushTipImage`/`OpenBrushGrainImage` across zenity/kdialog/PowerShell/macOS/Android SAF (kinds 18/19) + in-app browser filter, renderer decode→preset→GPU re-upload→library save. Gate: `cargo test -p brush_io` 21 passed; `cargo check --workspace --all-targets` clean.)*
+  - [x] **C.2:** `CanvasBackground` (`SolidColor`, `TransparentCheckerboard`, `TiledTexture`) rendered under Layer 0 in `canvas_compose.wgsl` with optional surface tooth interaction (`paint_core`, `app_shell`). *(New `paint_core::CanvasBackground` enum (derived `Default` = checkerboard) + `layer_psd::Document.background` source-of-truth field; `fs_bg` mode branches (checkerboard byte-identical to old paper / solid `bg_tint` / tiled texture × tint, sRGB→linear) + gated paper-tooth in `fs_tile` (tooth=0 exact no-op); `CanvasUniforms` 48→96 B with explicit padding + `CanvasBgParams` (`Pod`, `#[repr(C)]`); bg texture+sampler at group-1 bindings 2/3 with 1×1 white fallback always bound (wgpu-core 30 permits unused layout bindings per entry point); texture persistence as raw sRGB RGBA through the Phase-B `AssetTable` (flate2 + FNV-1a-64 dedup + inline fallback) under v2 header flag `V2_HEADER_HAS_BACKGROUND` (flagless old v2 files decode to default checkerboard; v1 codec untouched); `self.doc.background` propagated to every `frame_docs` at load/mutation time (`propagate_background_to_frames`/`apply_canvas_background`/`apply_canvas_bg_params`); lightweight `update_canvas_bg_params` GPU push so tint/scale/tooth slider drags skip texture re-upload; UI: "Canvas Background" window (View-menu toggle, mode selectable, sRGBA tint picker, texture import dialog, tile-scale + paper-tooth sliders) + `DialogKind::OpenCanvasBgTexture` (zenity/kdialog/PowerShell/macOS/Android SAF kind 20) + in-app browser filter. Gate: `cargo fmt --all` clean; `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo test --workspace` **208 passed / 0 failed / 1 ignored** (paint_core 34 incl. 4 new background tests, anim_timeline 23 incl. v2 bg round-trip + flagless-v2 default, app_shell 62+1 incl. 2 real-GPU bg-render tests + naga WGSL validation, layer_psd 14, brush_io 21).)*
 
 - [ ] **Phase D: Text Tool**
   - [ ] **D.1:** Pure-Rust glyph rasterizer (`fontdue` / `ab_glyph`) + `TextLayerData` metadata and `TileGrid` rasterization with `UndoStack` integration (`tools_engine`, `layer_psd`).
@@ -31,8 +31,9 @@
 
 ## Active Blockers & Next Action
 - **Blockers:** None.
-- **Next command / batch:** Execute **Batch C.1** (runtime custom `tip_mask` & `grain_mask` texture loading and binding in `paint_dab.wgsl` — `brush_io`, `app_shell`).
-- **Note:** Phase B v2 asset table (`anim_timeline/src/project_v2.rs`: `AssetTable`, FNV-1a-64, planar f16/RGBA8 helpers) is reusable infrastructure for Phase C embedded texture blobs.
+- **Next command / batch:** Execute **Batch D.1** (pure-Rust glyph rasterizer + `TextLayerData` metadata + `TileGrid` text rasterization with `UndoStack` integration — `tools_engine`, `layer_psd`).
+- **Note:** Phase B v2 asset table (`anim_timeline/src/project_v2.rs`: `AssetTable`, FNV-1a-64, planar f16/RGBA8 helpers) is reusable infrastructure for embedded texture blobs (used by C.2 tiled background).
+- **Note:** C.2 background contract locked: `CanvasBackground` in `paint_core` (modes 0=checkerboard/1=solid/2=tiled), `Document.background` is the source of truth propagated to all `frame_docs`; GPU bg texture at `canvas_compose` group-1 bindings 2/3; `.slop` v2 flag `V2_HEADER_HAS_BACKGROUND` (0x01) gates persistence.
 - **Note:** Gate `cargo fmt --all` (Phase A) re-wrapped pre-existing formatting deviations workspace-wide (formatting only; clippy `-D warnings` + full test suite re-verified after).
 ---
 

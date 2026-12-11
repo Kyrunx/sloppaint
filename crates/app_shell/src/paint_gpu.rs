@@ -158,7 +158,7 @@ pub struct CompositeParams {
     pub adj_p1: [f32; 4],
 }
 
-/// Uniform block for `canvas_compose.wgsl` (48 bytes).
+/// Uniform block for `canvas_compose.wgsl` (96 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct CanvasUniforms {
@@ -172,6 +172,44 @@ pub struct CanvasUniforms {
     pub is_srgb_surface: u32,
     pub camera_cos_rot: f32,
     pub camera_sin_rot: f32,
+    // Phase C.2 canvas background; field order mirrors the WGSL struct so the
+    // 96-byte block stays layout-identical (see `gpu_uniform_layouts_match_wgsl`).
+    pub bg_mode: u32,
+    pub bg_tile_scale: f32,
+    pub bg_paper_tooth: f32,
+    pub _bg_pad0: f32,
+    pub bg_tint: [f32; 4],
+    pub bg_tex_size: [f32; 2],
+    pub _bg_pad1: [f32; 2],
+}
+
+/// Background parameters filled from `layer_psd::Document::background` and
+/// folded into [`CanvasUniforms`] each frame (Phase C.2).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct CanvasBgParams {
+    /// `0` checkerboard, `1` solid tint, `2` tiled texture.
+    pub mode: u32,
+    /// Canvas pixels per texture repeat (tiled mode).
+    pub tile_scale: f32,
+    /// Impasto tooth coupling strength (tiled mode).
+    pub paper_tooth: f32,
+    /// Linear-RGBA tint.
+    pub tint: [f32; 4],
+    /// Tiled texture pixel dimensions (for the `bg_tex_size` uniform).
+    pub tex_size: [f32; 2],
+}
+
+impl Default for CanvasBgParams {
+    fn default() -> Self {
+        Self {
+            mode: 0,
+            tile_scale: 1.0,
+            paper_tooth: 0.0,
+            tint: [1.0, 1.0, 1.0, 1.0],
+            tex_size: [1.0, 1.0],
+        }
+    }
 }
 
 /// Per-tile origin uniform for `canvas_compose.wgsl` (16 bytes).
@@ -210,6 +248,12 @@ pub struct PaintGpuPipeline {
     canvas_bind_group: wgpu::BindGroup,
     tile_tex_bgl: wgpu::BindGroupLayout,
     tile_push_bgl: wgpu::BindGroupLayout,
+    bg_tex_bgl: wgpu::BindGroupLayout,
+    bg_sampler: wgpu::Sampler,
+    bg_texture: wgpu::Texture,
+    bg_texture_view: wgpu::TextureView,
+    bg_bind_group: wgpu::BindGroup,
+    bg_params: CanvasBgParams,
     layer_tiles: HashMap<(LayerId, TileCoord), LayerTileBuffers>,
     composed_tiles: HashMap<TileCoord, ComposedTile>,
     scratch_px: wgpu::Buffer,
@@ -402,9 +446,34 @@ impl PaintGpuPipeline {
             )],
         });
 
+        // Background texture + sampler layout (the bg pipeline's group 1).
+        // Exposes only canvas_compose.wgsl's group-1 bindings 2/3, leaving the
+        // tile pipeline's group-1 layout (bindings 0/1) untouched.
+        let bg_tex_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bg_tex_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
         let bg_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("canvas_bg_layout"),
-            bind_group_layouts: &[Some(&canvas_bgl)],
+            bind_group_layouts: &[Some(&canvas_bgl), Some(&bg_tex_bgl)],
             immediate_size: 0,
         });
 
@@ -478,6 +547,13 @@ impl PaintGpuPipeline {
             is_srgb_surface: u32::from(is_srgb_surface),
             camera_cos_rot: 1.0,
             camera_sin_rot: 0.0,
+            bg_mode: 0,
+            bg_tile_scale: 1.0,
+            bg_paper_tooth: 0.0,
+            _bg_pad0: 0.0,
+            bg_tint: [1.0, 1.0, 1.0, 1.0],
+            bg_tex_size: [1.0, 1.0],
+            _bg_pad1: [0.0, 0.0],
         };
 
         let canvas_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -506,7 +582,32 @@ impl PaintGpuPipeline {
             })
         };
 
-        let _ = queue;
+        let bg_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("bg_sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let (bg_texture, bg_texture_view) =
+            create_bg_texture(device, queue, "bg_texture_fallback", None);
+        let bg_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_bind_group"),
+            layout: &bg_tex_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&bg_texture_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&bg_sampler),
+                },
+            ],
+        });
+
         let tip_mask_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("default_tip_mask"),
             contents: bytemuck::cast_slice(&[1.0f32]),
@@ -525,6 +626,12 @@ impl PaintGpuPipeline {
             canvas_bind_group,
             tile_tex_bgl,
             tile_push_bgl,
+            bg_tex_bgl,
+            bg_sampler,
+            bg_texture,
+            bg_texture_view,
+            bg_bind_group,
+            bg_params: CanvasBgParams::default(),
             layer_tiles: HashMap::new(),
             composed_tiles: HashMap::new(),
             scratch_px: make_scratch("scratch_px"),
@@ -567,8 +674,60 @@ impl PaintGpuPipeline {
             is_srgb_surface: u32::from(self.is_srgb_surface),
             camera_cos_rot: cos_rot,
             camera_sin_rot: sin_rot,
+            bg_mode: self.bg_params.mode,
+            bg_tile_scale: self.bg_params.tile_scale,
+            bg_paper_tooth: self.bg_params.paper_tooth,
+            _bg_pad0: 0.0,
+            bg_tint: self.bg_params.tint,
+            bg_tex_size: self.bg_params.tex_size,
+            _bg_pad1: [0.0, 0.0],
         };
         queue.write_buffer(&self.canvas_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+    }
+
+    /// Sets the canvas background uniform parameters and (for the tiled mode)
+    /// uploads or clears the background texture. Call this whenever
+    /// `Document::background` changes; the parameters are folded into
+    /// [`CanvasUniforms`] on the next [`Self::update_uniforms`].
+    ///
+    /// `texture` is `(srgb_rgba, width, height)` for [`CanvasBackground::TiledTexture`];
+    /// pass `None` for the checkerboard/solid modes (which restore the 1x1 white
+    /// fallback so the group-1 binding is never empty).
+    pub fn set_canvas_background(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        params: CanvasBgParams,
+        texture: Option<(&[u8], u32, u32)>,
+    ) {
+        let (bg_texture, bg_texture_view) = create_bg_texture(device, queue, "bg_texture", texture);
+        let bg_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_bind_group"),
+            layout: &self.bg_tex_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&bg_texture_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&self.bg_sampler),
+                },
+            ],
+        });
+        self.bg_texture = bg_texture;
+        self.bg_texture_view = bg_texture_view;
+        self.bg_bind_group = bg_bind_group;
+        self.bg_params = params;
+    }
+
+    /// Updates only the background uniform parameters (mode/tint/tile scale/
+    /// paper tooth) without touching the bound texture. Use this for tint,
+    /// tile-scale, and tooth edits where the texture pixels are unchanged —
+    /// it avoids re-uploading the texture every slider frame. Use
+    /// [`Self::set_canvas_background`] when the texture itself changes.
+    pub fn update_canvas_bg_params(&mut self, params: CanvasBgParams) {
+        self.bg_params = params;
     }
 
     /// Returns total allocated GPU tile slots (per-layer tiles + composed cache tiles) for profiling.
@@ -1720,6 +1879,7 @@ impl PaintGpuPipeline {
     pub fn render_canvas<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
         pass.set_pipeline(&self.bg_pipeline);
         pass.set_bind_group(0, &self.canvas_bind_group, &[]);
+        pass.set_bind_group(1, &self.bg_bind_group, &[]);
         pass.draw(0..3, 0..1);
 
         if !self.composed_tiles.is_empty() {
@@ -1887,6 +2047,52 @@ pub fn tiles_touched_by_dabs(dabs: &[BrushDabGpu]) -> Vec<TileCoord> {
     set.into_iter().collect()
 }
 
+/// Creates the tiled-background texture. `None` (or a zero-length slice)
+/// yields a 1x1 opaque-white fallback so non-textured background modes always
+/// have a valid, neutral binding. Pixels are 8-bit sRGB RGBA; the `Rgba8UnormSrgb`
+/// format lets the GPU convert to linear on sample.
+fn create_bg_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    rgba: Option<(&[u8], u32, u32)>,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let (width, height, data): (u32, u32, &[u8]) = match rgba {
+        Some((pixels, w, h)) if !pixels.is_empty() && w > 0 && h > 0 => (w, h, pixels),
+        _ => (1, 1, &[255u8, 255, 255, 255]),
+    };
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        tex.as_image_copy(),
+        data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width * 4),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
+}
+
 fn create_default_grain_buffer(device: &wgpu::Device) -> (wgpu::Buffer, u32, u32) {
     let w = 32u32;
     let h = 32u32;
@@ -1938,7 +2144,7 @@ pub(crate) mod tests {
     fn gpu_uniform_layouts_match_wgsl() {
         assert_eq!(std::mem::size_of::<DabBatchParams>(), 48);
         assert_eq!(std::mem::size_of::<CompositeParams>(), 48);
-        assert_eq!(std::mem::size_of::<CanvasUniforms>(), 48);
+        assert_eq!(std::mem::size_of::<CanvasUniforms>(), 96);
         assert_eq!(std::mem::size_of::<TilePush>(), 16);
     }
 
@@ -2168,6 +2374,198 @@ pub(crate) mod tests {
             let off = (128 * 256 + x) * 4;
             let (r, g, b) = (view[off], view[off + 1], view[off + 2]);
             assert!(b > r + 100 && b > g + 80, "x={x} rgb=({r},{g},{b})");
+        }
+    }
+
+    /// Renders a 256x256 offscreen canvas and returns the mapped RGBA8 bytes
+    /// plus a helper closure for reading a pixel at `(x, y)`.
+    #[cfg(test)]
+    fn render_canvas_to_rgba8(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pipe: &PaintGpuPipeline,
+    ) -> (
+        wgpu::Buffer,
+        std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    ) {
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("bg_test_rt"),
+            size: wgpu::Extent3d {
+                width: 256,
+                height: 256,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("bg_test_readback"),
+            size: 256 * 256 * 4,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("bg_test_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pipe.render_canvas(&mut pass);
+        }
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256 * 4),
+                    rows_per_image: Some(256),
+                },
+            },
+            wgpu::Extent3d {
+                width: 256,
+                height: 256,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        (staging, rx)
+    }
+
+    /// Phase C.2: a solid-color canvas background fills the document with the
+    /// tint. Fully saturated red is exact through the linear->sRGB encode
+    /// regardless of the surface format.
+    #[test]
+    fn headless_gpu_canvas_background_solid_color_renders() {
+        let Some((_gpu_guard, device, queue)) = create_headless_gpu() else {
+            return;
+        };
+
+        let mut pipe = PaintGpuPipeline::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            256,
+            256,
+            256,
+            256,
+        );
+        pipe.set_canvas_background(
+            &device,
+            &queue,
+            CanvasBgParams {
+                mode: 1,
+                tile_scale: 1.0,
+                paper_tooth: 0.0,
+                tint: [1.0, 0.0, 0.0, 1.0],
+                tex_size: [1.0, 1.0],
+            },
+            None,
+        );
+        pipe.update_uniforms(
+            &queue,
+            [256, 256],
+            Camera2D {
+                pan: [0.0, 0.0],
+                zoom: 1.0,
+                rotation_rad: 0.0,
+            },
+            [256, 256],
+            0.0,
+        );
+
+        let (staging, rx) = render_canvas_to_rgba8(&device, &queue, &pipe);
+        assert!(matches!(rx.recv(), Ok(Ok(()))));
+        let view = staging.slice(..).get_mapped_range().unwrap();
+        // Sample several points across the document; all should be solid red.
+        for (x, y) in [(128usize, 128usize), (10, 10), (250, 250)] {
+            let off = (y * 256 + x) * 4;
+            let (r, g, b, a) = (view[off], view[off + 1], view[off + 2], view[off + 3]);
+            assert!(
+                r > 250 && g < 5 && b < 5 && a > 250,
+                "expected solid red bg at ({x},{y}), got ({r},{g},{b},{a})"
+            );
+        }
+    }
+
+    /// Phase C.2: a tiled-texture canvas background samples the uploaded texture
+    /// (Repeat addressing) multiplied by its tint. A fully red 2x2 texture with
+    /// a white tint yields a red-dominant fill, proving the texture binding is
+    /// live (a missing texture would fall back to white, failing the g/b checks).
+    #[test]
+    fn headless_gpu_canvas_background_tiled_texture_renders() {
+        let Some((_gpu_guard, device, queue)) = create_headless_gpu() else {
+            return;
+        };
+
+        let mut pipe = PaintGpuPipeline::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            256,
+            256,
+            256,
+            256,
+        );
+        // 2x2 fully opaque red sRGB texture.
+        let rgba: Vec<u8> = (0..4).flat_map(|_| [255u8, 0, 0, 255]).collect();
+        pipe.set_canvas_background(
+            &device,
+            &queue,
+            CanvasBgParams {
+                mode: 2,
+                tile_scale: 128.0,
+                paper_tooth: 0.0,
+                tint: [1.0, 1.0, 1.0, 1.0],
+                tex_size: [2.0, 2.0],
+            },
+            Some((&rgba, 2, 2)),
+        );
+        pipe.update_uniforms(
+            &queue,
+            [256, 256],
+            Camera2D {
+                pan: [0.0, 0.0],
+                zoom: 1.0,
+                rotation_rad: 0.0,
+            },
+            [256, 256],
+            0.0,
+        );
+
+        let (staging, rx) = render_canvas_to_rgba8(&device, &queue, &pipe);
+        assert!(matches!(rx.recv(), Ok(Ok(()))));
+        let view = staging.slice(..).get_mapped_range().unwrap();
+        for (x, y) in [(128usize, 128usize), (10, 10), (250, 250)] {
+            let off = (y * 256 + x) * 4;
+            let (r, g, b) = (view[off], view[off + 1], view[off + 2]);
+            assert!(
+                r > 200 && g < 50 && b < 50,
+                "expected red tiled bg at ({x},{y}), got ({r},{g},{b})"
+            );
         }
     }
 

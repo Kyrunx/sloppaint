@@ -155,6 +155,8 @@ pub struct StudioState {
     pub show_brush_editor: bool,
     pub brush_editor_tab: BrushEditorTab,
     pub show_adjustments_window: bool,
+    /// Phase C.2: toggles the "Canvas Background" editor window.
+    pub show_canvas_bg_window: bool,
     pub show_shortcuts_help: bool,
     pub edit_secondary_swatch: bool,
     pub show_timeline_bar: bool,
@@ -663,6 +665,7 @@ impl Default for StudioState {
             show_brush_editor: true,
             brush_editor_tab: BrushEditorTab::Basic,
             show_adjustments_window: false,
+            show_canvas_bg_window: false,
             show_shortcuts_help: false,
             edit_secondary_swatch: false,
             show_timeline_bar: false,
@@ -749,6 +752,19 @@ pub struct UiActions {
     pub import_brush: Option<String>,
     pub save_brush_settings: bool,
     pub duplicate_brush_preset: bool,
+    pub open_brush_tip_image_dialog: bool,
+    pub open_brush_grain_image_dialog: bool,
+    pub load_brush_tip_image: Option<String>,
+    pub load_brush_grain_image: Option<String>,
+    pub reset_brush_tip: bool,
+    pub reset_brush_grain: bool,
+    // Phase C.2: canvas background controls.
+    pub set_canvas_bg_mode: Option<u32>,
+    pub set_canvas_bg_tint: Option<[f32; 4]>,
+    pub set_canvas_bg_tile_scale: Option<f32>,
+    pub set_canvas_bg_paper_tooth: Option<f32>,
+    pub open_canvas_bg_texture_dialog: bool,
+    pub load_canvas_bg_texture: Option<String>,
     pub open_brush_dialog: bool,
     pub open_brush_dir_dialog: bool,
     pub open_psd_dialog: bool,
@@ -1348,6 +1364,9 @@ pub fn draw_studio_ui(
     if state.show_adjustments_window {
         draw_adjustments_window(&ctx, state, doc, &mut actions);
     }
+    if state.show_canvas_bg_window {
+        draw_canvas_background_window(&ctx, state, doc, &mut actions);
+    }
     if state.show_rulers_3d_window {
         draw_rulers_3d_window(&ctx, state, mesh_3d, &mut actions);
     }
@@ -1867,6 +1886,7 @@ fn draw_top_bar(
                         ui.checkbox(&mut state.show_rulers_3d_window, "Show Rulers & 3D Reference");
                         ui.checkbox(&mut state.show_reference_window, "Show Reference Image");
                         ui.checkbox(&mut state.show_adjustments_window, "Show Adjustments");
+                        ui.checkbox(&mut state.show_canvas_bg_window, "Show Canvas Background");
                         ui.separator();
                         let mut m_flag = compact_ui;
                         if ui.checkbox(&mut m_flag, "Mobile Compact UI").changed() {
@@ -5279,6 +5299,23 @@ fn draw_brush_editor_contents(
                 egui::Slider::new(&mut state.brush_dynamics.taper_opacity, 0.0..=1.0)
                     .text("Taper Opac"),
             );
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui
+                    .small_button("Load Tip Image…")
+                    .on_hover_text("Use a PNG/JPEG/WebP/BMP image as the active brush tip mask")
+                    .clicked()
+                {
+                    actions.open_brush_tip_image_dialog = true;
+                }
+                if ui
+                    .small_button("Reset Tip")
+                    .on_hover_text("Clear the custom tip back to the procedural dab falloff")
+                    .clicked()
+                {
+                    actions.reset_brush_tip = true;
+                }
+            });
         }
         BrushEditorTab::ScatterJitter => {
             ui.add(egui::Slider::new(&mut state.brush_dynamics.scatter, 0.0..=2.0).text("Scatter"));
@@ -5375,6 +5412,25 @@ fn draw_brush_editor_contents(
                 egui::Slider::new(&mut state.brush.pressure_flow_curve, 0.1..=2.5)
                     .text("Flow Curve"),
             );
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui
+                    .small_button("Load Grain Image…")
+                    .on_hover_text(
+                        "Use a PNG/JPEG/WebP/BMP image as the active brush paper/grain texture",
+                    )
+                    .clicked()
+                {
+                    actions.open_brush_grain_image_dialog = true;
+                }
+                if ui
+                    .small_button("Reset Grain")
+                    .on_hover_text("Clear the custom grain back to the procedural paper texture")
+                    .clicked()
+                {
+                    actions.reset_brush_grain = true;
+                }
+            });
         }
         BrushEditorTab::Presets => {
             egui::ScrollArea::vertical()
@@ -6113,6 +6169,142 @@ fn draw_adjustments_window(
             });
     });
     state.show_adjustments_window = open;
+}
+
+/// Phase C.2: editor for the canvas background rendered beneath Layer 0.
+/// Reads live state from `doc.background` and emits [`UiActions`] that the
+/// renderer applies (and pushes to the GPU) within the same frame.
+fn draw_canvas_background_window(
+    ctx: &egui::Context,
+    state: &mut StudioState,
+    doc: &mut Document,
+    actions: &mut UiActions,
+) {
+    let screen = ctx.content_rect();
+    let portrait_mobile = screen.width() < 600.0;
+    let panel_w = (screen.width() - 16.0).clamp(232.0, 300.0);
+    let max_h = (screen.height() * 0.52).clamp(170.0, 360.0);
+    let mut open = state.show_canvas_bg_window;
+    let mut win = egui::Window::new("Canvas Background")
+        .open(&mut open)
+        .default_width(panel_w)
+        .max_width(panel_w)
+        .resizable(!portrait_mobile)
+        .movable(true)
+        .frame(glass_card_frame());
+    win = if portrait_mobile {
+        win.default_pos([((screen.width() - panel_w) * 0.5).max(8.0), 40.0])
+    } else {
+        win.default_pos([(screen.width() - panel_w - 20.0).clamp(12.0, 340.0), 64.0])
+    };
+    win.show(ctx, |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("sloppaint_canvas_bg_scroll")
+            .max_height(max_h)
+            .scroll_source(egui::scroll_area::ScrollSource::ALL)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("Workspace surface rendered beneath Layer 0")
+                        .small()
+                        .color(TEXT_MUTED),
+                );
+                ui.add_space(6.0);
+
+                let mode = doc.background.mode();
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .selectable_label(mode == 0, "Checkerboard")
+                        .on_hover_text("Neutral parity checkerboard paper")
+                        .clicked()
+                        && mode != 0
+                    {
+                        actions.set_canvas_bg_mode = Some(0);
+                    }
+                    if ui
+                        .selectable_label(mode == 1, "Solid")
+                        .on_hover_text("Flat solid color fill")
+                        .clicked()
+                        && mode != 1
+                    {
+                        actions.set_canvas_bg_mode = Some(1);
+                    }
+                    if ui
+                        .selectable_label(mode == 2, "Tiled")
+                        .on_hover_text("Seamless texture tiled across the canvas")
+                        .clicked()
+                        && mode != 2
+                    {
+                        actions.set_canvas_bg_mode = Some(2);
+                    }
+                });
+
+                // Solid and tiled modes share a linear-RGBA tint.
+                if mode == 1 || mode == 2 {
+                    ui.add_space(6.0);
+                    let tint = doc.background.tint();
+                    let [r, g, b, a] = LinearRgba {
+                        r: tint[0],
+                        g: tint[1],
+                        b: tint[2],
+                        a: tint[3],
+                    }
+                    .to_srgb_u8();
+                    let mut srgba = [r, g, b, a];
+                    ui.horizontal(|ui| {
+                        ui.label("Tint");
+                        if ui
+                            .color_edit_button_srgba_unmultiplied(&mut srgba)
+                            .changed()
+                        {
+                            let lin =
+                                LinearRgba::from_srgb_u8(srgba[0], srgba[1], srgba[2], srgba[3]);
+                            actions.set_canvas_bg_tint = Some([lin.r, lin.g, lin.b, lin.a]);
+                        }
+                    });
+                }
+
+                if mode == 2 {
+                    ui.add_space(6.0);
+                    if ui
+                        .button("Load Texture Image…")
+                        .on_hover_text(
+                            "Import a seamless PNG/JPEG/WebP/BMP as the tiled background",
+                        )
+                        .clicked()
+                    {
+                        actions.open_canvas_bg_texture_dialog = true;
+                    }
+                    let mut tile_scale = doc.background.tile_scale();
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut tile_scale, 8.0..=2048.0)
+                                .text("Tile Scale")
+                                .custom_formatter(|v, _| format!("{v:.0}px")),
+                        )
+                        .changed()
+                    {
+                        actions.set_canvas_bg_tile_scale = Some(tile_scale);
+                    }
+                    let mut tooth = doc.background.paper_tooth();
+                    if ui
+                        .add(egui::Slider::new(&mut tooth, 0.0..=1.0).text("Paper Tooth"))
+                        .changed()
+                    {
+                        actions.set_canvas_bg_paper_tooth = Some(tooth);
+                    }
+                    if let Some((_, w, h)) = doc.background.texture() {
+                        ui.small(format!("Texture: {w}×{h} px"));
+                    }
+                }
+
+                if mode == 0 {
+                    ui.add_space(6.0);
+                    ui.small("Checkerboard ignores tint, tile scale, and paper tooth.");
+                }
+            });
+    });
+    state.show_canvas_bg_window = open;
 }
 
 fn draw_shortcuts_window(ctx: &egui::Context, state: &mut StudioState) {
@@ -7488,6 +7680,8 @@ fn draw_file_browser_modal(ctx: &egui::Context, state: &mut StudioState, actions
 
     let title = match modal.kind {
         DialogKind::OpenBrush => "Import Brush (.abr/.sut/.brush)",
+        DialogKind::OpenBrushTipImage => "Custom Brush Tip Image (.png/.jpg/.webp/.bmp)",
+        DialogKind::OpenBrushGrainImage => "Custom Brush Grain Image (.png/.jpg/.webp/.bmp)",
         DialogKind::PickBrushDir => "Select Procreate Brush Folder",
         DialogKind::OpenPsd => "Open PSD",
         DialogKind::SavePsd => "Save PSD",
@@ -7505,6 +7699,7 @@ fn draw_file_browser_modal(ctx: &egui::Context, state: &mut StudioState, actions
         DialogKind::PickAnimDir => "Select Animation Folder",
         DialogKind::ImportCanvasImage => "Import Image Layer (.png/.jpg)",
         DialogKind::OpenReferenceImage => "Open Reference Image (.png/.jpg)",
+        DialogKind::OpenCanvasBgTexture => "Canvas Background Texture (.png/.jpg/.webp/.bmp)",
     };
     let is_save = matches!(
         modal.kind,
@@ -7645,6 +7840,8 @@ fn draw_file_browser_modal(ctx: &egui::Context, state: &mut StudioState, actions
             DialogKind::OpenBrush | DialogKind::PickBrushDir => {
                 actions.import_brush = Some(p_str);
             }
+            DialogKind::OpenBrushTipImage => actions.load_brush_tip_image = Some(p_str),
+            DialogKind::OpenBrushGrainImage => actions.load_brush_grain_image = Some(p_str),
             DialogKind::OpenPsd => actions.load_psd = Some(p_str),
             DialogKind::SavePsd => actions.save_psd = Some(p_str),
             DialogKind::OpenAseprite => actions.load_aseprite = Some(p_str),
@@ -7668,6 +7865,7 @@ fn draw_file_browser_modal(ctx: &egui::Context, state: &mut StudioState, actions
             DialogKind::PickAnimDir => state.anim_export_dir = p_str,
             DialogKind::ImportCanvasImage => actions.import_canvas_image = Some(p_str),
             DialogKind::OpenReferenceImage => actions.load_reference_image = Some(p_str),
+            DialogKind::OpenCanvasBgTexture => actions.load_canvas_bg_texture = Some(p_str),
         }
         return;
     }
@@ -7686,6 +7884,12 @@ fn file_matches_dialog_kind(kind: DialogKind, path: &std::path::Path) -> bool {
         DialogKind::OpenBrush => {
             matches!(ext.as_deref(), Some("abr" | "sut" | "brush" | "brushset"))
         }
+        DialogKind::OpenBrushTipImage | DialogKind::OpenBrushGrainImage => {
+            matches!(
+                ext.as_deref(),
+                Some("png" | "jpg" | "jpeg" | "webp" | "bmp")
+            )
+        }
         DialogKind::OpenPsd | DialogKind::SavePsd => matches!(ext.as_deref(), Some("psd")),
         DialogKind::OpenAseprite => matches!(ext.as_deref(), Some("aseprite" | "ase" | "aesprite")),
         DialogKind::SavePng | DialogKind::Save3dRenderPng => matches!(ext.as_deref(), Some("png")),
@@ -7698,6 +7902,12 @@ fn file_matches_dialog_kind(kind: DialogKind, path: &std::path::Path) -> bool {
         DialogKind::Open3dSlop | DialogKind::Save3dSlop => matches!(ext.as_deref(), Some("3dslop")),
         DialogKind::ImportCanvasImage | DialogKind::OpenReferenceImage => {
             matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg"))
+        }
+        DialogKind::OpenCanvasBgTexture => {
+            matches!(
+                ext.as_deref(),
+                Some("png" | "jpg" | "jpeg" | "webp" | "bmp")
+            )
         }
         DialogKind::PickBrushDir | DialogKind::PickAnimDir => false,
     }

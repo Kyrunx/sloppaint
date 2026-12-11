@@ -13,8 +13,11 @@
 //! - [`stroke::StrokeEngine`]: centripetal Catmull-Rom stroke interpolation
 //!   with arc-length even dab spacing and tile dispatch.
 
+pub mod background;
 pub mod stroke;
 pub mod wet_paint;
+
+pub use background::CanvasBackground;
 
 use std::collections::HashMap;
 

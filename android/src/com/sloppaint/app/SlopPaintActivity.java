@@ -26,6 +26,9 @@ public class SlopPaintActivity extends NativeActivity {
     private static final String TAG = "SlopPaintActivity";
     private static final int REQUEST_BASE = 7100;
     private static final int KIND_OPEN_BRUSH = 0;
+    private static final int KIND_OPEN_BRUSH_TIP_IMAGE = 18;
+    private static final int KIND_OPEN_BRUSH_GRAIN_IMAGE = 19;
+    private static final int KIND_OPEN_CANVAS_BG_TEXTURE = 20;
     private static final int KIND_PICK_BRUSH_DIR = 1;
     private static final int KIND_OPEN_PSD = 2;
     private static final int KIND_SAVE_PSD = 3;
@@ -153,7 +156,10 @@ public class SlopPaintActivity extends NativeActivity {
                 return i;
             }
             case KIND_IMPORT_CANVAS_IMAGE:
-            case KIND_OPEN_REFERENCE_IMAGE: {
+            case KIND_OPEN_REFERENCE_IMAGE:
+            case KIND_OPEN_BRUSH_TIP_IMAGE:
+            case KIND_OPEN_BRUSH_GRAIN_IMAGE:
+            case KIND_OPEN_CANVAS_BG_TEXTURE: {
                 Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
                 i.addCategory(Intent.CATEGORY_OPENABLE);
                 i.setType("image/*");
@@ -185,7 +191,7 @@ public class SlopPaintActivity extends NativeActivity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode < REQUEST_BASE || requestCode > REQUEST_BASE + KIND_SAVE_3D_RENDER_PNG) {
+        if (requestCode < REQUEST_BASE || requestCode > REQUEST_BASE + KIND_OPEN_CANVAS_BG_TEXTURE) {
             return;
         }
         final int kindId = requestCode - REQUEST_BASE;
@@ -536,6 +542,12 @@ public class SlopPaintActivity extends NativeActivity {
             case KIND_IMPORT_CANVAS_IMAGE:
             case KIND_OPEN_REFERENCE_IMAGE:
                 return "image.png";
+            case KIND_OPEN_BRUSH_TIP_IMAGE:
+                return "tip.png";
+            case KIND_OPEN_BRUSH_GRAIN_IMAGE:
+                return "grain.png";
+            case KIND_OPEN_CANVAS_BG_TEXTURE:
+                return "bg_texture.png";
             default:
                 return "file";
         }

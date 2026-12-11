@@ -12,6 +12,10 @@ use std::thread;
 pub enum DialogKind {
     /// Open `.abr`, `.sut`, `.brush`, or `.brushset` brush files.
     OpenBrush,
+    /// Open an image file (`.png`, `.jpg`, `.jpeg`, `.webp`, `.bmp`) as the active brush tip texture.
+    OpenBrushTipImage,
+    /// Open an image file (`.png`, `.jpg`, `.jpeg`, `.webp`, `.bmp`) as the active brush grain texture.
+    OpenBrushGrainImage,
     /// Open an extracted `.brush` / `.brushset` bundle folder or animation folder.
     PickBrushDir,
     /// Open a `.psd` document.
@@ -36,6 +40,9 @@ pub enum DialogKind {
     ImportCanvasImage,
     /// Open an image file (`.png`, `.jpg`, `.jpeg`, `.webp`) into the Reference panel.
     OpenReferenceImage,
+    /// Open an image file (`.png`, `.jpg`, `.jpeg`, `.webp`, `.bmp`) as the tiled
+    /// canvas background texture.
+    OpenCanvasBgTexture,
     /// Open a `.3dslop` 3D texture-painting workspace project.
     Open3dSlop,
     /// Save a `.3dslop` 3D texture-painting workspace project.
@@ -148,6 +155,18 @@ fn zenity_args(kind: DialogKind, default_name: &str) -> Vec<String> {
             );
             args.push("--file-filter=All files | *".to_string());
         }
+        DialogKind::OpenBrushTipImage | DialogKind::OpenBrushGrainImage => {
+            let title = if kind == DialogKind::OpenBrushTipImage {
+                "--title=Load Custom Brush Tip Image (.png, .jpg, .webp, .bmp)"
+            } else {
+                "--title=Load Custom Brush Grain Image (.png, .jpg, .webp, .bmp)"
+            };
+            args.push(title.to_string());
+            args.push(
+                "--file-filter=Image Files (*.png, *.jpg, *.jpeg, *.webp, *.bmp) | *.png *.jpg *.jpeg *.webp *.bmp *.PNG *.JPG *.JPEG *.WEBP *.BMP".to_string(),
+            );
+            args.push("--file-filter=All files | *".to_string());
+        }
         DialogKind::PickBrushDir => {
             args.push("--directory".to_string());
             args.push("--title=Select Procreate Brush Folder".to_string());
@@ -246,6 +265,15 @@ fn zenity_args(kind: DialogKind, default_name: &str) -> Vec<String> {
             args.push("--file-filter=Image Files (*.png, *.jpg, *.jpeg) | *.png *.jpg *.jpeg *.PNG *.JPG *.JPEG".to_string());
             args.push("--file-filter=All files | *".to_string());
         }
+        DialogKind::OpenCanvasBgTexture => {
+            args.push(
+                "--title=Load Canvas Background Texture (.png, .jpg, .webp, .bmp)".to_string(),
+            );
+            args.push(
+                "--file-filter=Image Files (*.png, *.jpg, *.jpeg, *.webp, *.bmp) | *.png *.jpg *.jpeg *.webp *.bmp *.PNG *.JPG *.JPEG *.WEBP *.BMP".to_string(),
+            );
+            args.push("--file-filter=All files | *".to_string());
+        }
     }
     args
 }
@@ -257,6 +285,11 @@ fn kdialog_args(kind: DialogKind, default_name: &str) -> Vec<String> {
             "--getopenfilename".into(),
             ".".into(),
             "*.abr *.sut *.brush *.brushset|Brush Files".into(),
+        ],
+        DialogKind::OpenBrushTipImage | DialogKind::OpenBrushGrainImage => vec![
+            "--getopenfilename".into(),
+            ".".into(),
+            "*.png *.jpg *.jpeg *.webp *.bmp|Image Files".into(),
         ],
         DialogKind::PickBrushDir | DialogKind::PickAnimDir => {
             vec!["--getexistingdirectory".into(), ".".into()]
@@ -326,6 +359,11 @@ fn kdialog_args(kind: DialogKind, default_name: &str) -> Vec<String> {
             ".".into(),
             "*.png *.jpg *.jpeg *.webp|Image Files".into(),
         ],
+        DialogKind::OpenCanvasBgTexture => vec![
+            "--getopenfilename".into(),
+            ".".into(),
+            "*.png *.jpg *.jpeg *.webp *.bmp|Image Files".into(),
+        ],
     }
 }
 
@@ -335,6 +373,14 @@ fn run_windows_dialog(kind: DialogKind, default_name: &str) -> Result<Option<Pat
     let script = match kind {
         DialogKind::OpenBrush => {
             "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'Brush Files (*.abr;*.sut;*.brush;*.brushset)|*.abr;*.sut;*.brush;*.brushset|All files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }".to_string()
+        }
+        DialogKind::OpenBrushTipImage | DialogKind::OpenBrushGrainImage => {
+            let prompt = if kind == DialogKind::OpenBrushTipImage {
+                "Load Custom Brush Tip Image"
+            } else {
+                "Load Custom Brush Grain Image"
+            };
+            format!("Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'Image Files (*.png;*.jpg;*.jpeg;*.webp;*.bmp)|*.png;*.jpg;*.jpeg;*.webp;*.bmp|All files (*.*)|*.*'; $d.Title = '{prompt}'; if ($d.ShowDialog() -eq 'OK') {{ Write-Output $d.FileName }}")
         }
         DialogKind::OpenPsd => {
             "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'Photoshop PSD (*.psd)|*.psd|All files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }".to_string()
@@ -378,6 +424,9 @@ fn run_windows_dialog(kind: DialogKind, default_name: &str) -> Result<Option<Pat
         DialogKind::ImportCanvasImage | DialogKind::OpenReferenceImage => {
             "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'Images (*.png;*.jpg;*.jpeg;*.webp)|*.png;*.jpg;*.jpeg;*.webp|All files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }".to_string()
         }
+        DialogKind::OpenCanvasBgTexture => {
+            "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'Image Files (*.png;*.jpg;*.jpeg;*.webp;*.bmp)|*.png;*.jpg;*.jpeg;*.webp;*.bmp|All files (*.*)|*.*'; $d.Title = 'Load Canvas Background Texture'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }".to_string()
+        }
     };
     let output = Command::new("powershell")
         .args(["-NoProfile", "-STA", "-Command", &script])
@@ -394,6 +443,14 @@ fn run_macos_dialog(kind: DialogKind, default_name: &str) -> Result<Option<PathB
         DialogKind::OpenBrush => {
             "POSIX path of (choose file with prompt \"Import Brush (.abr, .sut, .brush, .brushset)\")"
                 .to_string()
+        }
+        DialogKind::OpenBrushTipImage | DialogKind::OpenBrushGrainImage => {
+            let prompt = if kind == DialogKind::OpenBrushTipImage {
+                "Load Custom Brush Tip Image"
+            } else {
+                "Load Custom Brush Grain Image"
+            };
+            format!("POSIX path of (choose file with prompt \"{prompt}\")")
         }
         DialogKind::OpenPsd => "POSIX path of (choose file with prompt \"Open PSD\")".to_string(),
         DialogKind::SavePsd => format!(
@@ -436,6 +493,9 @@ fn run_macos_dialog(kind: DialogKind, default_name: &str) -> Result<Option<PathB
         }
         DialogKind::ImportCanvasImage | DialogKind::OpenReferenceImage => {
             "POSIX path of (choose file with prompt \"Select Image (.png, .jpg, .webp)\")".to_string()
+        }
+        DialogKind::OpenCanvasBgTexture => {
+            "POSIX path of (choose file with prompt \"Load Canvas Background Texture\")".to_string()
         }
     };
     let output = Command::new("osascript")

@@ -144,6 +144,73 @@ impl TipBitmap {
         Self::new(width, height, alpha)
     }
 
+    /// Builds a [`TipBitmap`] from tightly packed 8-bit RGBA bytes, converting
+    /// them to normalized `0.0..=1.0` coverage: images containing any
+    /// transparency use the alpha channel, fully opaque images use Rec. 709
+    /// luminance (matching [`Self::decode_png`]'s RGBA heuristic).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BrushIoError::Overflow`] when `width * height * 4` cannot be
+    /// represented, or [`BrushIoError::ImageDecode`] when either dimension is
+    /// zero or `rgba.len()` does not exactly equal `width * height * 4`.
+    pub fn from_rgba_bytes(width: u32, height: u32, rgba: &[u8]) -> Result<Self, BrushIoError> {
+        let pixels = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or(BrushIoError::Overflow("RGBA tip pixel count"))?;
+        let expected = pixels
+            .checked_mul(4)
+            .ok_or(BrushIoError::Overflow("RGBA tip byte size"))?;
+        if width == 0 || height == 0 {
+            return Err(BrushIoError::ImageDecode(format!(
+                "tip image dimensions {width}x{height} cannot be zero"
+            )));
+        }
+        if rgba.len() != expected {
+            return Err(BrushIoError::ImageDecode(format!(
+                "expected {expected} RGBA bytes for {width}x{height} tip, got {}",
+                rgba.len()
+            )));
+        }
+        let chunks = rgba.as_chunks::<4>().0;
+        let any_transparent = chunks.iter().any(|px| px[3] < 250);
+        let alpha: Vec<f32> = if any_transparent {
+            chunks.iter().map(|px| f32::from(px[3]) / 255.0).collect()
+        } else {
+            chunks
+                .iter()
+                .map(|px| {
+                    let luma = (0.299 * f32::from(px[0])
+                        + 0.587 * f32::from(px[1])
+                        + 0.114 * f32::from(px[2]))
+                        / 255.0;
+                    luma.clamp(0.0, 1.0)
+                })
+                .collect()
+        };
+        Self::new(width, height, alpha)
+    }
+
+    /// Decodes any encoded image the `image` crate can auto-detect (PNG, JPEG,
+    /// BMP, WebP, and friends) into a normalized [`TipBitmap`] coverage mask.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BrushIoError::ImageDecode`] when the bytes are not a
+    /// recognized or decodable image, or propagates
+    /// [`Self::from_rgba_bytes`] validation failures.
+    pub fn from_image_bytes(encoded: &[u8]) -> Result<Self, BrushIoError> {
+        let reader = image::ImageReader::new(std::io::Cursor::new(encoded))
+            .with_guessed_format()
+            .map_err(|err| BrushIoError::ImageDecode(err.to_string()))?;
+        let dyn_img = reader
+            .decode()
+            .map_err(|err| BrushIoError::ImageDecode(err.to_string()))?;
+        let rgba8 = dyn_img.to_rgba8();
+        let (width, height) = rgba8.dimensions();
+        Self::from_rgba_bytes(width, height, rgba8.as_raw())
+    }
+
     /// Decodes an embedded PNG byte slice as a brush tip mask, inverting opaque
     /// black-ink-on-white-paper tips (common in `.sut`/scanned PNG tips) while
     /// preserving alpha-channel and black-background white-mask tips (`.brush`).
@@ -289,6 +356,10 @@ impl TipBitmap {
     }
 }
 
+/// Spec-style alias for [`TipBitmap`]: a normalized single-channel raster
+/// coverage mask (`0.0..=1.0`) used for runtime custom brush tips and grain.
+pub type RasterMask = TipBitmap;
+
 /// Complete cross-app brush dynamics, shape, taper, scatter, color jitter, and paper grain
 /// matching Photoshop (`.abr`), Clip Studio Paint (`.sut`), and Procreate (`.brush`).
 #[derive(Debug, Clone, PartialEq)]
@@ -423,6 +494,24 @@ pub struct ImportedBrush {
     pub texture: Option<TipBitmap>,
 }
 
+impl ImportedBrush {
+    /// Replaces the custom brush tip mask; `None` restores the procedural
+    /// round/oval dab falloff.
+    pub fn set_custom_tip(&mut self, mask: Option<RasterMask>) {
+        self.tip = mask;
+    }
+
+    /// Replaces the custom paper/grain texture mask; `None` restores the
+    /// procedural cold-press paper grain.
+    pub fn set_custom_grain(&mut self, mask: Option<RasterMask>) {
+        self.texture = mask;
+    }
+}
+
+/// Spec-style alias for [`ImportedBrush`]: the unified cross-format brush
+/// preset (engine params + dynamics + optional custom tip/grain masks).
+pub type UnifiedBrushPreset = ImportedBrush;
+
 /// Collection of imported brush presets decoded from one brush file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BrushPack {
@@ -434,4 +523,115 @@ pub struct BrushPack {
     pub format_version: u16,
     /// Imported brush presets in archive order.
     pub brushes: Vec<ImportedBrush>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Encodes a 2x2 PNG whose left column is opaque white and right column
+    /// fully transparent, exercising the alpha-coverage extraction path.
+    fn alpha_test_png() -> Vec<u8> {
+        let mut rgba = vec![0u8; 2 * 2 * 4];
+        rgba[0..4].copy_from_slice(&[255, 255, 255, 255]);
+        rgba[8..12].copy_from_slice(&[255, 255, 255, 255]);
+        let img = image::RgbaImage::from_raw(2, 2, rgba).unwrap();
+        let mut buf = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+        buf
+    }
+
+    #[test]
+    fn from_rgba_bytes_uses_alpha_channel_when_transparent() {
+        // Left column opaque white (alpha 255), right column transparent.
+        let rgba = [
+            255u8, 255, 255, 255, 0, 0, 0, 0, // row 0
+            128, 128, 128, 128, 0, 0, 0, 0, // row 1
+        ];
+        let mask = TipBitmap::from_rgba_bytes(2, 2, &rgba).unwrap();
+        assert_eq!((mask.width, mask.height), (2, 2));
+        assert_eq!(mask.alpha, vec![1.0, 0.0, 128.0 / 255.0, 0.0]);
+    }
+
+    #[test]
+    fn from_rgba_bytes_uses_luminance_when_fully_opaque() {
+        // No transparent pixels anywhere -> Rec. 709 luminance path.
+        let white = [255u8, 255, 255, 255];
+        let black = [0u8, 0, 0, 255];
+        let rgba = [white, black].concat();
+        let mask = TipBitmap::from_rgba_bytes(1, 2, &rgba).unwrap();
+        assert!((mask.alpha[0] - 1.0).abs() < 1e-6);
+        assert!(mask.alpha[1].abs() < 1e-6);
+    }
+
+    #[test]
+    fn from_rgba_bytes_rejects_invalid_dimensions_and_lengths() {
+        assert!(matches!(
+            TipBitmap::from_rgba_bytes(0, 4, &[]),
+            Err(BrushIoError::ImageDecode(_))
+        ));
+        assert!(matches!(
+            TipBitmap::from_rgba_bytes(4, 0, &[]),
+            Err(BrushIoError::ImageDecode(_))
+        ));
+        // 2x2 needs 16 bytes; 15 and 17 must both be rejected.
+        assert!(TipBitmap::from_rgba_bytes(2, 2, &[0u8; 15]).is_err());
+        assert!(TipBitmap::from_rgba_bytes(2, 2, &[0u8; 17]).is_err());
+        // Oversized inputs must error cleanly (never panic), whether they are
+        // simply too long for the buffer or overflow the pixel-count math.
+        assert!(TipBitmap::from_rgba_bytes(u32::MAX, 2, &[]).is_err());
+        assert!(matches!(
+            TipBitmap::from_rgba_bytes(u32::MAX, u32::MAX, &[]),
+            Err(BrushIoError::Overflow(_))
+        ));
+    }
+
+    #[test]
+    fn from_image_bytes_round_trips_encoded_png() {
+        let png = alpha_test_png();
+        let mask = TipBitmap::from_image_bytes(&png).unwrap();
+        assert_eq!((mask.width, mask.height), (2, 2));
+        assert!((mask.alpha[0] - 1.0).abs() < 1e-6);
+        assert!(mask.alpha[1].abs() < 1e-6);
+        assert!((mask.alpha[2] - 1.0).abs() < 1e-6);
+        assert!(mask.alpha[3].abs() < 1e-6);
+    }
+
+    #[test]
+    fn from_image_bytes_rejects_corrupt_headers() {
+        assert!(TipBitmap::from_image_bytes(&[]).is_err());
+        assert!(TipBitmap::from_image_bytes(b"not an image at all").is_err());
+        // Truncated PNG magic + garbage must error, never panic.
+        let mut truncated = alpha_test_png();
+        truncated.truncate(truncated.len() / 2);
+        assert!(TipBitmap::from_image_bytes(&truncated).is_err());
+    }
+
+    #[test]
+    fn unified_preset_custom_tip_and_grain_setters() {
+        let tip = TipBitmap::new(2, 2, vec![1.0, 0.5, 0.5, 0.0]).unwrap();
+        let grain = TipBitmap::new(2, 2, vec![0.0, 1.0, 1.0, 0.0]).unwrap();
+        let mut preset = ImportedBrush {
+            name: "Test".to_string(),
+            uuid: None,
+            params: BrushPresetParams::default(),
+            dynamics: BrushDynamics::for_format(BrushSourceFormat::Abr),
+            tip: None,
+            texture: None,
+        };
+        assert!(preset.tip.is_none() && preset.texture.is_none());
+        preset.set_custom_tip(Some(tip.clone()));
+        preset.set_custom_grain(Some(grain.clone()));
+        assert_eq!(preset.tip.as_ref(), Some(&tip));
+        assert_eq!(preset.texture.as_ref(), Some(&grain));
+        // Resetting back to procedural defaults clears both masks.
+        preset.set_custom_tip(None);
+        preset.set_custom_grain(None);
+        assert!(preset.tip.is_none() && preset.texture.is_none());
+        // The spec-style alias resolves to the same type.
+        let _alias: RasterMask = tip;
+        let _alias2: UnifiedBrushPreset = preset;
+    }
 }

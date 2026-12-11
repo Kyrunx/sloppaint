@@ -29,7 +29,7 @@ use std::io::Write as _;
 
 use layer_psd::{Document, Layer, LayerId, LayerKind};
 use paint_core::wet_paint::SurfaceMedium;
-use paint_core::{CanvasTile, TILE_SIZE, TileCoord, TileGrid};
+use paint_core::{CanvasBackground, CanvasTile, TILE_SIZE, TileCoord, TileGrid};
 
 use crate::project::{
     Reader, SlopProject, blend_to_u8, decode_correction, decode_exclusions, decode_timeline_meta,
@@ -44,6 +44,12 @@ pub(crate) const V2_MAGIC: &[u8; 5] = b"SLOP\x02";
 /// Reserved header flags written after the v2 magic (bit flags for future
 /// format extensions). v2.0 writes 0; readers ignore unknown bits.
 pub(crate) const V2_HEADER_FLAGS: u32 = 0;
+
+/// Header flag bit 0: per-frame documents carry a [`CanvasBackground`] field
+/// (Phase C.2). Files written before this flag (flag == 0) decode with the
+/// default transparent-checkerboard background, keeping older `.slop` v2 files
+/// readable.
+pub(crate) const V2_HEADER_HAS_BACKGROUND: u32 = 0x01;
 
 const TILE_PIXELS: usize = (TILE_SIZE * TILE_SIZE) as usize;
 
@@ -395,9 +401,71 @@ pub(crate) fn encode_document_v2(
     write_u64(w, doc.active_layer.0);
     write_u64(w, doc.next_layer_id());
     w.push(u8::from(doc.value_check_overlay));
+    encode_background_v2(w, &doc.background, assets)?;
     write_u32(w, doc.layers.len() as u32);
     for layer in &doc.layers {
         encode_layer_v2(w, layer, assets)?;
+    }
+    Ok(())
+}
+
+/// Background texture storage flag: `0` = content-hash reference into the
+/// shared asset table, `1` = inline deflate-compressed RGBA (hash-collision
+/// fallback, mirroring tile payloads).
+const BG_TEX_ASSET: u8 = 0;
+const BG_TEX_INLINE: u8 = 1;
+
+/// Encodes a [`CanvasBackground`] (Phase C.2). Tiled-texture pixels are
+/// deduplicated through the shared [`AssetTable`] exactly like tile payloads,
+/// so the same texture across many frames is stored once.
+fn encode_background_v2(
+    w: &mut Vec<u8>,
+    bg: &CanvasBackground,
+    assets: &mut AssetTable,
+) -> Result<(), AnimError> {
+    match bg {
+        CanvasBackground::TransparentCheckerboard => w.push(0),
+        CanvasBackground::SolidColor { tint } => {
+            w.push(1);
+            for &c in tint {
+                write_f32(w, c);
+            }
+        }
+        CanvasBackground::TiledTexture {
+            rgba,
+            width,
+            height,
+            tile_scale,
+            tint,
+            paper_tooth,
+        } => {
+            w.push(2);
+            write_f32(w, *tile_scale);
+            write_f32(w, *paper_tooth);
+            for &c in tint {
+                write_f32(w, c);
+            }
+            write_u32(w, *width);
+            write_u32(w, *height);
+            let hash = fnv1a64(rgba);
+            match assets.classify(hash, rgba) {
+                AssetDedup::Absent => {
+                    assets.insert(hash, rgba.clone());
+                    w.push(BG_TEX_ASSET);
+                    write_u64(w, hash);
+                }
+                AssetDedup::Duplicate => {
+                    w.push(BG_TEX_ASSET);
+                    write_u64(w, hash);
+                }
+                AssetDedup::Collision => {
+                    let compressed = compress_block(rgba)?;
+                    w.push(BG_TEX_INLINE);
+                    write_u32(w, compressed.len() as u32);
+                    w.extend_from_slice(&compressed);
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -473,6 +541,7 @@ pub(crate) fn decode_document_v2(
     width: u32,
     height: u32,
     assets: &AssetMap,
+    has_background: bool,
 ) -> Result<Document, AnimError> {
     let mut doc = Document::new(width.max(1), height.max(1))
         .map_err(|_| AnimError::InvalidConfig("invalid frame document dimensions"))?;
@@ -480,6 +549,7 @@ pub(crate) fn decode_document_v2(
     let active_id = LayerId(r.read_u64()?);
     let next_id = r.read_u64()?;
     doc.value_check_overlay = r.read_u8()? != 0;
+    doc.background = decode_background_v2(r, assets, has_background)?;
     let layer_count = r.read_u32()? as usize;
     for _ in 0..layer_count {
         doc.layers.push(decode_layer_v2(r, assets)?);
@@ -491,6 +561,68 @@ pub(crate) fn decode_document_v2(
         doc.set_next_layer_id(next_id);
     }
     Ok(doc)
+}
+
+/// Decodes a [`CanvasBackground`] written by [`encode_background_v2`]. When
+/// the project header lacked the `V2_HEADER_HAS_BACKGROUND` flag (older v2
+/// files), returns the default transparent-checkerboard background.
+fn decode_background_v2(
+    r: &mut Reader<'_>,
+    assets: &AssetMap,
+    has_background: bool,
+) -> Result<CanvasBackground, AnimError> {
+    if !has_background {
+        return Ok(CanvasBackground::default());
+    }
+    let mode = r.read_u8()?;
+    match mode {
+        0 => Ok(CanvasBackground::TransparentCheckerboard),
+        1 => {
+            let tint = [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?];
+            Ok(CanvasBackground::SolidColor { tint })
+        }
+        2 => {
+            let tile_scale = r.read_f32()?;
+            let paper_tooth = r.read_f32()?;
+            let tint = [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?];
+            let width = r.read_u32()?;
+            let height = r.read_u32()?;
+            let expected_len = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|p| p.checked_mul(4))
+                .filter(|&len| len > 0)
+                .ok_or(AnimError::InvalidConfig(
+                    "invalid .slop v2 background texture dimensions",
+                ))?;
+            let compressed = match r.read_u8()? {
+                BG_TEX_ASSET => {
+                    let hash = r.read_u64()?;
+                    assets.get(&hash).cloned().ok_or(AnimError::InvalidConfig(
+                        ".slop v2 background references a missing asset hash",
+                    ))?
+                }
+                BG_TEX_INLINE => {
+                    let len = r.read_u32()? as usize;
+                    r.read_bytes(len)?.to_vec()
+                }
+                _ => {
+                    return Err(AnimError::InvalidConfig(
+                        "unknown .slop v2 background texture flag",
+                    ));
+                }
+            };
+            let rgba = decompress_block(&compressed, expected_len)?;
+            Ok(CanvasBackground::TiledTexture {
+                rgba,
+                width,
+                height,
+                tile_scale,
+                tint,
+                paper_tooth,
+            })
+        }
+        _ => Err(AnimError::InvalidConfig("unknown .slop v2 background mode")),
+    }
 }
 
 fn decode_layer_v2(r: &mut Reader<'_>, assets: &AssetMap) -> Result<Layer, AnimError> {
@@ -583,7 +715,7 @@ pub(crate) fn encode_slop_project_v2(project: &SlopProject) -> Result<Vec<u8>, A
 
     let mut w = Vec::with_capacity(64 * 1024);
     w.extend_from_slice(V2_MAGIC);
-    write_u32(&mut w, V2_HEADER_FLAGS);
+    write_u32(&mut w, V2_HEADER_FLAGS | V2_HEADER_HAS_BACKGROUND);
     write_u32(&mut w, project.width);
     write_u32(&mut w, project.height);
     encode_timeline_meta(&mut w, &project.timeline);
@@ -602,7 +734,8 @@ pub(crate) fn decode_slop_project_v2(bytes: &[u8]) -> Result<SlopProject, AnimEr
             "invalid .slop project header magic",
         ));
     }
-    let _flags = r.read_u32()?; // Reserved header flags (v2.0 writes 0).
+    let flags = r.read_u32()?;
+    let has_background = flags & V2_HEADER_HAS_BACKGROUND != 0;
     let width = r.read_u32()?;
     let height = r.read_u32()?;
     let timeline = decode_timeline_meta(&mut r)?;
@@ -613,7 +746,7 @@ pub(crate) fn decode_slop_project_v2(bytes: &[u8]) -> Result<SlopProject, AnimEr
     let mut frame_docs = BTreeMap::new();
     for _ in 0..doc_count {
         let frame_idx = r.read_u32()?;
-        let doc = decode_document_v2(&mut r, width, height, &assets)?;
+        let doc = decode_document_v2(&mut r, width, height, &assets, has_background)?;
         frame_docs.insert(frame_idx, doc);
     }
 

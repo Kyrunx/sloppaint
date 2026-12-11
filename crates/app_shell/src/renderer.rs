@@ -15,7 +15,8 @@ use anim_timeline::{
 };
 use glam::{Vec2, Vec3};
 use layer_psd::{
-    Document, Layer, LayerId, LayerKind, apply_correction_to_grid, export_psd, import_psd,
+    CanvasBackground, Document, Layer, LayerId, LayerKind, apply_correction_to_grid, export_psd,
+    import_psd,
 };
 use paint_core::stroke::StrokeEngine;
 use paint_core::wet_paint::{BrushDabGpu, BrushReservoir, StylusPoint, WetSurface};
@@ -32,7 +33,7 @@ use winit::window::Window;
 
 use crate::AppError;
 use crate::native_dialog::{DialogKind, PendingDialog};
-use crate::paint_gpu::{Camera2D, DabRenderOptions, DabShapeGpu, PaintGpuPipeline};
+use crate::paint_gpu::{Camera2D, CanvasBgParams, DabRenderOptions, DabShapeGpu, PaintGpuPipeline};
 use crate::profiling::FrameProfiler;
 use crate::ref_3d_gpu::Ref3dGpuPipeline;
 use crate::ui::{
@@ -2527,6 +2528,47 @@ impl Renderer {
             let clean = path.trim().trim_matches('"').trim_matches('\'');
             self.import_brush_path(std::path::Path::new(clean));
         }
+        if let Some(path) = actions.load_brush_tip_image {
+            let clean = path.trim().trim_matches('"').trim_matches('\'');
+            self.load_custom_brush_tip_path(std::path::Path::new(clean));
+        }
+        if let Some(path) = actions.load_brush_grain_image {
+            let clean = path.trim().trim_matches('"').trim_matches('\'');
+            self.load_custom_brush_grain_path(std::path::Path::new(clean));
+        }
+        if actions.open_brush_tip_image_dialog && self.pending_dialog.is_none() {
+            self.open_file_dialog_or_browser(DialogKind::OpenBrushTipImage, "");
+        }
+        if actions.open_brush_grain_image_dialog && self.pending_dialog.is_none() {
+            self.open_file_dialog_or_browser(DialogKind::OpenBrushGrainImage, "");
+        }
+        if actions.reset_brush_tip {
+            self.reset_brush_tip();
+        }
+        if actions.reset_brush_grain {
+            self.reset_brush_grain();
+        }
+
+        // Phase C.2: canvas background controls.
+        if let Some(mode) = actions.set_canvas_bg_mode {
+            self.set_canvas_bg_mode(mode);
+        }
+        if let Some(tint) = actions.set_canvas_bg_tint {
+            self.set_canvas_bg_tint(tint);
+        }
+        if let Some(scale) = actions.set_canvas_bg_tile_scale {
+            self.set_canvas_bg_tile_scale(scale);
+        }
+        if let Some(tooth) = actions.set_canvas_bg_paper_tooth {
+            self.set_canvas_bg_paper_tooth(tooth);
+        }
+        if actions.open_canvas_bg_texture_dialog && self.pending_dialog.is_none() {
+            self.open_file_dialog_or_browser(DialogKind::OpenCanvasBgTexture, "");
+        }
+        if let Some(path) = actions.load_canvas_bg_texture {
+            let clean = path.trim().trim_matches('"').trim_matches('\'');
+            self.load_canvas_bg_texture_path(std::path::Path::new(clean));
+        }
 
         if actions.toggle_anim_play {
             if self.timeline.playback.playing {
@@ -2679,6 +2721,7 @@ impl Renderer {
             self.autosave_dirty = false;
             self.last_autosave_at = Instant::now();
             self.paint_gpu.clear_gpu_tiles();
+            self.apply_canvas_background();
             self.camera =
                 Camera2D::fit_document(self.width, self.height, self.doc.width, self.doc.height);
             self.recomposite_tiles(None);
@@ -2773,6 +2816,15 @@ impl Renderer {
                 DialogKind::OpenBrush | DialogKind::PickBrushDir => {
                     self.import_brush_path(&path);
                 }
+                DialogKind::OpenBrushTipImage => {
+                    self.load_custom_brush_tip_path(&path);
+                }
+                DialogKind::OpenBrushGrainImage => {
+                    self.load_custom_brush_grain_path(&path);
+                }
+                DialogKind::OpenCanvasBgTexture => {
+                    self.load_canvas_bg_texture_path(&path);
+                }
                 DialogKind::OpenPsd => {
                     self.load_psd_path(&path);
                     self.recomposite_tiles(None);
@@ -2837,8 +2889,71 @@ impl Renderer {
 
     fn new_empty_frame_doc(&self) -> Document {
         let [w, h] = self.studio.document_size;
-        Document::new(w.max(1), h.max(1))
-            .unwrap_or_else(|_| Document::new(1, 1).unwrap_or_else(|_| unreachable!()))
+        let mut doc = Document::new(w.max(1), h.max(1))
+            .unwrap_or_else(|_| Document::new(1, 1).unwrap_or_else(|_| unreachable!()));
+        // The active document's background is the source of truth for the whole
+        // animation; newly created frames inherit it instead of resetting to the
+        // default checkerboard.
+        doc.background = self.doc.background.clone();
+        doc
+    }
+
+    /// Copies the active document's background onto every cached frame document
+    /// so `.slop` snapshots and frame switches stay consistent (Phase C.2).
+    fn propagate_background_to_frames(&mut self) {
+        let bg = self.doc.background.clone();
+        for frame_doc in self.frame_docs.values_mut() {
+            frame_doc.background = bg.clone();
+        }
+    }
+
+    /// Builds the GPU [`CanvasBgParams`] from the active document's background.
+    fn canvas_bg_params(&self) -> CanvasBgParams {
+        let bg = &self.doc.background;
+        CanvasBgParams {
+            mode: bg.mode(),
+            tile_scale: bg.tile_scale(),
+            paper_tooth: bg.paper_tooth(),
+            tint: bg.tint(),
+            tex_size: match bg {
+                CanvasBackground::TiledTexture { width, height, .. } => {
+                    [*width as f32, *height as f32]
+                }
+                _ => [1.0, 1.0],
+            },
+        }
+    }
+
+    /// Folds the active document's background into the GPU uniform parameters
+    /// and uploads (or clears) its tiled texture. Call after the texture or mode
+    /// changes; the params are read back by `update_uniforms` each frame.
+    fn sync_canvas_background(&mut self) {
+        let params = self.canvas_bg_params();
+        let texture = self.doc.background.texture();
+        self.paint_gpu
+            .set_canvas_background(&self.device, &self.queue, params, texture);
+    }
+
+    /// Pushes only the background uniform parameters to the GPU (no texture
+    /// re-upload). Used for tint / tile-scale / paper-tooth edits where the
+    /// texture pixels are unchanged, so slider drags stay cheap.
+    fn push_canvas_bg_params(&mut self) {
+        let params = self.canvas_bg_params();
+        self.paint_gpu.update_canvas_bg_params(params);
+    }
+
+    /// Propagates the active background to every frame document and re-syncs the
+    /// GPU background uniforms (texture included). Used by mode/texture changes.
+    fn apply_canvas_background(&mut self) {
+        self.propagate_background_to_frames();
+        self.sync_canvas_background();
+    }
+
+    /// Propagates the active background to every frame document and pushes only
+    /// the GPU uniform parameters. Used by tint/scale/tooth edits.
+    fn apply_canvas_bg_params(&mut self) {
+        self.propagate_background_to_frames();
+        self.push_canvas_bg_params();
     }
 
     fn snapshot_frame_docs(&self) -> BTreeMap<u32, Document> {
@@ -3201,6 +3316,208 @@ impl Renderer {
         self.paint_gpu
             .set_brush_grain(&self.device, preset.texture.as_ref());
         self.studio.status_message = Some(format!("Selected brush preset \"{}\"", preset.name));
+    }
+
+    /// Returns the active preset index, creating a fresh preset from the
+    /// current live brush settings when none is active so custom masks have a
+    /// durable home that survives preset switches and library saves.
+    fn ensure_active_preset_idx(&mut self) -> usize {
+        if let Some(idx) = self.studio.active_preset
+            && idx < self.studio.presets.len()
+        {
+            return idx;
+        }
+        let idx = self.studio.presets.len();
+        self.studio.presets.push(brush_io::ImportedBrush {
+            name: format!("Custom Brush {}", idx + 1),
+            uuid: None,
+            params: self.studio.brush,
+            dynamics: self.studio.brush_dynamics.clone(),
+            tip: None,
+            texture: None,
+        });
+        self.studio
+            .preset_sources
+            .resize_with(self.studio.presets.len(), || None);
+        self.studio.active_preset = Some(idx);
+        idx
+    }
+
+    fn read_tip_bitmap_from_path(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<brush_io::TipBitmap, String> {
+        let bytes = std::fs::read(path)
+            .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+        brush_io::TipBitmap::from_image_bytes(&bytes)
+            .map_err(|err| format!("failed to decode image {}: {err}", path.display()))
+    }
+
+    /// Loads an image file (PNG/JPEG/WebP/BMP) as the active brush's custom
+    /// tip mask, re-uploads it to the GPU paint pipeline, and persists the
+    /// brush library to disk.
+    pub fn load_custom_brush_tip_path(&mut self, path: &std::path::Path) {
+        match self.read_tip_bitmap_from_path(path) {
+            Ok(mask) => {
+                let idx = self.ensure_active_preset_idx();
+                self.studio.presets[idx].set_custom_tip(Some(mask));
+                let tip = self.studio.presets[idx].tip.clone();
+                self.paint_gpu.set_brush_tip(&self.device, tip.as_ref());
+                self.save_brush_library_to_disk();
+                self.studio.status_message =
+                    Some(format!("Custom brush tip loaded from {}", path.display()));
+            }
+            Err(err) => {
+                self.studio.status_message = Some(err);
+            }
+        }
+    }
+
+    /// Loads an image file (PNG/JPEG/WebP/BMP) as the active brush's custom
+    /// paper/grain texture, re-uploads it to the GPU paint pipeline, and
+    /// persists the brush library to disk.
+    pub fn load_custom_brush_grain_path(&mut self, path: &std::path::Path) {
+        match self.read_tip_bitmap_from_path(path) {
+            Ok(mask) => {
+                let idx = self.ensure_active_preset_idx();
+                self.studio.presets[idx].set_custom_grain(Some(mask));
+                let grain = self.studio.presets[idx].texture.clone();
+                self.paint_gpu.set_brush_grain(&self.device, grain.as_ref());
+                self.save_brush_library_to_disk();
+                self.studio.status_message =
+                    Some(format!("Custom brush grain loaded from {}", path.display()));
+            }
+            Err(err) => {
+                self.studio.status_message = Some(err);
+            }
+        }
+    }
+
+    /// Clears the active brush's custom tip mask back to the procedural dab
+    /// falloff and rebinds the default GPU tip buffer.
+    pub fn reset_brush_tip(&mut self) {
+        if let Some(idx) = self
+            .studio
+            .active_preset
+            .filter(|i| *i < self.studio.presets.len())
+        {
+            self.studio.presets[idx].set_custom_tip(None);
+        }
+        self.paint_gpu.set_brush_tip(&self.device, None);
+        self.studio.status_message = Some("Brush tip reset to procedural default".to_string());
+    }
+
+    /// Clears the active brush's custom grain texture back to the procedural
+    /// paper texture and rebinds the default GPU grain buffer.
+    pub fn reset_brush_grain(&mut self) {
+        if let Some(idx) = self
+            .studio
+            .active_preset
+            .filter(|i| *i < self.studio.presets.len())
+        {
+            self.studio.presets[idx].set_custom_grain(None);
+        }
+        self.paint_gpu.set_brush_grain(&self.device, None);
+        self.studio.status_message = Some("Brush grain reset to procedural default".to_string());
+    }
+
+    // ---- Phase C.2: canvas background controls -----------------------------
+
+    /// Switches the canvas background between checkerboard (`0`), solid color
+    /// (`1`), and tiled texture (`2`), preserving the current tint, tile scale,
+    /// paper tooth, and texture pixels so toggling modes never loses edits.
+    pub fn set_canvas_bg_mode(&mut self, mode: u32) {
+        let tint = self.doc.background.tint();
+        let tile_scale = self.doc.background.tile_scale();
+        let paper_tooth = self.doc.background.paper_tooth();
+        let (rgba, width, height) = match self.doc.background.texture() {
+            Some((pixels, w, h)) => (pixels.to_vec(), w, h),
+            None => (vec![255u8; 4], 1, 1), // 1x1 opaque white seed texture
+        };
+        self.doc.background = match mode {
+            1 => CanvasBackground::SolidColor { tint },
+            2 => CanvasBackground::TiledTexture {
+                rgba,
+                width,
+                height,
+                tile_scale,
+                tint,
+                paper_tooth,
+            },
+            _ => CanvasBackground::TransparentCheckerboard,
+        };
+        self.apply_canvas_background();
+        let name = match mode {
+            1 => "solid color",
+            2 => "tiled texture",
+            _ => "transparent checkerboard",
+        };
+        self.studio.status_message = Some(format!("Canvas background: {name}"));
+    }
+
+    /// Sets the linear-RGBA tint used by the solid and tiled background modes.
+    pub fn set_canvas_bg_tint(&mut self, tint: [f32; 4]) {
+        match &mut self.doc.background {
+            CanvasBackground::SolidColor { tint: t } => *t = tint,
+            CanvasBackground::TiledTexture { tint: t, .. } => *t = tint,
+            CanvasBackground::TransparentCheckerboard => {}
+        }
+        self.apply_canvas_bg_params();
+    }
+
+    /// Sets how many canvas pixels one tiled-texture repeat covers (clamped >= 1).
+    pub fn set_canvas_bg_tile_scale(&mut self, scale: f32) {
+        if let CanvasBackground::TiledTexture { tile_scale, .. } = &mut self.doc.background {
+            *tile_scale = scale.max(1.0);
+        }
+        self.apply_canvas_bg_params();
+    }
+
+    /// Sets the paper-tooth strength `[0.0, 1.0]` coupled into impasto shading
+    /// for the tiled background mode.
+    pub fn set_canvas_bg_paper_tooth(&mut self, tooth: f32) {
+        if let CanvasBackground::TiledTexture { paper_tooth, .. } = &mut self.doc.background {
+            *paper_tooth = tooth.clamp(0.0, 1.0);
+        }
+        self.apply_canvas_bg_params();
+    }
+
+    /// Loads an image file (PNG/JPEG/WebP/BMP) as the tiled canvas background
+    /// texture, preserving any existing tile scale / tint / tooth settings.
+    pub fn load_canvas_bg_texture_path(&mut self, path: &std::path::Path) {
+        let cap = self.studio.max_gpu_tex_dim.clamp(256, 4096);
+        match decode_image_file_rgba(path, [cap, cap]) {
+            Ok(img) => {
+                let (tile_scale, tint, paper_tooth) = match &self.doc.background {
+                    CanvasBackground::TiledTexture {
+                        tile_scale,
+                        tint,
+                        paper_tooth,
+                        ..
+                    } => (*tile_scale, *tint, *paper_tooth),
+                    _ => (256.0, [1.0, 1.0, 1.0, 1.0], 0.0),
+                };
+                self.doc.background = CanvasBackground::TiledTexture {
+                    rgba: img.srgb,
+                    width: img.width,
+                    height: img.height,
+                    tile_scale,
+                    tint,
+                    paper_tooth,
+                };
+                self.apply_canvas_background();
+                self.studio.status_message = Some(format!(
+                    "Canvas background texture {}x{} loaded from {}",
+                    img.width,
+                    img.height,
+                    path.display()
+                ));
+            }
+            Err(err) => {
+                self.studio.status_message =
+                    Some(format!("Canvas background texture error: {err}"));
+            }
+        }
     }
 
     fn save_brush_library_to_disk(&mut self) {
@@ -3575,6 +3892,7 @@ impl Renderer {
         self.selection.clear();
         self.history = HistoryStack::default();
         self.paint_gpu.clear_gpu_tiles();
+        self.apply_canvas_background();
         self.autosave_dirty = false;
         self.last_autosave_at = Instant::now();
         self.camera =
