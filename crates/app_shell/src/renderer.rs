@@ -14,7 +14,9 @@ use anim_timeline::{
     save_slop3d_project,
 };
 use glam::{Vec2, Vec3};
-use layer_psd::{Document, LayerId, LayerKind, apply_correction_to_grid, export_psd, import_psd};
+use layer_psd::{
+    Document, Layer, LayerId, LayerKind, apply_correction_to_grid, export_psd, import_psd,
+};
 use paint_core::stroke::StrokeEngine;
 use paint_core::wet_paint::{BrushDabGpu, BrushReservoir, StylusPoint, WetSurface};
 use paint_core::{TileCoord, TileGrid};
@@ -206,6 +208,38 @@ fn write_slop_project_atomic(
         let _ = std::fs::remove_file(&tmp);
     }
     Ok(())
+}
+
+/// Flags every raster tile of `doc` (recursing into groups) dirty so
+/// `GpuTileCache::ensure_layer_tile` re-uploads it to the GPU buffers.
+///
+/// `.slop` v1/v2 loaders already restore tiles through the dirty-marking bulk
+/// accessors; this is the belt-and-braces pass run after installing a loaded
+/// project so *every* restored `TileCoord` — including elided empty tiles
+/// re-materialized as fresh defaults — is guaranteed to upload cleanly.
+fn mark_document_tiles_dirty(doc: &mut Document) {
+    for layer in &mut doc.layers {
+        mark_layer_tiles_dirty(layer);
+    }
+}
+
+fn mark_layer_tiles_dirty(layer: &mut Layer) {
+    match &mut layer.kind {
+        LayerKind::Raster(grid) => {
+            for tile in grid.tiles_mut().values_mut() {
+                // Bulk accessors flip `dirty = true` (and bump the version);
+                // no pixel data changes.
+                let _ = tile.pixels_mut();
+                let _ = tile.medium_mut();
+            }
+        }
+        LayerKind::Group { children } => {
+            for child in children.iter_mut() {
+                mark_layer_tiles_dirty(child);
+            }
+        }
+        LayerKind::Adjustment(_) => {}
+    }
 }
 
 fn can_draw_at_canvas_pos(doc_size: [u32; 2], canvas_pos: Vec2, tool: ToolKind) -> bool {
@@ -2633,6 +2667,12 @@ impl Renderer {
             self.timeline.playback.current_frame = target_frame;
             self.frame_docs = project.frame_docs;
             self.doc = active_doc;
+            // Flag every restored tile dirty so `GpuTileCache` re-uploads each
+            // layer tile on the next sync.
+            mark_document_tiles_dirty(&mut self.doc);
+            for frame_doc in self.frame_docs.values_mut() {
+                mark_document_tiles_dirty(frame_doc);
+            }
             self.active_anim_frame = target_frame;
             self.studio.export_excluded = project.export_excluded;
             self.studio.show_home_screen = false;
@@ -3515,6 +3555,12 @@ impl Renderer {
         self.frame_docs = project.frame_docs;
         self.frame_histories.clear();
         self.doc = active_doc;
+        // Flag every restored tile dirty so `GpuTileCache` re-uploads each
+        // layer tile (including elided empty tiles) on the next sync.
+        mark_document_tiles_dirty(&mut self.doc);
+        for frame_doc in self.frame_docs.values_mut() {
+            mark_document_tiles_dirty(frame_doc);
+        }
         self.active_anim_frame = target_frame;
         self.studio.export_excluded = project.export_excluded;
         self.studio.studio_mode = StudioMode::Canvas2D;

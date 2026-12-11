@@ -1,7 +1,7 @@
 # PHASE_STATE.md
 
-- **Current Phase:** Phase B (`.slop` Project File Compression)
-- **Current Batch:** B.1
+- **Current Phase:** Phase C (Custom Brush Head Textures & Base Background)
+- **Current Batch:** C.1
 - **Last Clean Commit:** `<short-sha>`
 
 ## Completed Foundation (Phases 0–7)
@@ -13,8 +13,8 @@
   - [x] **A.1:** Fix Fill (`LassoFill` / bucket fill) `UndoStack` before/after snapshots (including newly created tiles) and `GpuTileCache` dirty re-upload on `undo()`/`redo()` (`paint_core`, `tools_engine`, `app_shell`) + regression tests. *(BucketFill now plans before mutating (`plan_bucket_fill`/`execute_bucket_fill`) so newly allocated tiles snapshot as absent; `cancel_stroke` rolls back applied tool-session/brush pixels directly without touching history; paint_core bulk-accessor dirty invariant tested; undo/redo GPU re-upload + removal paths verified.)*
   - [x] **A.2:** Decouple `TouchGestureTracker` from single-finger stroke dabs and `palm_rejection_enabled` so 3-finger taps fire cleanly without stray dots or breaking palm rejection (`app_shell`) + unit tests. *(Per-finger `start_ms` tracking, `peak_fingers` semantics, cancel window 250 ms/20 px, 3-finger tap ==3 fingers <300 ms <24 px/finger, taps never read/mutate `palm_rejection`; 5 new tracker tests.)*
 
-- [ ] **Phase B: `.slop` Project File Compression (Near-`.psd` Size)**
-  - [ ] **B.1:** Skip empty/transparent tiles, pack dry tiles (`wetness == 0.0 && impasto == 0.0`) as quantized `RGBA8`/`RGBA16F`, apply planar channel layout + `zstd`/PackBits compression, and deduplicate tip/grain/canvas textures in a content-addressed asset table (`layer_psd` / project serializer) + round-trip size/fidelity tests.
+- [x] **Phase B: `.slop` Project File Compression (Near-`.psd` Size)**
+  - [x] **B.1–B.3:** Compact `.slop` v2 codec (`SLOP\x02` magic + header flags) with v1 (`SLOP0001`) auto-detect on load and the v1 writer preserved as `encode_slop_project_v1` fixtures: empty-tile elision (coords kept, payload dropped, reconstructed dirty on load), adaptive dry-RGBA8/wet-RGBA16F tile packing, planar channel layout + `flate2` deflate per tile, FNV-1a-64 content-addressed asset dedup (collision-safe inline fallback). `save_slop_project` always writes v2; `load_slop_project` reads v1+v2; `app_shell` marks every restored `TileCoord` dirty on install/session-restore so `GpuTileCache` re-uploads cleanly. Tests: legacy v1 full-fidelity, v2 round-trip (empty/dry/wet/negative coords), 1024²×3-layer benchmark **88,081,024 B → 6,486 B (99.99% smaller)**, corrupt/truncation typed-error suite. Gate: `cargo fmt --check` + `clippy -D warnings` clean; `cargo test --workspace` 194 passed / 0 failed / 1 ignored. *Note: the `.slop` serializer lives in `anim_timeline/src/project.rs` + new `project_v2.rs` (it owns `SlopProject`; `layer_psd` has no project IO and stays pure) — `layer_psd` gate (14 tests) passes unchanged; existing `flate2` dep reused, no new dependencies.*
 
 - [ ] **Phase C: Custom Brush Head Textures & Base Background Texture/Fill**
   - [ ] **C.1:** Runtime custom `tip_mask` & `grain_mask` texture loading and binding in `paint_dab.wgsl` (`brush_io`, `app_shell`).
@@ -31,7 +31,8 @@
 
 ## Active Blockers & Next Action
 - **Blockers:** None.
-- **Next command / batch:** Execute **Batch B.1** (`.slop` compression: skip empty/transparent tiles, pack dry tiles as quantized `RGBA8`/`RGBA16F`, planar layout + `zstd`/PackBits, content-addressed texture dedup in `layer_psd` / project serializer) + round-trip size/fidelity tests.
+- **Next command / batch:** Execute **Batch C.1** (runtime custom `tip_mask` & `grain_mask` texture loading and binding in `paint_dab.wgsl` — `brush_io`, `app_shell`).
+- **Note:** Phase B v2 asset table (`anim_timeline/src/project_v2.rs`: `AssetTable`, FNV-1a-64, planar f16/RGBA8 helpers) is reusable infrastructure for Phase C embedded texture blobs.
 - **Note:** Gate `cargo fmt --all` (Phase A) re-wrapped pre-existing formatting deviations workspace-wide (formatting only; clippy `-D warnings` + full test suite re-verified after).
 ---
 

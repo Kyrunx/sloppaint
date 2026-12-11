@@ -10,6 +10,7 @@ pub mod gif;
 pub mod onion_skin;
 pub mod project;
 pub mod project_3d;
+pub(crate) mod project_v2;
 pub mod timeline;
 
 pub use aseprite::{ImportedAseprite, import_aseprite, load_aseprite_file};
@@ -27,7 +28,8 @@ pub use onion_skin::{
     render_frame_with_onion_skin,
 };
 pub use project::{
-    SlopProject, decode_slop_project, encode_slop_project, load_slop_project, save_slop_project,
+    SlopProject, decode_slop_project, encode_slop_project, encode_slop_project_v1,
+    load_slop_project, save_slop_project,
 };
 pub use project_3d::{
     Slop3dProject, decode_slop3d_project, encode_slop3d_project, load_slop3d_project,
