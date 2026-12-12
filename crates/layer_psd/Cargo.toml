@@ -11,6 +11,7 @@ bytemuck = { workspace = true }
 glam = { workspace = true }
 paint_core = { path = "../paint_core" }
 paint_pigment = { path = "../paint_pigment" }
+tools_engine = { path = "../tools_engine" }
 
 [lints]
 workspace = true

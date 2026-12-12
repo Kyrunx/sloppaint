@@ -43,6 +43,8 @@ pub enum DialogKind {
     /// Open an image file (`.png`, `.jpg`, `.jpeg`, `.webp`, `.bmp`) as the tiled
     /// canvas background texture.
     OpenCanvasBgTexture,
+    /// Open a font file (`.ttf`, `.otf`, `.ttc`, `.otc`) for the Text tool.
+    OpenFontFile,
     /// Open a `.3dslop` 3D texture-painting workspace project.
     Open3dSlop,
     /// Save a `.3dslop` 3D texture-painting workspace project.
@@ -274,6 +276,13 @@ fn zenity_args(kind: DialogKind, default_name: &str) -> Vec<String> {
             );
             args.push("--file-filter=All files | *".to_string());
         }
+        DialogKind::OpenFontFile => {
+            args.push("--title=Open Font (.ttf, .otf, .ttc, .otc)".to_string());
+            args.push(
+                "--file-filter=Font Files (*.ttf, *.otf, *.ttc, *.otc) | *.ttf *.otf *.ttc *.otc *.TTF *.OTF *.TTC *.OTC".to_string(),
+            );
+            args.push("--file-filter=All files | *".to_string());
+        }
     }
     args
 }
@@ -364,6 +373,11 @@ fn kdialog_args(kind: DialogKind, default_name: &str) -> Vec<String> {
             ".".into(),
             "*.png *.jpg *.jpeg *.webp *.bmp|Image Files".into(),
         ],
+        DialogKind::OpenFontFile => vec![
+            "--getopenfilename".into(),
+            ".".into(),
+            "*.ttf *.otf *.ttc *.otc|Font Files".into(),
+        ],
     }
 }
 
@@ -426,6 +440,9 @@ fn run_windows_dialog(kind: DialogKind, default_name: &str) -> Result<Option<Pat
         }
         DialogKind::OpenCanvasBgTexture => {
             "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'Image Files (*.png;*.jpg;*.jpeg;*.webp;*.bmp)|*.png;*.jpg;*.jpeg;*.webp;*.bmp|All files (*.*)|*.*'; $d.Title = 'Load Canvas Background Texture'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }".to_string()
+        }
+        DialogKind::OpenFontFile => {
+            "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'Font Files (*.ttf;*.otf;*.ttc;*.otc)|*.ttf;*.otf;*.ttc;*.otc|All files (*.*)|*.*'; $d.Title = 'Open Font'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }".to_string()
         }
     };
     let output = Command::new("powershell")
@@ -497,6 +514,10 @@ fn run_macos_dialog(kind: DialogKind, default_name: &str) -> Result<Option<PathB
         DialogKind::OpenCanvasBgTexture => {
             "POSIX path of (choose file with prompt \"Load Canvas Background Texture\")".to_string()
         }
+        DialogKind::OpenFontFile => {
+            "POSIX path of (choose file with prompt \"Open Font (.ttf, .otf, .ttc, .otc)\")"
+                .to_string()
+        }
     };
     let output = Command::new("osascript")
         .args(["-e", &script])
@@ -538,5 +559,14 @@ mod tests {
             z_3d.iter()
                 .any(|a| a.contains("*.obj") && a.contains("*.fbx"))
         );
+
+        let z_font = zenity_args(DialogKind::OpenFontFile, "");
+        assert!(
+            z_font
+                .iter()
+                .any(|a| a.contains("*.ttf") && a.contains("*.otf"))
+        );
+        let k_font = kdialog_args(DialogKind::OpenFontFile, "");
+        assert!(k_font.iter().any(|a| a.contains("*.ttf")));
     }
 }

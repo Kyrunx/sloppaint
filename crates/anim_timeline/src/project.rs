@@ -39,6 +39,20 @@ pub struct SlopProject {
     pub frame_docs: BTreeMap<u32, Document>,
     /// Layer/Group IDs excluded from PNG-ZIP export.
     pub export_excluded: HashSet<LayerId>,
+    /// Deduplicated font asset table: content hash (FNV-1a-64, see
+    /// [`slop_font_asset_id`]) -> font file bytes. Text layers reference
+    /// entries through [`layer_psd::TextBoxSpec::font_asset_id`]; `None`
+    /// selects the application's bundled fallback font. `.slop` v1 files
+    /// carry no fonts (they predate text layers).
+    pub fonts: BTreeMap<u64, Vec<u8>>,
+}
+
+/// Content hash used to key font bytes in a `.slop` v2 project's font asset
+/// table ([`SlopProject::fonts`] / `TextBoxSpec::font_asset_id`): FNV-1a-64
+/// over the raw font file bytes.
+#[must_use]
+pub fn slop_font_asset_id(bytes: &[u8]) -> u64 {
+    project_v2::fnv1a64(bytes)
 }
 
 /// Saves `project` to disk in the lossless custom `.slop` binary format.
@@ -74,7 +88,9 @@ pub fn encode_slop_project(project: &SlopProject) -> Result<Vec<u8>, AnimError> 
 /// Preserved for compatibility fixtures and migration tests: every existing
 /// v1 file stays readable through [`decode_slop_project`]'s auto-detection,
 /// and re-saving a loaded v1 project via [`encode_slop_project`] upgrades it
-/// to v2 on disk.
+/// to v2 on disk. Note that the v1 writer does **not** persist editable
+/// text-layer metadata (`Layer::text_data`) or fonts — save through
+/// [`encode_slop_project`] (v2) to keep text layers re-editable.
 pub fn encode_slop_project_v1(project: &SlopProject) -> Result<Vec<u8>, AnimError> {
     let mut w = Vec::with_capacity(64 * 1024);
     w.extend_from_slice(PROJECT_MAGIC);
@@ -225,6 +241,8 @@ fn decode_slop_project_v1(bytes: &[u8]) -> Result<SlopProject, AnimError> {
         timeline,
         frame_docs,
         export_excluded,
+        // v1 predates text layers: no font table, no editable text metadata.
+        fonts: BTreeMap::new(),
     })
 }
 
@@ -479,6 +497,8 @@ fn decode_layer(r: &mut Reader<'_>) -> Result<Layer, AnimError> {
         alpha_lock,
         clipping_mask,
         wetness_locked,
+        // v1 files predate text layers; they load with no editable text.
+        text_data: None,
         kind,
     })
 }
@@ -833,6 +853,7 @@ mod tests {
             timeline: tl,
             frame_docs,
             export_excluded,
+            fonts: BTreeMap::new(),
         }
     }
 
@@ -1014,6 +1035,7 @@ mod tests {
             timeline: Timeline::new(1, 12.0).unwrap(),
             frame_docs: BTreeMap::from([(0, doc)]),
             export_excluded: HashSet::new(),
+            fonts: BTreeMap::new(),
         };
 
         let v2 = encode_slop_project(&project).unwrap();
@@ -1130,6 +1152,7 @@ mod tests {
             timeline: Timeline::new(4, 12.0).unwrap(),
             frame_docs: BTreeMap::from([(0, doc0), (1, doc1), (2, doc2), (3, doc3)]),
             export_excluded: HashSet::new(),
+            fonts: BTreeMap::new(),
         };
 
         let v2 = encode_slop_project(&project).unwrap();
@@ -1190,6 +1213,7 @@ mod tests {
             timeline: Timeline::new(1, 12.0).unwrap(),
             frame_docs: BTreeMap::from([(0, doc)]),
             export_excluded: HashSet::new(),
+            fonts: BTreeMap::new(),
         };
 
         let v1 = encode_slop_project_v1(&project).unwrap();
@@ -1220,6 +1244,7 @@ mod tests {
             timeline: Timeline::new(1, 24.0).unwrap(),
             frame_docs: BTreeMap::from([(0, doc)]),
             export_excluded: HashSet::new(),
+            fonts: BTreeMap::new(),
         };
 
         let v1 = encode_slop_project_v1(&project).unwrap();
@@ -1322,6 +1347,7 @@ mod tests {
             timeline: Timeline::new(1, 12.0).unwrap(),
             frame_docs: BTreeMap::from([(0, doc)]),
             export_excluded: HashSet::new(),
+            fonts: BTreeMap::new(),
         };
         let v1 = encode_slop_project_v1(&project).unwrap();
         let v2 = encode_slop_project(&project).unwrap();

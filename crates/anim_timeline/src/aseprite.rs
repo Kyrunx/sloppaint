@@ -530,6 +530,7 @@ pub fn import_aseprite(bytes: &[u8]) -> Result<ImportedAseprite, AnimError> {
             timeline,
             frame_docs,
             export_excluded: HashSet::new(),
+            fonts: BTreeMap::new(),
         },
         palette: palette_out,
         layer_count: raster_layers.max(1),

@@ -21,7 +21,7 @@ use std::f32::consts::TAU;
 use std::path::PathBuf;
 use tools_engine::{
     LiquifyMode, SelectShape, SelectionMask, SelectionOp, SelectionOptions, SmudgeMixMode,
-    ToolKind, ToolParams,
+    TextAlign, ToolKind, ToolParams,
 };
 
 // ── Palette Constants (sloppaint dark glassmorphism) ──────────────────────────────────────────────
@@ -98,6 +98,11 @@ pub struct CanvasOverlay {
     pub hovered_drop_label: Option<String>,
     pub guide_segments_screen: Vec<([f32; 2], [f32; 2], GuideKind)>,
     pub vanishing_points_screen: Vec<[f32; 2]>,
+    /// Text-tool box outline (top-left, top-right, bottom-right, bottom-left).
+    pub text_box_corners_screen: Option<[[f32; 2]; 4]>,
+    /// Text-tool caret top and bottom endpoints (canvas-space caret rect).
+    pub text_caret_screen: Option<[f32; 2]>,
+    pub text_caret_bottom_screen: Option<[f32; 2]>,
     pub profiler: ProfilerSnapshot,
 }
 
@@ -209,6 +214,15 @@ pub struct StudioState {
     pub auto_ao_on_load: bool,
     pub ao_quality_samples: u32,
     pub show_3d_scene_panel: bool,
+    /// Live Text-tool session state (mirrored from the renderer every frame).
+    pub text_session_active: bool,
+    pub text_font_name: String,
+    pub text_size_px: f32,
+    pub text_line_height: f32,
+    pub text_letter_spacing_px: f32,
+    pub text_align: TextAlign,
+    pub text_wrap_enabled: bool,
+    pub text_wrap_width_px: f32,
 }
 
 /// Top-level studio workspace separation: standard 2D canvas/animation vs 3D `.3dslop` texture paint.
@@ -720,6 +734,14 @@ impl Default for StudioState {
             // renders selected on first open.
             ao_quality_samples: 20,
             show_3d_scene_panel: false,
+            text_session_active: false,
+            text_font_name: "DejaVu Sans".to_string(),
+            text_size_px: 32.0,
+            text_line_height: 1.2,
+            text_letter_spacing_px: 0.0,
+            text_align: TextAlign::Left,
+            text_wrap_enabled: false,
+            text_wrap_width_px: 240.0,
         }
     }
 }
@@ -829,6 +851,18 @@ pub struct UiActions {
     pub mesh_3d_dirty: bool,
     pub compute_auto_ao: bool,
     pub clear_auto_ao: bool,
+    pub begin_text_session: bool,
+    pub text_set_size_px: Option<f32>,
+    pub text_set_line_height: Option<f32>,
+    pub text_set_letter_spacing_px: Option<f32>,
+    pub text_set_align: Option<TextAlign>,
+    pub text_toggle_wrap: bool,
+    pub text_set_wrap_width_px: Option<f32>,
+    pub text_use_default_font: bool,
+    pub text_apply: bool,
+    pub text_cancel: bool,
+    pub text_open_font_dialog: bool,
+    pub load_font_file: Option<String>,
 }
 
 impl StudioState {
@@ -1567,6 +1601,9 @@ fn select_tool_with_transform_commit(
     if kind == ToolKind::Transform && !overlay.transform_active {
         actions.begin_transform = true;
     }
+    if kind == ToolKind::Text {
+        actions.begin_text_session = true;
+    }
 }
 
 /// Returns `true` when running the non-mobile studio UI in a portrait window/tablet orientation.
@@ -2230,6 +2267,17 @@ fn draw_top_bar(
                                 );
                             }
                             if ui
+                                .selectable_label(state.active_tool == ToolKind::Text, "Text")
+                                .clicked()
+                            {
+                                select_tool_with_transform_commit(
+                                    state,
+                                    ToolKind::Text,
+                                    overlay,
+                                    actions,
+                                );
+                            }
+                            if ui
                                 .selectable_label(state.active_tool == ToolKind::Select, "Select")
                                 .clicked()
                             {
@@ -2281,7 +2329,7 @@ fn draw_left_tool_dock(
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(4.0, 5.0);
                         let dock_tools = [
-                            (ToolKind::Transform, "Transform (T)"),
+                            (ToolKind::Transform, "Transform (Ctrl+T)"),
                             (ToolKind::Brush, "Brush (B)"),
                             (ToolKind::LassoFill, "Lasso Fill (L)"),
                             (ToolKind::Eyedropper, "Eyedropper (I)"),
@@ -2291,6 +2339,7 @@ fn draw_left_tool_dock(
                             (ToolKind::BucketFill, "Bucket Fill (G)"),
                             (ToolKind::Blur, "Blur (U)"),
                             (ToolKind::Select, "Select (M)"),
+                            (ToolKind::Text, "Text (T)"),
                         ];
 
                         for (kind, tip) in dock_tools {
@@ -2588,6 +2637,17 @@ fn draw_tool_glyph(p: &egui::Painter, rect: egui::Rect, kind: ToolKind, fg: egui
                 p.line_segment([egui::pos2(cx, cy), egui::pos2(cx - sx * len, cy)], ds);
                 p.line_segment([egui::pos2(cx, cy), egui::pos2(cx, cy - sy * len)], ds);
             }
+        }
+        ToolKind::Text => {
+            // D.1 stub: simple "T" glyph; the interactive text tool UI lands in D.2.
+            p.line_segment(
+                [
+                    egui::pos2(c.x - 5.0, c.y - 5.5),
+                    egui::pos2(c.x + 5.0, c.y - 5.5),
+                ],
+                s,
+            );
+            p.line_segment([egui::pos2(c.x, c.y - 5.5), egui::pos2(c.x, c.y + 6.0)], s);
         }
     }
 }
@@ -4801,6 +4861,7 @@ fn short_tool_name(tool: ToolKind) -> &'static str {
         ToolKind::BucketFill => "Bucket",
         ToolKind::Select => "Select",
         ToolKind::Transform => "Xform",
+        ToolKind::Text => "Text",
     }
 }
 
@@ -4825,6 +4886,7 @@ fn draw_tools_hud_contents(
                 ToolKind::BucketFill,
                 ToolKind::Select,
                 ToolKind::Transform,
+                ToolKind::Text,
             ] {
                 let active = state.active_tool == kind;
                 if ui.selectable_label(active, short_tool_name(kind)).clicked() {
@@ -4921,6 +4983,94 @@ fn draw_tools_hud_contents(
                 egui::Slider::new(&mut state.tool_params.fill_tolerance, 0.0..=0.5)
                     .text("Tolerance"),
             );
+        }
+        ToolKind::Text => {
+            let size_resp =
+                ui.add(egui::Slider::new(&mut state.text_size_px, 8.0..=256.0).text("Size"));
+            if size_resp.changed() {
+                actions.text_set_size_px = Some(state.text_size_px);
+            }
+            let line_resp = ui
+                .add(egui::Slider::new(&mut state.text_line_height, 0.5..=2.5).text("Line Height"));
+            if line_resp.changed() {
+                actions.text_set_line_height = Some(state.text_line_height);
+            }
+            let spacing_resp = ui.add(
+                egui::Slider::new(&mut state.text_letter_spacing_px, -10.0..=40.0)
+                    .text("Letter Spacing"),
+            );
+            if spacing_resp.changed() {
+                actions.text_set_letter_spacing_px = Some(state.text_letter_spacing_px);
+            }
+            ui.horizontal(|ui| {
+                ui.label("Align");
+                let left = ui.selectable_value(&mut state.text_align, TextAlign::Left, "Left");
+                let center =
+                    ui.selectable_value(&mut state.text_align, TextAlign::Center, "Center");
+                let right = ui.selectable_value(&mut state.text_align, TextAlign::Right, "Right");
+                if left.changed() || center.changed() || right.changed() {
+                    actions.text_set_align = Some(state.text_align);
+                }
+            });
+            let wrap_resp = ui.checkbox(&mut state.text_wrap_enabled, "Wrap");
+            if wrap_resp.changed() {
+                actions.text_toggle_wrap = true;
+            }
+            if state.text_wrap_enabled {
+                let width_resp = ui.add(
+                    egui::Slider::new(&mut state.text_wrap_width_px, 32.0..=2048.0).text("Width"),
+                );
+                if width_resp.changed() {
+                    actions.text_set_wrap_width_px = Some(state.text_wrap_width_px);
+                }
+            }
+            ui.horizontal(|ui| {
+                ui.small(
+                    egui::RichText::new(format!("Font: {}", state.text_font_name))
+                        .color(TEXT_MUTED),
+                );
+                if ui
+                    .small_button("Font…")
+                    .on_hover_text("Load a .ttf/.otf/.ttc font file")
+                    .clicked()
+                {
+                    actions.text_open_font_dialog = true;
+                }
+                if ui
+                    .small_button("Default")
+                    .on_hover_text("Use the bundled fallback font")
+                    .clicked()
+                {
+                    actions.text_use_default_font = true;
+                }
+            });
+            ui.separator();
+            if state.text_session_active {
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(egui::RichText::new("Apply").strong().color(ACCENT_VIOLET))
+                        .on_hover_text("Commit text (Enter)")
+                        .clicked()
+                    {
+                        actions.text_apply = true;
+                    }
+                    if ui
+                        .button("Cancel")
+                        .on_hover_text("Discard text (Esc)")
+                        .clicked()
+                    {
+                        actions.text_cancel = true;
+                    }
+                });
+                ui.small(
+                    egui::RichText::new("Enter applies · Shift+Enter newline · Esc cancels")
+                        .color(TEXT_MUTED),
+                );
+            } else {
+                ui.small(
+                    egui::RichText::new("Click the canvas to place text (T).").color(TEXT_MUTED),
+                );
+            }
         }
         ToolKind::Select => {
             ui.add(
@@ -6324,6 +6474,9 @@ fn draw_shortcuts_window(ctx: &egui::Context, state: &mut StudioState) {
             ui.monospace("Space + Drag          Pan Canvas");
             ui.monospace("Mouse Wheel / Pinch   Zoom Canvas");
             ui.monospace("[ / ]                 Decrease / Increase Size");
+            ui.monospace("T                    Text Tool (click canvas to place)");
+            ui.monospace("Enter / Shift+Enter  Apply Text / New Line (text editing)");
+            ui.monospace("Ctrl+T               Transform Tool");
             ui.monospace("Drag & Drop           .abr .sut .brush .psd");
         });
     state.show_shortcuts_help = open;
@@ -6677,6 +6830,28 @@ fn draw_canvas_overlay(ctx: &egui::Context, overlay: &CanvasOverlay) {
                 2.5,
                 egui::Stroke::new(1.8, ACCENT_INDIGO),
                 egui::StrokeKind::Outside,
+            );
+        }
+    }
+
+    if let Some(corners) = overlay.text_box_corners_screen {
+        let pts: Vec<egui::Pos2> = corners.iter().map(|&c| to_pt(c)).collect();
+        painter.add(egui::Shape::closed_line(
+            pts,
+            egui::Stroke::new(
+                1.2,
+                egui::Color32::from_rgba_unmultiplied(138, 108, 255, 140),
+            ),
+        ));
+    }
+    if let (Some(top), Some(bottom)) = (overlay.text_caret_screen, overlay.text_caret_bottom_screen)
+    {
+        // Blink at ~1.4 Hz so the caret reads as an insertion point.
+        let blink_on = (ctx.input(|i| i.time) * 1.4).fract() < 0.55;
+        if blink_on {
+            painter.line_segment(
+                [to_pt(top), to_pt(bottom)],
+                egui::Stroke::new(2.0, ACCENT_VIOLET),
             );
         }
     }
@@ -7700,6 +7875,7 @@ fn draw_file_browser_modal(ctx: &egui::Context, state: &mut StudioState, actions
         DialogKind::ImportCanvasImage => "Import Image Layer (.png/.jpg)",
         DialogKind::OpenReferenceImage => "Open Reference Image (.png/.jpg)",
         DialogKind::OpenCanvasBgTexture => "Canvas Background Texture (.png/.jpg/.webp/.bmp)",
+        DialogKind::OpenFontFile => "Open Font (.ttf/.otf/.ttc/.otc)",
     };
     let is_save = matches!(
         modal.kind,
@@ -7866,6 +8042,7 @@ fn draw_file_browser_modal(ctx: &egui::Context, state: &mut StudioState, actions
             DialogKind::ImportCanvasImage => actions.import_canvas_image = Some(p_str),
             DialogKind::OpenReferenceImage => actions.load_reference_image = Some(p_str),
             DialogKind::OpenCanvasBgTexture => actions.load_canvas_bg_texture = Some(p_str),
+            DialogKind::OpenFontFile => actions.load_font_file = Some(p_str),
         }
         return;
     }
@@ -7909,6 +8086,7 @@ fn file_matches_dialog_kind(kind: DialogKind, path: &std::path::Path) -> bool {
                 Some("png" | "jpg" | "jpeg" | "webp" | "bmp")
             )
         }
+        DialogKind::OpenFontFile => matches!(ext.as_deref(), Some("ttf" | "otf" | "ttc" | "otc")),
         DialogKind::PickBrushDir | DialogKind::PickAnimDir => false,
     }
 }
@@ -8557,6 +8735,7 @@ mod tests {
             ToolKind::BucketFill,
             ToolKind::Select,
             ToolKind::Transform,
+            ToolKind::Text,
         ] {
             assert!(!short_tool_name(tool).is_empty());
         }
@@ -8740,5 +8919,42 @@ mod tests {
         assert_eq!(s.palettes[0].colors[0], [0, 180, 90, 255]);
         assert_eq!(s.grab_palette_slot_as(0, true), Some([0, 180, 90, 255]));
         assert_eq!(s.picker.secondary.to_srgb_u8(), [0, 180, 90, 255]);
+    }
+
+    #[test]
+    fn text_tool_selection_requests_session_start() {
+        let mut state = StudioState::default();
+        let overlay = CanvasOverlay::default();
+        let mut actions = UiActions::default();
+        select_tool_with_transform_commit(&mut state, ToolKind::Text, &overlay, &mut actions);
+        assert_eq!(state.active_tool, ToolKind::Text);
+        assert!(actions.begin_text_session);
+        assert!(!actions.begin_transform);
+        assert!(!actions.commit_transform);
+    }
+
+    #[test]
+    fn font_dialog_matches_font_extensions() {
+        use std::path::Path;
+        assert!(file_matches_dialog_kind(
+            DialogKind::OpenFontFile,
+            Path::new("font.ttf")
+        ));
+        assert!(file_matches_dialog_kind(
+            DialogKind::OpenFontFile,
+            Path::new("font.otf")
+        ));
+        assert!(file_matches_dialog_kind(
+            DialogKind::OpenFontFile,
+            Path::new("FONT.TTC")
+        ));
+        assert!(!file_matches_dialog_kind(
+            DialogKind::OpenFontFile,
+            Path::new("font.png")
+        ));
+        assert!(!file_matches_dialog_kind(
+            DialogKind::OpenFontFile,
+            Path::new("font.woff")
+        ));
     }
 }

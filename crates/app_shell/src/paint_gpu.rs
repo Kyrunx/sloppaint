@@ -3287,6 +3287,7 @@ pub(crate) mod tests {
                     alpha_lock: false,
                     clipping_mask: false,
                     wetness_locked: false,
+                    text_data: None,
                     kind: LayerKind::Raster(onion_grid),
                 }],
                 None,

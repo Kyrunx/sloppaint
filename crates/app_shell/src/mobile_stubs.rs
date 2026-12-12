@@ -54,6 +54,9 @@ pub fn dialog_kind_to_android_id(kind: DialogKind) -> i32 {
         DialogKind::SaveGif => 16,
         DialogKind::Save3dRenderPng => 17,
         DialogKind::OpenCanvasBgTexture => 20,
+        // 21 = font picker; the Android activity falls back to "no filter" for
+        // unknown ids (desktop-first feature).
+        DialogKind::OpenFontFile => 21,
     }
 }
 
@@ -82,6 +85,7 @@ pub fn android_id_to_dialog_kind(id: i32) -> Option<DialogKind> {
         18 => Some(DialogKind::OpenBrushTipImage),
         19 => Some(DialogKind::OpenBrushGrainImage),
         20 => Some(DialogKind::OpenCanvasBgTexture),
+        21 => Some(DialogKind::OpenFontFile),
         _ => None,
     }
 }
@@ -1323,6 +1327,7 @@ mod tests {
             DialogKind::OpenBrushTipImage,
             DialogKind::OpenBrushGrainImage,
             DialogKind::OpenCanvasBgTexture,
+            DialogKind::OpenFontFile,
         ];
         for kind in all {
             let id = dialog_kind_to_android_id(kind);

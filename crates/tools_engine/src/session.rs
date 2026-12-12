@@ -88,7 +88,11 @@ impl ToolSession {
                 execute_bucket_fill(grid, &plan, fill_color);
                 session.touched_tiles.extend(plan.tiles().iter().copied());
             }
-            ToolKind::Brush | ToolKind::Eyedropper | ToolKind::Select | ToolKind::Transform => {}
+            ToolKind::Brush
+            | ToolKind::Eyedropper
+            | ToolKind::Select
+            | ToolKind::Transform
+            | ToolKind::Text => {}
         }
 
         session
@@ -117,7 +121,8 @@ impl ToolSession {
             | ToolKind::Eyedropper
             | ToolKind::BucketFill
             | ToolKind::Select
-            | ToolKind::Transform => Vec::new(),
+            | ToolKind::Transform
+            | ToolKind::Text => Vec::new(),
         }
     }
 

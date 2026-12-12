@@ -33,6 +33,7 @@ pollster = "1.0.3"
 egui = { version = "0.38.0", features = ["default_fonts"] }
 egui-wgpu = "0.38.0"
 egui-winit = { version = "0.38.0", default-features = false, features = ["clipboard", "links"] }
+serde = { version = "1.0.228", features = ["derive"] }
 
 [profile.dev]
 opt-level = 2

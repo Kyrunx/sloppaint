@@ -12,6 +12,7 @@ pub mod paint_gpu;
 pub mod profiling;
 pub mod ref_3d_gpu;
 pub mod renderer;
+pub mod text_session;
 pub mod ui;
 
 use std::collections::HashSet;
@@ -19,7 +20,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, Force, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
+use winit::event::{
+    ElementState, Force, Ime, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
+};
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
@@ -94,6 +97,7 @@ pub(crate) struct App {
     modifiers: winit::keyboard::ModifiersState,
     gesture: TouchGestureRecognizer,
     ui_touch_ids: HashSet<u64>,
+    ime_allowed: bool,
 }
 
 impl Default for App {
@@ -118,6 +122,7 @@ impl App {
             modifiers: winit::keyboard::ModifiersState::empty(),
             gesture: TouchGestureRecognizer::default(),
             ui_touch_ids: HashSet::new(),
+            ime_allowed: false,
         }
     }
 
@@ -331,6 +336,15 @@ impl ApplicationHandler for App {
             return;
         };
 
+        // Keep the OS IME in sync with the live text session.
+        let want_ime = renderer.text_session_active();
+        if want_ime != self.ime_allowed {
+            self.ime_allowed = want_ime;
+            if let Some(window) = &self.window {
+                window.set_ime_allowed(want_ime);
+            }
+        }
+
         match event {
             WindowEvent::CloseRequested => {
                 renderer.clear_session_restore_flag();
@@ -422,7 +436,36 @@ impl ApplicationHandler for App {
             }
 
             WindowEvent::KeyboardInput { event, .. } => {
-                if matches!(event.logical_key, Key::Named(NamedKey::Space))
+                if renderer.text_session_active() {
+                    // While a text session is live, every key belongs to it.
+                    if event.state == ElementState::Pressed {
+                        match &event.logical_key {
+                            Key::Character(s) => {
+                                let blocked_mods = self.modifiers.control_key()
+                                    || self.modifiers.super_key()
+                                    || self.modifiers.alt_key();
+                                if !blocked_mods {
+                                    renderer.text_insert(s);
+                                }
+                            }
+                            Key::Named(NamedKey::Enter) => {
+                                if self.modifiers.shift_key() {
+                                    renderer.text_insert("\n");
+                                } else {
+                                    renderer.commit_text_session();
+                                }
+                            }
+                            Key::Named(NamedKey::Escape) => renderer.cancel_text_session(),
+                            Key::Named(NamedKey::Backspace) => renderer.text_backspace(),
+                            Key::Named(NamedKey::Delete) => renderer.text_delete_forward(),
+                            Key::Named(NamedKey::ArrowLeft) => renderer.text_move_caret(-1),
+                            Key::Named(NamedKey::ArrowRight) => renderer.text_move_caret(1),
+                            Key::Named(NamedKey::Home) => renderer.text_caret_home(),
+                            Key::Named(NamedKey::End) => renderer.text_caret_end(),
+                            _ => {}
+                        }
+                    }
+                } else if matches!(event.logical_key, Key::Named(NamedKey::Space))
                     || event.logical_key == Key::Character(" ".into())
                 {
                     self.space_held = event.state == ElementState::Pressed;
@@ -501,8 +544,12 @@ impl ApplicationHandler for App {
                         Key::Character(s) if !ctrl && s.eq_ignore_ascii_case("m") => {
                             renderer.set_active_tool(tools_engine::ToolKind::Select);
                         }
-                        Key::Character(s) if !ctrl && s.eq_ignore_ascii_case("t") => {
+                        Key::Character(s) if ctrl && s.eq_ignore_ascii_case("t") => {
                             renderer.set_active_tool(tools_engine::ToolKind::Transform);
+                        }
+                        Key::Character(s) if !ctrl && s.eq_ignore_ascii_case("t") => {
+                            renderer.set_active_tool(tools_engine::ToolKind::Text);
+                            renderer.try_begin_text_session(self.pointer_pos);
                         }
                         Key::Character(s) if !ctrl && s.eq_ignore_ascii_case("i") => {
                             renderer.set_active_tool(tools_engine::ToolKind::Eyedropper);
@@ -524,6 +571,14 @@ impl ApplicationHandler for App {
                     if let Some(window) = &self.window {
                         window.request_redraw();
                     }
+                }
+            }
+
+            WindowEvent::Ime(ime) => {
+                if let Ime::Commit(text) = ime
+                    && renderer.text_session_active()
+                {
+                    renderer.text_insert(&text);
                 }
             }
 
@@ -553,8 +608,10 @@ impl ApplicationHandler for App {
             WindowEvent::MouseInput { state, button, .. } => {
                 match (button, state) {
                     (MouseButton::Left, ElementState::Pressed) if !self.space_held => {
-                        self.painting = true;
-                        renderer.begin_stroke(self.pointer_pos, 1.0, ts);
+                        if !renderer.try_begin_text_session(self.pointer_pos) {
+                            self.painting = true;
+                            renderer.begin_stroke(self.pointer_pos, 1.0, ts);
+                        }
                     }
                     (MouseButton::Left, ElementState::Pressed) if self.space_held => {
                         self.panning = true;
@@ -605,13 +662,15 @@ impl ApplicationHandler for App {
                 match self.gesture.on_touch(&touch, ts) {
                     GestureOutput::None => {}
                     GestureOutput::BeginStroke { pos, stylus } => {
-                        self.painting = true;
-                        renderer.begin_stroke_with_tilt(
-                            pos,
-                            stylus.pressure,
-                            [stylus.tilt_x, stylus.tilt_y],
-                            ts,
-                        );
+                        if !renderer.try_begin_text_session(pos) {
+                            self.painting = true;
+                            renderer.begin_stroke_with_tilt(
+                                pos,
+                                stylus.pressure,
+                                [stylus.tilt_x, stylus.tilt_y],
+                                ts,
+                            );
+                        }
                     }
                     GestureOutput::MoveStroke { pos, stylus } => {
                         renderer.move_stroke_with_tilt(

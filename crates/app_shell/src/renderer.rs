@@ -27,7 +27,8 @@ use rulers_3d::{
 };
 use tools_engine::{
     CanvasClipboard, FloatingTransform, HistoryBuilder, HistoryStack, SelectShape, SelectionMask,
-    ToolKind, ToolSession, TransformParams, copy_selected_pixels, cut_selected_pixels,
+    TextBoxSpec, TextRasterizer, ToolKind, ToolSession, TransformParams, copy_selected_pixels,
+    cut_selected_pixels,
 };
 use winit::window::Window;
 
@@ -36,11 +37,16 @@ use crate::native_dialog::{DialogKind, PendingDialog};
 use crate::paint_gpu::{Camera2D, CanvasBgParams, DabRenderOptions, DabShapeGpu, PaintGpuPipeline};
 use crate::profiling::FrameProfiler;
 use crate::ref_3d_gpu::Ref3dGpuPipeline;
+use crate::text_session::ActiveTextSession;
 use crate::ui::{
     CanvasOverlay, ColorPalette, MAX_PALETTE_COLORS, ReferenceImageData, StudioMode, StudioState,
     UiActions, apply_workspace_layout, decode_palettes_file, draw_studio_ui, encode_palettes_file,
     encode_workspace_layout,
 };
+
+/// Bundled fallback font for the Text tool (DejaVu Sans; license text in
+/// `crates/app_shell/src/fonts/LICENSE-DejaVu.txt`).
+const DEFAULT_TEXT_FONT_BYTES: &[u8] = include_bytes!("fonts/DejaVuSans.ttf");
 
 fn default_brush_library_path() -> Option<std::path::PathBuf> {
     if let Some(dir) = crate::mobile_stubs::internal_config_dir() {
@@ -629,6 +635,9 @@ pub struct Renderer {
     last_autosave_at: Instant,
     active_brush: Option<ActiveBrushStroke>,
     active_tool_session: Option<(LayerId, ToolSession)>,
+    text_session: Option<ActiveTextSession>,
+    project_fonts: BTreeMap<u64, Vec<u8>>,
+    default_text_font: Option<TextRasterizer>,
     select_drag: Option<SelectDrag>,
     floating_transform: Option<(LayerId, FloatingTransform)>,
     transform_drag: Option<TransformDrag>,
@@ -778,6 +787,9 @@ impl Renderer {
             last_autosave_at: Instant::now(),
             active_brush: None,
             active_tool_session: None,
+            text_session: None,
+            project_fonts: BTreeMap::new(),
+            default_text_font: None,
             select_drag: None,
             floating_transform: None,
             transform_drag: None,
@@ -933,6 +945,9 @@ impl Renderer {
     /// Switches active tool, committing any open transform or beginning a new one when needed.
     pub fn set_active_tool(&mut self, next: ToolKind) {
         let prev = self.studio.active_tool;
+        if self.text_session.is_some() && next != ToolKind::Text {
+            self.commit_text_session();
+        }
         if prev == ToolKind::Transform
             && next != ToolKind::Transform
             && self.floating_transform.is_some()
@@ -948,6 +963,266 @@ impl Renderer {
     /// Updates latest cursor position for live brush ring preview.
     pub fn set_cursor_pos(&mut self, screen_pos: [f32; 2]) {
         self.cursor_screen_pos = Some(screen_pos);
+    }
+
+    /// `true` while an interactive text-editing session is live.
+    #[must_use]
+    pub fn text_session_active(&self) -> bool {
+        self.text_session.is_some()
+    }
+
+    fn ensure_default_text_rasterizer(&mut self) {
+        if self.default_text_font.is_none()
+            && let Ok(rasterizer) = TextRasterizer::from_font_bytes(DEFAULT_TEXT_FONT_BYTES)
+        {
+            self.default_text_font = Some(rasterizer);
+        }
+    }
+
+    /// Starts a text-editing session at `screen_pos` when the Text tool is
+    /// active. Returns `true` when a session is live afterwards (an
+    /// already-running session counts as live and is kept).
+    pub fn try_begin_text_session(&mut self, screen_pos: [f32; 2]) -> bool {
+        if self.studio.active_tool != ToolKind::Text {
+            return false;
+        }
+        if self.text_session.is_some() {
+            return true;
+        }
+        if self.is_modal_open() || self.is_3d_paint_viewport_active() {
+            return false;
+        }
+        let Some(canvas_pos) = self.resolve_canvas_pos(screen_pos) else {
+            return false;
+        };
+        if !self.is_inside_canvas(canvas_pos) {
+            return false;
+        }
+        let active_id = self.doc.active_layer;
+        let layer_ready = self
+            .doc
+            .find_layer(active_id)
+            .is_some_and(|layer| matches!(layer.kind, LayerKind::Raster(_)) && layer.visible);
+        if !layer_ready {
+            self.studio.status_message =
+                Some("Select a visible raster layer to place text.".to_string());
+            return false;
+        }
+        self.ensure_default_text_rasterizer();
+        let Some(rasterizer) = self.default_text_font.clone() else {
+            self.studio.status_message = Some("Bundled text font failed to load.".to_string());
+            return false;
+        };
+        let picked = self.studio.picker.picked_color();
+        let spec = TextBoxSpec {
+            origin_px: [canvas_pos.x.floor(), canvas_pos.y.floor()],
+            font_size_px: self.studio.text_size_px,
+            line_height: self.studio.text_line_height,
+            letter_spacing_px: self.studio.text_letter_spacing_px,
+            align: self.studio.text_align,
+            max_width_px: if self.studio.text_wrap_enabled {
+                Some(self.studio.text_wrap_width_px)
+            } else {
+                None
+            },
+            color: [picked.r, picked.g, picked.b, picked.a],
+            ..Default::default()
+        };
+        let session = ActiveTextSession::new(
+            rasterizer,
+            None,
+            active_id,
+            spec,
+            HistoryBuilder::new("Text", active_id.0),
+        );
+        self.text_session = Some(session);
+        true
+    }
+
+    /// Inserts IME/keyboard text at the caret and re-composites the preview.
+    pub fn text_insert(&mut self, text: &str) {
+        if let Some(touched) =
+            self.with_active_text_session(|session, grid| session.insert_str(grid, text))
+            && !touched.is_empty()
+        {
+            self.recomposite_tiles(Some(&touched));
+        }
+    }
+
+    /// Deletes the character before the caret.
+    pub fn text_backspace(&mut self) {
+        if let Some(touched) =
+            self.with_active_text_session(|session, grid| session.backspace(grid))
+            && !touched.is_empty()
+        {
+            self.recomposite_tiles(Some(&touched));
+        }
+    }
+
+    /// Deletes the character at the caret.
+    pub fn text_delete_forward(&mut self) {
+        if let Some(touched) =
+            self.with_active_text_session(|session, grid| session.delete_forward(grid))
+            && !touched.is_empty()
+        {
+            self.recomposite_tiles(Some(&touched));
+        }
+    }
+
+    /// Moves the caret by `delta` characters.
+    pub fn text_move_caret(&mut self, delta: isize) {
+        if let Some(session) = &mut self.text_session {
+            session.move_caret(delta);
+        }
+    }
+
+    /// Moves the caret to the buffer start.
+    pub fn text_caret_home(&mut self) {
+        if let Some(session) = &mut self.text_session {
+            session.caret_home();
+        }
+    }
+
+    /// Moves the caret to the buffer end.
+    pub fn text_caret_end(&mut self) {
+        if let Some(session) = &mut self.text_session {
+            session.caret_end();
+        }
+    }
+
+    /// Applies the live text session: pushes one undo entry, stores the spec
+    /// on the layer, and re-composites. Empty sessions are discarded.
+    pub fn commit_text_session(&mut self) {
+        let Some(session) = self.text_session.take() else {
+            return;
+        };
+        let layer_id = session.layer_id();
+        let spec = session.spec().clone();
+        if spec.text.trim().is_empty() {
+            self.restore_discarded_text_session(session, layer_id);
+            return;
+        }
+        let Some(grid) = self.raster_grid_mut(layer_id) else {
+            return;
+        };
+        let Some(entry) = session.finish(grid) else {
+            return;
+        };
+        let coords: Vec<TileCoord> = entry.patches.iter().map(|patch| patch.coord).collect();
+        self.history.push(entry);
+        if let Some(layer) = self.doc.find_layer_mut(layer_id) {
+            layer.text_data = Some(spec);
+        }
+        self.autosave_dirty = true;
+        if !coords.is_empty() {
+            self.recomposite_tiles(Some(&coords));
+        }
+    }
+
+    /// Cancels the live text session, restoring the pre-session pixels.
+    pub fn cancel_text_session(&mut self) {
+        let Some(session) = self.text_session.take() else {
+            return;
+        };
+        let layer_id = session.layer_id();
+        self.restore_discarded_text_session(session, layer_id);
+    }
+
+    /// Loads a user font file into the project font table; swaps the font of
+    /// the live text session (if any) and re-renders its preview.
+    pub fn load_font_file(&mut self, path: &std::path::Path) {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.studio.status_message = Some(format!("Cannot read font: {err}"));
+                return;
+            }
+        };
+        let Ok(rasterizer) = TextRasterizer::from_font_bytes(&bytes) else {
+            self.studio.status_message = Some("Unsupported or corrupt font file.".to_string());
+            return;
+        };
+        let name = rasterizer.font_name().unwrap_or("font").to_string();
+        let asset_id = anim_timeline::slop_font_asset_id(&bytes);
+        self.project_fonts.insert(asset_id, bytes);
+        if let Some(touched) = self.with_active_text_session(|session, grid| {
+            session.set_font(rasterizer, Some(asset_id));
+            session.refresh_preview(grid)
+        }) && !touched.is_empty()
+        {
+            self.recomposite_tiles(Some(&touched));
+        }
+        self.studio.status_message = Some(format!("Loaded font: {name}"));
+    }
+
+    fn restore_discarded_text_session(
+        &mut self,
+        mut session: ActiveTextSession,
+        layer_id: LayerId,
+    ) {
+        let Some(grid) = self.raster_grid_mut(layer_id) else {
+            return;
+        };
+        let coords = session.restore_preview(grid);
+        if !coords.is_empty() {
+            self.recomposite_tiles(Some(&coords));
+        }
+    }
+
+    fn raster_grid_mut(&mut self, id: LayerId) -> Option<&mut TileGrid> {
+        let layer = self.doc.find_layer_mut(id)?;
+        match &mut layer.kind {
+            LayerKind::Raster(grid) => Some(grid),
+            _ => None,
+        }
+    }
+
+    fn with_active_text_session<R>(
+        &mut self,
+        f: impl FnOnce(&mut ActiveTextSession, &mut TileGrid) -> R,
+    ) -> Option<R> {
+        let layer_id = self
+            .text_session
+            .as_ref()
+            .map(ActiveTextSession::layer_id)?;
+        let Some(layer) = self.doc.find_layer_mut(layer_id) else {
+            self.text_session = None;
+            return None;
+        };
+        let LayerKind::Raster(grid) = &mut layer.kind else {
+            self.text_session = None;
+            return None;
+        };
+        let session = self.text_session.as_mut()?;
+        Some(f(session, grid))
+    }
+
+    fn apply_text_spec_change(
+        &mut self,
+        change: impl FnOnce(&mut ActiveTextSession, &mut TileGrid) -> Vec<TileCoord>,
+    ) {
+        if let Some(touched) = self.with_active_text_session(change)
+            && !touched.is_empty()
+        {
+            self.recomposite_tiles(Some(&touched));
+        }
+    }
+
+    /// Mirrors the live text session onto [`StudioState`] for the tool HUD.
+    fn sync_text_ui_state(&mut self) {
+        if let Some(session) = &self.text_session {
+            let spec = session.spec();
+            self.studio.text_session_active = true;
+            self.studio.text_font_name = session.font_name().unwrap_or("Default").to_string();
+            self.studio.text_size_px = spec.font_size_px;
+            self.studio.text_line_height = spec.line_height;
+            self.studio.text_letter_spacing_px = spec.letter_spacing_px;
+            self.studio.text_align = spec.align;
+            self.studio.text_wrap_enabled = spec.max_width_px.is_some();
+            self.studio.text_wrap_width_px = spec.max_width_px.unwrap_or(240.0);
+        } else {
+            self.studio.text_session_active = false;
+        }
     }
 
     /// Returns `true` when the Home launcher or in-app file explorer modal blocks canvas input.
@@ -1921,6 +2196,10 @@ impl Renderer {
 
     /// Returns `true` if a popup, transform, or selection was active and dismissed on Escape.
     pub fn handle_escape(&mut self) -> bool {
+        if self.text_session.is_some() {
+            self.cancel_text_session();
+            return true;
+        }
         if self.studio.file_browser.take().is_some() {
             return true;
         }
@@ -2102,6 +2381,25 @@ impl Renderer {
             Vec::new()
         };
 
+        let (text_box_corners_screen, text_caret_screen, text_caret_bottom_screen) =
+            if let Some(session) = &self.text_session {
+                let [x0, y0, x1, y1] = session.box_bbox();
+                let corners = [
+                    to_screen(Vec2::new(x0, y0)),
+                    to_screen(Vec2::new(x1, y0)),
+                    to_screen(Vec2::new(x1, y1)),
+                    to_screen(Vec2::new(x0, y1)),
+                ];
+                let [caret_x, caret_top, caret_bottom] = session.caret_rect();
+                (
+                    Some(corners),
+                    Some(to_screen(Vec2::new(caret_x, caret_top))),
+                    Some(to_screen(Vec2::new(caret_x, caret_bottom))),
+                )
+            } else {
+                (None, None, None)
+            };
+
         CanvasOverlay {
             cursor_screen_pos: self.cursor_screen_pos,
             brush_screen_radius: raw_r * self.camera.zoom,
@@ -2126,11 +2424,67 @@ impl Renderer {
                 .map(|s| s.to_string_lossy().into_owned()),
             guide_segments_screen,
             vanishing_points_screen,
+            text_box_corners_screen,
+            text_caret_screen,
+            text_caret_bottom_screen,
             profiler: self.profiler.snapshot(),
         }
     }
 
     fn apply_ui_actions(&mut self, actions: UiActions) {
+        if self.text_session.is_some() && self.studio.active_tool != ToolKind::Text {
+            self.commit_text_session();
+        }
+        if actions.begin_text_session
+            && let Some(pos) = self.cursor_screen_pos
+        {
+            self.try_begin_text_session(pos);
+        }
+        if let Some(size_px) = actions.text_set_size_px {
+            self.apply_text_spec_change(|session, grid| session.set_font_size(grid, size_px));
+        }
+        if let Some(line_height) = actions.text_set_line_height {
+            self.apply_text_spec_change(|session, grid| session.set_line_height(grid, line_height));
+        }
+        if let Some(letter_spacing) = actions.text_set_letter_spacing_px {
+            self.apply_text_spec_change(|session, grid| {
+                session.set_letter_spacing(grid, letter_spacing)
+            });
+        }
+        if let Some(align) = actions.text_set_align {
+            self.apply_text_spec_change(|session, grid| session.set_align(grid, align));
+        }
+        if actions.text_toggle_wrap {
+            self.apply_text_spec_change(|session, grid| {
+                let enabled = session.spec().max_width_px.is_none();
+                let width = session.spec().max_width_px.unwrap_or(240.0);
+                session.set_wrap(grid, enabled, width)
+            });
+        }
+        if let Some(width_px) = actions.text_set_wrap_width_px {
+            self.apply_text_spec_change(|session, grid| session.set_wrap(grid, true, width_px));
+        }
+        if actions.text_use_default_font {
+            self.ensure_default_text_rasterizer();
+            if let Some(rasterizer) = self.default_text_font.clone() {
+                self.apply_text_spec_change(move |session, grid| {
+                    session.set_font(rasterizer, None);
+                    session.refresh_preview(grid)
+                });
+            }
+        }
+        if actions.text_apply {
+            self.commit_text_session();
+        }
+        if actions.text_cancel {
+            self.cancel_text_session();
+        }
+        if actions.text_open_font_dialog {
+            self.open_file_dialog_or_browser(DialogKind::OpenFontFile, "");
+        }
+        if let Some(path) = actions.load_font_file {
+            self.load_font_file(std::path::Path::new(&path));
+        }
         if actions.undo {
             self.undo();
         }
@@ -2750,6 +3104,8 @@ impl Renderer {
             timeline: self.timeline.clone(),
             frame_docs: self.snapshot_frame_docs(),
             export_excluded: self.studio.export_excluded.clone(),
+            // Project font table (text-tool fonts loaded via the font picker).
+            fonts: self.project_fonts.clone(),
         };
         match write_slop_project_atomic(&project, &target) {
             Ok(()) => {
@@ -2824,6 +3180,9 @@ impl Renderer {
                 }
                 DialogKind::OpenCanvasBgTexture => {
                     self.load_canvas_bg_texture_path(&path);
+                }
+                DialogKind::OpenFontFile => {
+                    self.load_font_file(&path);
                 }
                 DialogKind::OpenPsd => {
                     self.load_psd_path(&path);
@@ -2964,6 +3323,9 @@ impl Renderer {
 
     fn switch_anim_frame(&mut self, target_frame: u32) {
         let clamped = target_frame.min(self.timeline.total_frames.saturating_sub(1));
+        if self.text_session.is_some() {
+            self.cancel_text_session();
+        }
         self.timeline.playback.current_frame = clamped;
         if clamped == self.active_anim_frame {
             return;
@@ -2994,6 +3356,9 @@ impl Renderer {
     }
 
     fn delete_active_anim_frame(&mut self) {
+        if self.text_session.is_some() {
+            self.cancel_text_session();
+        }
         let cur = self.timeline.playback.current_frame;
         if self.timeline.delete_frame(cur).is_err() {
             return;
@@ -3788,6 +4153,8 @@ impl Renderer {
             timeline: self.timeline.clone(),
             frame_docs: self.snapshot_frame_docs(),
             export_excluded: self.studio.export_excluded.clone(),
+            // Project font table (text-tool fonts loaded via the font picker).
+            fonts: self.project_fonts.clone(),
         };
         match save_slop_project(&project, &target) {
             Ok(()) => {
@@ -3844,6 +4211,7 @@ impl Renderer {
         self.active_anim_frame = 0;
         self.active_brush = None;
         self.active_tool_session = None;
+        self.text_session = None;
         self.floating_transform = None;
         self.select_drag = None;
         self.selection.clear();
@@ -3880,11 +4248,13 @@ impl Renderer {
         }
         self.active_anim_frame = target_frame;
         self.studio.export_excluded = project.export_excluded;
+        self.project_fonts = std::mem::take(&mut project.fonts);
         self.studio.studio_mode = StudioMode::Canvas2D;
         self.studio.tex_paint_show_uv_2d = false;
         self.studio.show_home_screen = false;
         self.active_brush = None;
         self.active_tool_session = None;
+        self.text_session = None;
         self.floating_transform = None;
         self.transform_drag = None;
         self.transform_preview_dirty = false;
@@ -4025,6 +4395,7 @@ impl Renderer {
         self.floating_transform = None;
         self.active_brush = None;
         self.active_tool_session = None;
+        self.text_session = None;
         self.paint_gpu.clear_gpu_tiles();
 
         self.mesh_3d = mesh;
@@ -4119,6 +4490,7 @@ impl Renderer {
                 self.floating_transform = None;
                 self.active_brush = None;
                 self.active_tool_session = None;
+                self.text_session = None;
                 self.paint_gpu.clear_gpu_tiles();
 
                 self.studio.document_size = [proj.tex_width, proj.tex_height];
@@ -4504,6 +4876,7 @@ impl Renderer {
 
         self.flush_pending_interactive_work();
 
+        self.sync_text_ui_state();
         self.last_ppp = (window.scale_factor() as f32).max(0.5);
         let overlay = self.build_overlay();
         let raw_input = egui_state.take_egui_input(window);
@@ -4848,6 +5221,7 @@ mod tests {
             timeline: Timeline::new(1, 12.0).unwrap(),
             frame_docs: docs1,
             export_excluded: HashSet::new(),
+            fonts: BTreeMap::new(),
         };
         write_slop_project_atomic(&p1, &target).unwrap();
 
@@ -4863,6 +5237,7 @@ mod tests {
             timeline: Timeline::new(2, 24.0).unwrap(),
             frame_docs: docs2,
             export_excluded: HashSet::new(),
+            fonts: BTreeMap::new(),
         };
         write_slop_project_atomic(&p2, &target).unwrap();
 
@@ -5122,6 +5497,7 @@ mod tests {
                 timeline: timeline.clone(),
                 frame_docs: docs.clone(),
                 export_excluded: HashSet::new(),
+                fonts: BTreeMap::new(),
             };
             save_slop_project(&proj, &slop_path).unwrap();
             let loaded_proj = load_slop_project(&slop_path).unwrap();

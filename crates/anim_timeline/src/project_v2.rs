@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Read as _;
 use std::io::Write as _;
 
-use layer_psd::{Document, Layer, LayerId, LayerKind};
+use layer_psd::{Document, Layer, LayerId, LayerKind, TextAlign, TextBoxSpec};
 use paint_core::wet_paint::SurfaceMedium;
 use paint_core::{CanvasBackground, CanvasTile, TILE_SIZE, TileCoord, TileGrid};
 
@@ -50,6 +50,13 @@ pub(crate) const V2_HEADER_FLAGS: u32 = 0;
 /// default transparent-checkerboard background, keeping older `.slop` v2 files
 /// readable.
 pub(crate) const V2_HEADER_HAS_BACKGROUND: u32 = 0x01;
+
+/// Header flag bit 1: layers may carry editable text-box metadata
+/// (`Layer::text_data`, Phase D) and the project carries a deduplicated font
+/// asset table. Files written before this flag decode every layer with
+/// `text_data: None` and an empty font table, keeping older `.slop` v2 files
+/// readable.
+pub(crate) const V2_HEADER_HAS_TEXT: u32 = 0x02;
 
 const TILE_PIXELS: usize = (TILE_SIZE * TILE_SIZE) as usize;
 
@@ -397,6 +404,7 @@ pub(crate) fn encode_document_v2(
     w: &mut Vec<u8>,
     doc: &Document,
     assets: &mut AssetTable,
+    has_text: bool,
 ) -> Result<(), AnimError> {
     write_u64(w, doc.active_layer.0);
     write_u64(w, doc.next_layer_id());
@@ -404,7 +412,7 @@ pub(crate) fn encode_document_v2(
     encode_background_v2(w, &doc.background, assets)?;
     write_u32(w, doc.layers.len() as u32);
     for layer in &doc.layers {
-        encode_layer_v2(w, layer, assets)?;
+        encode_layer_v2(w, layer, assets, has_text)?;
     }
     Ok(())
 }
@@ -474,6 +482,7 @@ fn encode_layer_v2(
     w: &mut Vec<u8>,
     layer: &Layer,
     assets: &mut AssetTable,
+    has_text: bool,
 ) -> Result<(), AnimError> {
     write_u64(w, layer.id.0);
     write_str(w, &layer.name);
@@ -483,6 +492,12 @@ fn encode_layer_v2(
     w.push(u8::from(layer.alpha_lock));
     w.push(u8::from(layer.clipping_mask));
     w.push(u8::from(layer.wetness_locked));
+    if has_text {
+        w.push(u8::from(layer.text_data.is_some()));
+        if let Some(spec) = &layer.text_data {
+            encode_text_spec_v2(w, spec);
+        }
+    }
 
     match &layer.kind {
         LayerKind::Raster(grid) => {
@@ -525,7 +540,7 @@ fn encode_layer_v2(
             w.push(1);
             write_u32(w, children.len() as u32);
             for child in children {
-                encode_layer_v2(w, child, assets)?;
+                encode_layer_v2(w, child, assets, has_text)?;
             }
         }
         LayerKind::Adjustment(corr) => {
@@ -536,12 +551,85 @@ fn encode_layer_v2(
     Ok(())
 }
 
+/// Encodes editable text-box metadata ([`TextBoxSpec`]). Values are stored
+/// losslessly (no clamping): the rasterizer sanitizes at layout time, and the
+/// round trip must reproduce the spec exactly.
+fn encode_text_spec_v2(w: &mut Vec<u8>, spec: &TextBoxSpec) {
+    write_str(w, &spec.text);
+    write_f32(w, spec.origin_px[0]);
+    write_f32(w, spec.origin_px[1]);
+    match spec.max_width_px {
+        None => w.push(0),
+        Some(width) => {
+            w.push(1);
+            write_f32(w, width);
+        }
+    }
+    write_f32(w, spec.font_size_px);
+    write_f32(w, spec.line_height);
+    write_f32(w, spec.letter_spacing_px);
+    w.push(match spec.align {
+        TextAlign::Left => 0,
+        TextAlign::Center => 1,
+        TextAlign::Right => 2,
+    });
+    for &channel in &spec.color {
+        write_f32(w, channel);
+    }
+    match spec.font_asset_id {
+        None => w.push(0),
+        Some(id) => {
+            w.push(1);
+            write_u64(w, id);
+        }
+    }
+}
+
+fn decode_text_spec_v2(r: &mut Reader<'_>) -> Result<TextBoxSpec, AnimError> {
+    let text = r.read_str()?;
+    let origin_px = [r.read_f32()?, r.read_f32()?];
+    let max_width_px = if r.read_u8()? != 0 {
+        Some(r.read_f32()?)
+    } else {
+        None
+    };
+    let font_size_px = r.read_f32()?;
+    let line_height = r.read_f32()?;
+    let letter_spacing_px = r.read_f32()?;
+    let align = match r.read_u8()? {
+        0 => TextAlign::Left,
+        1 => TextAlign::Center,
+        2 => TextAlign::Right,
+        _ => {
+            return Err(AnimError::InvalidConfig("unknown .slop v2 text alignment"));
+        }
+    };
+    let color = [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?];
+    let font_asset_id = if r.read_u8()? != 0 {
+        Some(r.read_u64()?)
+    } else {
+        None
+    };
+    Ok(TextBoxSpec {
+        text,
+        origin_px,
+        max_width_px,
+        font_size_px,
+        line_height,
+        letter_spacing_px,
+        align,
+        color,
+        font_asset_id,
+    })
+}
+
 pub(crate) fn decode_document_v2(
     r: &mut Reader<'_>,
     width: u32,
     height: u32,
     assets: &AssetMap,
     has_background: bool,
+    has_text: bool,
 ) -> Result<Document, AnimError> {
     let mut doc = Document::new(width.max(1), height.max(1))
         .map_err(|_| AnimError::InvalidConfig("invalid frame document dimensions"))?;
@@ -552,7 +640,7 @@ pub(crate) fn decode_document_v2(
     doc.background = decode_background_v2(r, assets, has_background)?;
     let layer_count = r.read_u32()? as usize;
     for _ in 0..layer_count {
-        doc.layers.push(decode_layer_v2(r, assets)?);
+        doc.layers.push(decode_layer_v2(r, assets, has_text)?);
     }
     if doc.layers.is_empty() {
         doc.add_raster_layer("Layer 1");
@@ -625,7 +713,11 @@ fn decode_background_v2(
     }
 }
 
-fn decode_layer_v2(r: &mut Reader<'_>, assets: &AssetMap) -> Result<Layer, AnimError> {
+fn decode_layer_v2(
+    r: &mut Reader<'_>,
+    assets: &AssetMap,
+    has_text: bool,
+) -> Result<Layer, AnimError> {
     let id = LayerId(r.read_u64()?);
     let name = r.read_str()?;
     let visible = r.read_u8()? != 0;
@@ -634,6 +726,11 @@ fn decode_layer_v2(r: &mut Reader<'_>, assets: &AssetMap) -> Result<Layer, AnimE
     let alpha_lock = r.read_u8()? != 0;
     let clipping_mask = r.read_u8()? != 0;
     let wetness_locked = r.read_u8()? != 0;
+    let text_data = if has_text && r.read_u8()? != 0 {
+        Some(decode_text_spec_v2(r)?)
+    } else {
+        None
+    };
     let kind_tag = r.read_u8()?;
 
     let kind = match kind_tag {
@@ -674,7 +771,7 @@ fn decode_layer_v2(r: &mut Reader<'_>, assets: &AssetMap) -> Result<Layer, AnimE
             let child_count = r.read_u32()? as usize;
             let mut children = Vec::with_capacity(child_count.min(256));
             for _ in 0..child_count {
-                children.push(decode_layer_v2(r, assets)?);
+                children.push(decode_layer_v2(r, assets, has_text)?);
             }
             LayerKind::Group { children }
         }
@@ -695,32 +792,95 @@ fn decode_layer_v2(r: &mut Reader<'_>, assets: &AssetMap) -> Result<Layer, AnimE
         alpha_lock,
         clipping_mask,
         wetness_locked,
+        text_data,
         kind,
     })
+}
+
+/// Collects every `font_asset_id` referenced by text layers (recursing into
+/// groups) across a layer stack.
+fn collect_text_font_ids(layers: &[Layer], out: &mut Vec<u64>) {
+    for layer in layers {
+        if let Some(id) = layer.text_data.as_ref().and_then(|spec| spec.font_asset_id) {
+            out.push(id);
+        }
+        if let LayerKind::Group { children } = &layer.kind {
+            collect_text_font_ids(children, out);
+        }
+    }
 }
 
 // ── project codec ───────────────────────────────────────────────────────────
 
 /// Serializes `project` into a compact `.slop` v2 buffer (magic `SLOP\x02`).
 pub(crate) fn encode_slop_project_v2(project: &SlopProject) -> Result<Vec<u8>, AnimError> {
-    // Encode frame documents first while collecting deduplicated tile assets,
-    // then emit header + timeline + asset table + documents.
+    encode_slop_project_v2_with_text(project, true)
+}
+
+/// Shared v2 encoder body. `has_text` controls the [`V2_HEADER_HAS_TEXT`]
+/// header bit and whether layers carry editable text metadata; production
+/// saves always pass `true`, while the `false` path reproduces pre-Phase-D
+/// v2 byte streams for backward-compatibility tests.
+fn encode_slop_project_v2_with_text(
+    project: &SlopProject,
+    has_text: bool,
+) -> Result<Vec<u8>, AnimError> {
+    // Validate every text layer's font reference up front and collect the
+    // referenced font blobs (deduplicated by content hash) into a dedicated
+    // font-table section emitted after the tile asset table.
+    let mut font_ids = Vec::new();
+    if has_text {
+        for doc in project.frame_docs.values() {
+            collect_text_font_ids(&doc.layers, &mut font_ids);
+        }
+        font_ids.sort_unstable();
+        font_ids.dedup();
+    }
+    let mut font_entries: Vec<(u64, &[u8])> = Vec::with_capacity(font_ids.len());
+    for &id in &font_ids {
+        let bytes = project.fonts.get(&id).ok_or(AnimError::InvalidConfig(
+            "text layer references a font asset missing from the project font table",
+        ))?;
+        if fnv1a64(bytes) != id {
+            return Err(AnimError::InvalidConfig(
+                "project font table entry does not match its content hash",
+            ));
+        }
+        font_entries.push((id, bytes));
+    }
+
+    // Encode frame documents while collecting deduplicated tile assets,
+    // then emit header + timeline + asset table + font table + documents.
     let mut assets = AssetTable::new();
     let mut docs_buf: Vec<u8> = Vec::new();
     write_u32(&mut docs_buf, project.frame_docs.len() as u32);
     for (&frame_idx, doc) in &project.frame_docs {
         write_u32(&mut docs_buf, frame_idx);
-        encode_document_v2(&mut docs_buf, doc, &mut assets)?;
+        encode_document_v2(&mut docs_buf, doc, &mut assets, has_text)?;
     }
 
+    let text_bit = if has_text { V2_HEADER_HAS_TEXT } else { 0 };
     let mut w = Vec::with_capacity(64 * 1024);
     w.extend_from_slice(V2_MAGIC);
-    write_u32(&mut w, V2_HEADER_FLAGS | V2_HEADER_HAS_BACKGROUND);
+    write_u32(
+        &mut w,
+        V2_HEADER_FLAGS | V2_HEADER_HAS_BACKGROUND | text_bit,
+    );
     write_u32(&mut w, project.width);
     write_u32(&mut w, project.height);
     encode_timeline_meta(&mut w, &project.timeline);
     encode_exclusions(&mut w, &project.export_excluded);
     assets.encode(&mut w)?;
+    if has_text {
+        write_u32(&mut w, font_entries.len() as u32);
+        for &(hash, bytes) in &font_entries {
+            let compressed = compress_block(bytes)?;
+            write_u64(&mut w, hash);
+            write_u32(&mut w, bytes.len() as u32);
+            write_u32(&mut w, compressed.len() as u32);
+            w.extend_from_slice(&compressed);
+        }
+    }
     w.extend_from_slice(&docs_buf);
     Ok(w)
 }
@@ -736,17 +896,40 @@ pub(crate) fn decode_slop_project_v2(bytes: &[u8]) -> Result<SlopProject, AnimEr
     }
     let flags = r.read_u32()?;
     let has_background = flags & V2_HEADER_HAS_BACKGROUND != 0;
+    let has_text = flags & V2_HEADER_HAS_TEXT != 0;
     let width = r.read_u32()?;
     let height = r.read_u32()?;
     let timeline = decode_timeline_meta(&mut r)?;
     let export_excluded = decode_exclusions(&mut r)?;
     let assets = AssetTable::decode(&mut r)?;
 
+    // Font-table section (gated by V2_HEADER_HAS_TEXT): content-hashed,
+    // deflate-compressed font blobs referenced by text layers. The original
+    // length is stored per entry so `decompress_block` can bound expansion,
+    // and the content hash is re-verified after decompression.
+    let mut fonts = BTreeMap::new();
+    if has_text {
+        let font_count = r.read_u32()? as usize;
+        for _ in 0..font_count {
+            let hash = r.read_u64()?;
+            let original_len = r.read_u32()? as usize;
+            let compressed_len = r.read_u32()? as usize;
+            let compressed = r.read_bytes(compressed_len)?.to_vec();
+            let raw = decompress_block(&compressed, original_len)?;
+            if fnv1a64(&raw) != hash {
+                return Err(AnimError::InvalidConfig(
+                    ".slop v2 font table entry does not match its content hash",
+                ));
+            }
+            fonts.insert(hash, raw);
+        }
+    }
+
     let doc_count = r.read_u32()? as usize;
     let mut frame_docs = BTreeMap::new();
     for _ in 0..doc_count {
         let frame_idx = r.read_u32()?;
-        let doc = decode_document_v2(&mut r, width, height, &assets, has_background)?;
+        let doc = decode_document_v2(&mut r, width, height, &assets, has_background, has_text)?;
         frame_docs.insert(frame_idx, doc);
     }
 
@@ -756,6 +939,7 @@ pub(crate) fn decode_slop_project_v2(bytes: &[u8]) -> Result<SlopProject, AnimEr
         timeline,
         frame_docs,
         export_excluded,
+        fonts,
     })
 }
 
@@ -894,5 +1078,175 @@ mod tests {
         let mut tile = CanvasTile::new();
         let err = unpack_tile(&mut tile, 9, &[]).unwrap_err();
         assert!(matches!(err, AnimError::InvalidConfig(_)));
+    }
+
+    // ── Phase D: text-layer metadata + font asset table ─────────────────────
+
+    use std::collections::HashSet;
+
+    use crate::project::{
+        SlopProject, decode_slop_project, encode_slop_project, encode_slop_project_v1,
+        slop_font_asset_id,
+    };
+    use crate::timeline::Timeline;
+    use layer_psd::Document;
+
+    const TEST_FONT_BYTES: &[u8] = b"test-font-bytes-for-the-slop-v2-round-trip";
+
+    /// Builds a project with two text layers sharing one font plus a painted
+    /// raster pixel, returning `(project, first_spec, font_id)`. The base
+    /// layer is always [`LayerId(1)`] (`Document::new`'s fixed first layer);
+    /// note that `add_raster_layer` moves `active_layer` to the new caption
+    /// layer, so tests must address the base layer by ID.
+    fn text_project() -> (SlopProject, TextBoxSpec, u64) {
+        let font_id = slop_font_asset_id(TEST_FONT_BYTES);
+        let mut doc = Document::new(64, 64).unwrap();
+        let base_layer = doc.active_layer;
+        let LayerKind::Raster(grid) = &mut doc.find_layer_mut(base_layer).unwrap().kind else {
+            panic!("base layer must stay raster");
+        };
+        grid.set_pixel(5, 6, [0.25, 0.5, 0.75, 1.0]);
+        let spec = TextBoxSpec {
+            text: "Hello\nWorld".to_string(),
+            origin_px: [10.5, 20.25],
+            max_width_px: Some(200.0),
+            font_size_px: 48.5,
+            line_height: 1.35,
+            letter_spacing_px: 1.25,
+            align: TextAlign::Center,
+            color: [0.1, 0.2, 0.3, 0.9],
+            font_asset_id: Some(font_id),
+        };
+        doc.find_layer_mut(base_layer).unwrap().text_data = Some(spec.clone());
+
+        let second = doc.add_raster_layer("Caption");
+        doc.find_layer_mut(second).unwrap().text_data = Some(TextBoxSpec {
+            text: "Same font, no wrap".to_string(),
+            font_asset_id: Some(font_id),
+            ..Default::default()
+        });
+
+        let mut project = SlopProject {
+            width: 64,
+            height: 64,
+            timeline: Timeline::new(1, 24.0).unwrap(),
+            frame_docs: BTreeMap::new(),
+            export_excluded: HashSet::new(),
+            fonts: BTreeMap::new(),
+        };
+        project.fonts.insert(font_id, TEST_FONT_BYTES.to_vec());
+        project.frame_docs.insert(0, doc);
+        (project, spec, font_id)
+    }
+
+    #[test]
+    fn slop_v2_round_trip_preserves_text_metadata_and_deduplicated_fonts() {
+        let (project, spec, font_id) = text_project();
+        let bytes = encode_slop_project(&project).unwrap();
+        let loaded = decode_slop_project(&bytes).unwrap();
+
+        let ldoc = &loaded.frame_docs[&0];
+        let base_layer = LayerId(1);
+        // Editable text metadata survived losslessly alongside the tiles.
+        assert_eq!(ldoc.find_layer(base_layer).unwrap().text_data, Some(spec));
+        let caption = ldoc.find_layer(LayerId(2)).unwrap();
+        assert_eq!(
+            caption.text_data,
+            Some(TextBoxSpec {
+                text: "Same font, no wrap".to_string(),
+                font_asset_id: Some(font_id),
+                ..Default::default()
+            })
+        );
+
+        // Rasterized tile pixels survived next to the metadata (RGBA8 path).
+        let LayerKind::Raster(grid) = &ldoc.find_layer(base_layer).unwrap().kind else {
+            panic!("base layer must stay raster");
+        };
+        let (coord, lx, ly) = TileGrid::canvas_to_tile(5, 6);
+        let pixel = grid.get_tile(coord).unwrap().get_pixel(lx, ly).unwrap();
+        assert!((pixel[0] - 0.25).abs() < 1.0 / 255.0);
+        assert!((pixel[1] - 0.5).abs() < 1.0 / 255.0);
+
+        // Font bytes round-tripped exactly, deduplicated to a single entry.
+        assert_eq!(loaded.fonts.get(&font_id), Some(&TEST_FONT_BYTES.to_vec()));
+        assert_eq!(loaded.fonts.len(), 1);
+    }
+
+    #[test]
+    fn text_layer_with_missing_or_mismatched_font_fails_save_typed() {
+        // Reference to a font that was never loaded into the project table.
+        let (mut project, spec, _) = text_project();
+        let mut broken = spec.clone();
+        broken.font_asset_id = Some(0x1234_5678);
+        let base_id = project.frame_docs[&0].active_layer;
+        project
+            .frame_docs
+            .get_mut(&0)
+            .unwrap()
+            .find_layer_mut(base_id)
+            .unwrap()
+            .text_data = Some(broken);
+        let err = encode_slop_project(&project).unwrap_err();
+        assert!(matches!(err, AnimError::InvalidConfig(_)));
+
+        // Font bytes stored under the wrong content hash.
+        let (mut project, _, font_id) = text_project();
+        project.fonts.insert(font_id, b"different bytes".to_vec());
+        let err = encode_slop_project(&project).unwrap_err();
+        assert!(matches!(err, AnimError::InvalidConfig(_)));
+    }
+
+    #[test]
+    fn v1_projects_load_with_no_text_metadata_and_v1_writer_drops_it() {
+        let (project, _, _) = text_project();
+        // The v1 writer predates text layers: it must not corrupt the file.
+        let bytes = encode_slop_project_v1(&project).unwrap();
+        let loaded = decode_slop_project(&bytes).unwrap();
+        assert!(loaded.fonts.is_empty());
+        for doc in loaded.frame_docs.values() {
+            for layer in &doc.layers {
+                assert!(layer.text_data.is_none());
+            }
+        }
+        // Pixels still round-trip through v1 (on the base layer, not the
+        // active caption layer `add_raster_layer` selected).
+        let doc = &loaded.frame_docs[&0];
+        let LayerKind::Raster(grid) = &doc.find_layer(LayerId(1)).unwrap().kind else {
+            panic!("base layer must stay raster");
+        };
+        let (coord, lx, ly) = TileGrid::canvas_to_tile(5, 6);
+        assert_eq!(
+            grid.get_tile(coord).unwrap().get_pixel(lx, ly).unwrap(),
+            [0.25, 0.5, 0.75, 1.0]
+        );
+    }
+
+    #[test]
+    fn flagless_v2_files_decode_without_text_metadata() {
+        // Emulate a pre-Phase-D v2 file: encode with the text path disabled
+        // (no HAS_TEXT header bit, no per-layer text flags, no font-table
+        // section). Tiles and backgrounds are unaffected.
+        let (project, _, _) = text_project();
+        let bytes = encode_slop_project_v2_with_text(&project, false).unwrap();
+        let flags = u32::from_le_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]);
+        assert_eq!(flags & V2_HEADER_HAS_TEXT, 0);
+        assert_ne!(flags & V2_HEADER_HAS_BACKGROUND, 0);
+
+        let loaded = decode_slop_project(&bytes).unwrap();
+        assert!(loaded.fonts.is_empty());
+        for doc in loaded.frame_docs.values() {
+            for layer in &doc.layers {
+                assert!(layer.text_data.is_none());
+            }
+        }
+        // Tiles and backgrounds from the same file still decode.
+        let doc = &loaded.frame_docs[&0];
+        let LayerKind::Raster(grid) = &doc.find_layer(LayerId(1)).unwrap().kind else {
+            panic!("base layer must stay raster");
+        };
+        let (coord, lx, ly) = TileGrid::canvas_to_tile(5, 6);
+        let pixel = grid.get_tile(coord).unwrap().get_pixel(lx, ly).unwrap();
+        assert!((pixel[0] - 0.25).abs() < 1.0 / 255.0);
     }
 }

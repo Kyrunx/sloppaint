@@ -11,3 +11,6 @@ pub use blend::{BlendMode, blend_pixel};
 pub use document::{Document, Layer, LayerError, LayerId, LayerKind};
 pub use paint_core::CanvasBackground;
 pub use psd::{PsdError, export_psd, import_psd};
+/// Text-layer metadata types re-exported for project serializers and shells
+/// (defined in [`tools_engine`] so the pure-Rust rasterizer owns them).
+pub use tools_engine::{TextAlign, TextBoxSpec};

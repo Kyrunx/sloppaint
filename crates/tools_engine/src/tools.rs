@@ -21,6 +21,8 @@ pub enum ToolKind {
     Transform,
     Eyedropper,
     BucketFill,
+    /// Editable text placement; rasterization lives in [`crate::text`].
+    Text,
 }
 
 /// Deformation mode used by [`ToolKind::Liquify`].

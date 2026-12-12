@@ -29,7 +29,7 @@ pub use onion_skin::{
 };
 pub use project::{
     SlopProject, decode_slop_project, encode_slop_project, encode_slop_project_v1,
-    load_slop_project, save_slop_project,
+    load_slop_project, save_slop_project, slop_font_asset_id,
 };
 pub use project_3d::{
     Slop3dProject, decode_slop3d_project, encode_slop3d_project, load_slop3d_project,
@@ -283,6 +283,7 @@ mod tests {
             timeline: tl,
             frame_docs,
             export_excluded: excluded.clone(),
+            fonts: BTreeMap::new(),
         };
 
         let encoded = encode_slop_project(&proj).unwrap();

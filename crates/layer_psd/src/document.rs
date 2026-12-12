@@ -3,6 +3,7 @@
 
 use paint_core::{CanvasBackground, TileGrid};
 use paint_pigment::LinearRgba;
+use tools_engine::TextBoxSpec;
 
 use crate::adjustments::{ValueCorrection, apply_correction};
 use crate::blend::{BlendMode, blend_pixel};
@@ -33,6 +34,12 @@ pub struct Layer {
     pub alpha_lock: bool,
     pub clipping_mask: bool,
     pub wetness_locked: bool,
+    /// Editable text-box metadata for text layers. The rasterized pixels live
+    /// in [`LayerKind::Raster`]; this spec keeps the text re-editable and is
+    /// persisted (with deduplicated font bytes) in `.slop` v2 projects.
+    /// `None` for ordinary raster/group/adjustment layers and for `.slop` v1
+    /// files, which predate text layers.
+    pub text_data: Option<TextBoxSpec>,
     pub kind: LayerKind,
 }
 
@@ -49,6 +56,7 @@ impl Layer {
             alpha_lock: false,
             clipping_mask: false,
             wetness_locked: false,
+            text_data: None,
             kind: LayerKind::Raster(TileGrid::new()),
         }
     }
@@ -65,6 +73,7 @@ impl Layer {
             alpha_lock: false,
             clipping_mask: false,
             wetness_locked: false,
+            text_data: None,
             kind: LayerKind::Group { children },
         }
     }
@@ -85,6 +94,7 @@ impl Layer {
             alpha_lock: false,
             clipping_mask: false,
             wetness_locked: false,
+            text_data: None,
             kind: LayerKind::Adjustment(correction),
         }
     }
@@ -607,6 +617,33 @@ mod tests {
         assert!((flat[0][0] - 0.7152).abs() < 1e-4);
         assert_eq!(flat[0][0], flat[0][1]);
         assert_eq!(flat[0][1], flat[0][2]);
+    }
+
+    #[test]
+    fn text_data_defaults_to_none_and_round_trips_through_clone() {
+        let mut doc = Document::new(8, 8).unwrap();
+        // Every constructor starts without text metadata.
+        assert!(doc.layers[0].text_data.is_none());
+        let group = Layer::new_group(LayerId(50), "Folder", vec![]);
+        assert!(group.text_data.is_none());
+
+        // Text metadata survives clone and lives alongside the raster tiles.
+        let spec = TextBoxSpec {
+            text: "Editable\nLayer".to_string(),
+            origin_px: [12.0, 34.0],
+            font_size_px: 48.0,
+            font_asset_id: Some(0xDEAD_BEEF),
+            ..Default::default()
+        };
+        let layer_id = doc.active_layer;
+        doc.find_layer_mut(layer_id).unwrap().text_data = Some(spec.clone());
+        let cloned = doc.clone();
+        assert_eq!(cloned.find_layer(layer_id).unwrap().text_data, Some(spec));
+        // The rasterized tiles are untouched by the metadata.
+        assert!(matches!(
+            cloned.find_layer(layer_id).unwrap().kind,
+            LayerKind::Raster(_)
+        ));
     }
 
     #[test]
