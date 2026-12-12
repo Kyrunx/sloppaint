@@ -31,7 +31,7 @@
 
 ## Active Blockers & Next Action
 - **Blockers:** None.
-- **Next command / batch:** UI polish batch (v0.93) complete — awaiting next feature phase or user direction.
+- **Next command / batch:** UI polish batch (v0.93) complete and **released as GitHub pre-release v0.93** (tag `v0.93`, Linux/Windows/Android/Apple artifacts + SHA256SUMS) — awaiting next feature phase or user direction.
 - **Note:** Phase D locked contracts: `tools_engine::{TextRasterizer, TextBoxSpec, TextAlign, TextCommit, TextLayout (incl. `caret_positions`), ToolsError}`; `Layer::text_data`; `.slop` v2 flag `V2_HEADER_HAS_TEXT` (0x02) + font-table section (hash-verified, deflate); `anim_timeline::slop_font_asset_id`; `app_shell::text_session::ActiveTextSession`; bundled fallback font `app_shell/src/fonts/DejaVuSans.ttf` (`DEFAULT_TEXT_FONT_BYTES`); `T` = Text, `Ctrl+T` = Transform.
 - **Note:** Phase B v2 asset table (`anim_timeline/src/project_v2.rs`: `AssetTable`, FNV-1a-64, planar f16/RGBA8 helpers) is reusable infrastructure for embedded texture blobs (used by C.2 tiled background).
 - **Note:** C.2 background contract locked: `CanvasBackground` in `paint_core` (modes 0=checkerboard/1=solid/2=tiled), `Document.background` is the source of truth propagated to all `frame_docs`; GPU bg texture at `canvas_compose` group-1 bindings 2/3; `.slop` v2 flag `V2_HEADER_HAS_BACKGROUND` (0x01) gates persistence.
