@@ -31,7 +31,7 @@
 
 ## Active Blockers & Next Action
 - **Blockers:** None.
-- **Next command / batch:** Roadmap Phases A–D complete — awaiting next feature phase or user direction.
+- **Next command / batch:** UI polish batch (v0.93) complete — awaiting next feature phase or user direction.
 - **Note:** Phase D locked contracts: `tools_engine::{TextRasterizer, TextBoxSpec, TextAlign, TextCommit, TextLayout (incl. `caret_positions`), ToolsError}`; `Layer::text_data`; `.slop` v2 flag `V2_HEADER_HAS_TEXT` (0x02) + font-table section (hash-verified, deflate); `anim_timeline::slop_font_asset_id`; `app_shell::text_session::ActiveTextSession`; bundled fallback font `app_shell/src/fonts/DejaVuSans.ttf` (`DEFAULT_TEXT_FONT_BYTES`); `T` = Text, `Ctrl+T` = Transform.
 - **Note:** Phase B v2 asset table (`anim_timeline/src/project_v2.rs`: `AssetTable`, FNV-1a-64, planar f16/RGBA8 helpers) is reusable infrastructure for embedded texture blobs (used by C.2 tiled background).
 - **Note:** C.2 background contract locked: `CanvasBackground` in `paint_core` (modes 0=checkerboard/1=solid/2=tiled), `Document.background` is the source of truth propagated to all `frame_docs`; GPU bg texture at `canvas_compose` group-1 bindings 2/3; `.slop` v2 flag `V2_HEADER_HAS_BACKGROUND` (0x01) gates persistence.
@@ -51,3 +51,14 @@
 - [x] **Fix 9:** `create_new_3dslop_from_mesh` panics replaced with typed status-message early returns. 8 identical dead `unreachable!()` fallbacks remain elsewhere in renderer.rs (closure/`&self` contexts need a layer_psd infallible constructor — follow-up).
 - [x] **Cosmetic:** removed dead `let _ = ti;` (skeleton.rs); `ao_quality_samples` default aligned with UI options (20 = "Med"); GIF `delay_cs.max(2)` 50fps cap documented; Android SAF picker: `ensureDefaultExtension` covers `.obj`/`.sut` for the new open kinds + explicit picker cases.
 - [x] **Gate:** `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo test --workspace` 176 passed / 0 failed; real Blender FBX revalidation unchanged (bounds ±3642, rest drift 0.0005, weights 4220/4220).
+
+---
+
+## v0.93 UI Polish & Brand Font (Dec 2026)
+
+- [x] **Brand font:** bundled `crates/app_shell/src/fonts/MangoFill.otf` (Mango Fill, **CC0**, Raymond Larabie) — user rejected Billo (personal-use-only license) and picked Mango Fill from distribution-safe candidates. Registered as named family `MangoFill` via `sloppaint_egui_context()` (`lib.rs`, both context-creation sites); `ui::brand_font()` / `ui::brand_rich()` helpers; applied to wordmark (top bar + launcher) and window/section headings only — body text keeps the default proportional font. Notices: `fonts/LICENSE-Mango.txt` (+ verbatim `LICENSE-Mango-original.txt`) and `THIRD_PARTY_LICENSES.md`.
+- [x] **Theme tokens:** single `HOVER_FILL` (replaces 3 hardcoded hover variants), `STAR_GOLD`, `BRAND_WORDMARK`, `INK_ON_ACCENT`, `ERROR_TEXT`/`ERROR_STROKE`; concentric card/window radius 12→16 (inner 8 + padding); removed the white outline on active widgets so selected toggles/tabs read as calm violet pills beside the single gradient primary.
+- [x] **Contrast:** gradient CTA labels white→dark ink (~3.7:1 → ~5:1, WCAG AA); gradient buttons gained a pressed-darken state.
+- [x] **Launcher:** lopsided star beside the wordmark; recent-file rows redesigned (`draw_recent_project_row`: filename + truncated muted path with full-path tooltip, drawn × remove target 26px); section headings in brand font; status line colors errors with the error treatment instead of the info accent.
+- [x] **Panels:** Layers heading in brand font; export "E" target 18→22px; timeline/export/brush-editor/tools/mobile window titles in brand font; "50%" bridge button tooltip.
+- [x] **Gate:** `cargo fmt --all` clean; `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo test --workspace` **230 passed / 0 failed / 1 ignored** (app_shell 70 incl. new `brand_font_is_registered_in_shared_context`).

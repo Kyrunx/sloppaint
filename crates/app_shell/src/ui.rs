@@ -37,6 +37,35 @@ const ACCENT_SOFT: egui::Color32 = egui::Color32::from_rgba_premultiplied(128, 1
 const TEXT_PRIMARY: egui::Color32 = egui::Color32::from_rgb(234, 238, 249);
 const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(142, 152, 180);
 
+/// Single hover fill for every widget role (theme, icon buttons, dock tiles).
+const HOVER_FILL: egui::Color32 = egui::Color32::from_rgb(46, 54, 84);
+/// Warm gold of the lopsided brand star (matches the app icon).
+const STAR_GOLD: egui::Color32 = egui::Color32::from_rgb(248, 198, 132);
+/// Wordmark lavender shared by the top bar and launcher title.
+const BRAND_WORDMARK: egui::Color32 = egui::Color32::from_rgb(198, 180, 255);
+/// Dark ink drawn on top of bright accent fills (gradient CTAs, dock tiles).
+const INK_ON_ACCENT: egui::Color32 = egui::Color32::from_rgb(20, 22, 36);
+/// Error treatment shared by the status toast and launcher status line.
+const ERROR_TEXT: egui::Color32 = egui::Color32::from_rgb(255, 196, 200);
+const ERROR_STROKE: egui::Color32 = egui::Color32::from_rgb(240, 100, 110);
+
+/// Named font family of the bundled brand display font (Mango Fill, CC0),
+/// registered by `sloppaint_egui_context`. Used for the wordmark and headings.
+pub const BRAND_FONT_NAME: &str = "MangoFill";
+
+/// The brand display font family (wordmark + headings only; body text keeps
+/// the default proportional font for readability at small sizes).
+#[must_use]
+pub fn brand_font() -> egui::FontFamily {
+    egui::FontFamily::Name(BRAND_FONT_NAME.into())
+}
+
+/// Brand-font rich text at `size`, for wordmarks and section headings.
+#[must_use]
+pub fn brand_rich(text: impl Into<String>, size: f32) -> egui::RichText {
+    egui::RichText::new(text).family(brand_font()).size(size)
+}
+
 /// Sub-tab inside the floating Brush Editor panel.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum BrushEditorTab {
@@ -1467,7 +1496,8 @@ fn apply_sloppaint_theme(ctx: &egui::Context, compact_ui: bool) {
     v.panel_fill = BG_TOP_BAR;
     v.window_fill = BG_CARD;
     v.window_stroke = egui::Stroke::new(1.0, BORDER_CARD);
-    v.window_corner_radius = egui::CornerRadius::same(12);
+    // Concentric with the 8px inner widgets + ~8px card padding (outer = inner + padding).
+    v.window_corner_radius = egui::CornerRadius::same(16);
     v.window_shadow = egui::epaint::Shadow {
         offset: [0, 8],
         blur: 22,
@@ -1491,16 +1521,18 @@ fn apply_sloppaint_theme(ctx: &egui::Context, compact_ui: bool) {
     v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, TEXT_PRIMARY);
     v.widgets.inactive.corner_radius = egui::CornerRadius::same(8);
 
-    v.widgets.hovered.bg_fill = egui::Color32::from_rgb(46, 54, 84);
-    v.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(46, 54, 84);
+    v.widgets.hovered.bg_fill = HOVER_FILL;
+    v.widgets.hovered.weak_bg_fill = HOVER_FILL;
     v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, ACCENT_VIOLET);
     v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
     v.widgets.hovered.corner_radius = egui::CornerRadius::same(8);
 
     v.widgets.active.bg_fill = ACCENT_VIOLET;
     v.widgets.active.weak_bg_fill = ACCENT_VIOLET;
-    v.widgets.active.bg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
-    v.widgets.active.fg_stroke = egui::Stroke::new(1.5, egui::Color32::WHITE);
+    // No white outline: selected toggles/tabs read as calm violet pills instead
+    // of a wall of outlined blocks next to the single gradient primary action.
+    v.widgets.active.bg_stroke = egui::Stroke::NONE;
+    v.widgets.active.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
     v.widgets.active.corner_radius = egui::CornerRadius::same(8);
 
     v.override_text_color = Some(TEXT_PRIMARY);
@@ -1534,7 +1566,7 @@ fn glass_card_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(BG_CARD)
         .stroke(egui::Stroke::new(1.0, BORDER_CARD))
-        .corner_radius(egui::CornerRadius::same(12))
+        .corner_radius(egui::CornerRadius::same(16))
         .inner_margin(egui::Margin::same(10))
         .shadow(egui::epaint::Shadow {
             offset: [0, 8],
@@ -1553,7 +1585,14 @@ fn draw_gradient_button(
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        let bright = if resp.hovered() { 18i16 } else { 0 };
+        // Hover brightens, press darkens — gives the CTA a pressed state.
+        let bright = if resp.is_pointer_button_down_on() {
+            -16i16
+        } else if resp.hovered() {
+            18
+        } else {
+            0
+        };
         let left_c = egui::Color32::from_rgb(
             (i16::from(ACCENT_INDIGO.r()) + bright).clamp(0, 255) as u8,
             (i16::from(ACCENT_INDIGO.g()) + bright).clamp(0, 255) as u8,
@@ -1576,12 +1615,14 @@ fn draw_gradient_button(
             ),
             egui::StrokeKind::Inside,
         );
+        // Dark ink on the bright violet gradient: ~5:1 contrast, matching the
+        // dock's active-tile ink. White on this gradient measured ~3.7:1 (fails AA).
         p.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
             label,
             egui::FontId::proportional(12.5),
-            egui::Color32::WHITE,
+            INK_ON_ACCENT,
         );
     }
     resp
@@ -1670,7 +1711,7 @@ fn icon_action_button(
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         if enabled && resp.hovered() {
-            p.rect_filled(rect, 7.0, egui::Color32::from_rgb(44, 52, 82));
+            p.rect_filled(rect, 7.0, HOVER_FILL);
         }
         let fg = if !enabled {
             egui::Color32::from_rgb(86, 94, 122)
@@ -1727,35 +1768,15 @@ fn draw_top_bar(
                 ui.horizontal(|ui| {
                     if !compact_ui {
                         if portrait_non_mobile {
-                            ui.label(
-                                egui::RichText::new("slop")
-                                    .size(15.0)
-                                    .strong()
-                                    .color(TEXT_PRIMARY),
-                            );
+                            ui.label(brand_rich("slop", 15.0).color(BRAND_WORDMARK));
                             let (star_r, _) =
                                 ui.allocate_exact_size(egui::vec2(14.0, 16.0), egui::Sense::hover());
-                            draw_brand_star(
-                                ui.painter(),
-                                star_r.center(),
-                                5.5,
-                                egui::Color32::from_rgb(248, 198, 132),
-                            );
+                            draw_brand_star(ui.painter(), star_r.center(), 5.5, STAR_GOLD);
                         } else {
-                            ui.label(
-                                egui::RichText::new("sloppaint")
-                                    .size(16.0)
-                                    .strong()
-                                    .color(egui::Color32::from_rgb(232, 226, 255)),
-                            );
+                            ui.label(brand_rich("sloppaint", 16.0).color(BRAND_WORDMARK));
                             let (star_r, _) =
                                 ui.allocate_exact_size(egui::vec2(16.0, 18.0), egui::Sense::hover());
-                            draw_brand_star(
-                                ui.painter(),
-                                star_r.center(),
-                                6.0,
-                                egui::Color32::from_rgb(248, 198, 132),
-                            );
+                            draw_brand_star(ui.painter(), star_r.center(), 6.0, STAR_GOLD);
                             ui.add_space(6.0);
                         }
                     } else if ui
@@ -2436,7 +2457,7 @@ fn dock_icon_button(
                 egui::StrokeKind::Inside,
             );
         } else if resp.hovered() {
-            p.rect_filled(rect, 9.0, egui::Color32::from_rgb(46, 52, 82));
+            p.rect_filled(rect, 9.0, HOVER_FILL);
         }
         // Active tiles use crisp dark ink silhouette over lavender pill; inactive use cozy cream/lavender silhouette.
         let fg = if active {
@@ -2860,7 +2881,11 @@ fn draw_color_card(ui: &mut egui::Ui, state: &mut StudioState, actions: &mut UiA
                 {
                     state.picker.set_bridge_t(t);
                 }
-                if ui.small_button("50%").clicked() {
+                if ui
+                    .small_button("50%")
+                    .on_hover_text("Snap bridge mix to the exact 50/50 midpoint")
+                    .clicked()
+                {
                     state.picker.snap_exact_midpoint();
                 }
             });
@@ -3464,7 +3489,7 @@ fn draw_layers_card_sized(
             ui.set_width(card_w);
             ui.spacing_mut().item_spacing.y = 3.0;
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Layers").strong().size(13.5));
+                ui.label(brand_rich("Layers", 14.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .selectable_label(doc.value_check_overlay, "Gray")
@@ -3831,7 +3856,7 @@ fn draw_layer_rows(
                                 } else {
                                     egui::Color32::TRANSPARENT
                                 })
-                                .min_size(egui::vec2(18.0, 18.0)),
+                                .min_size(egui::vec2(22.0, 22.0)),
                             )
                             .on_hover_text(if parent_export_excluded {
                                 "Excluded from ZIP export by parent group"
@@ -4436,7 +4461,7 @@ fn draw_export_menu_popup(ctx: &egui::Context, state: &mut StudioState, actions:
             glass_card_frame().show(ui, |ui| {
                 ui.set_width(popup_w - 16.0);
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Export").strong().size(13.5));
+                    ui.label(brand_rich("Export", 13.5));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("x").clicked() {
                             close_menu = true;
@@ -5213,16 +5238,8 @@ fn draw_status_toast(ctx: &egui::Context, state: &mut StudioState, compact_ui: b
         -16.0
     };
     let max_w = (ctx.content_rect().width() - 32.0).clamp(180.0, 480.0);
-    let stroke_col = if is_err {
-        egui::Color32::from_rgb(240, 100, 110)
-    } else {
-        BORDER_CARD
-    };
-    let text_col = if is_err {
-        egui::Color32::from_rgb(255, 196, 200)
-    } else {
-        TEXT_PRIMARY
-    };
+    let stroke_col = if is_err { ERROR_STROKE } else { BORDER_CARD };
+    let text_col = if is_err { ERROR_TEXT } else { TEXT_PRIMARY };
 
     let mut dismiss = false;
     egui::Area::new(egui::Id::unique("sloppaint_status_toast_area"))
@@ -5260,7 +5277,7 @@ fn draw_tools_hud(
     let default_y = (screen.height() - 185.0).max(160.0);
     let default_x = 70.0;
     let mut open = state.show_tools_hud;
-    egui::Window::new("Tools")
+    egui::Window::new(brand_rich("Tools", 15.0))
         .open(&mut open)
         .default_pos([default_x, default_y])
         .default_width(248.0)
@@ -5291,7 +5308,7 @@ fn draw_brush_editor_window(ctx: &egui::Context, state: &mut StudioState, action
 
     let mut open = state.show_brush_editor;
     const PANEL_INNER_W: f32 = 250.0;
-    egui::Window::new("Brush Editor")
+    egui::Window::new(brand_rich("Brush Editor", 15.0))
         .open(&mut open)
         .default_pos([default_x, default_y])
         .default_width(268.0)
@@ -6191,7 +6208,7 @@ fn draw_adjustments_window(
     let panel_w = (screen.width() - 16.0).clamp(220.0, 276.0);
     let max_h = (screen.height() * 0.56).clamp(180.0, 380.0);
     let mut open = state.show_adjustments_window;
-    let mut win = egui::Window::new("Adjustments & Filters")
+    let mut win = egui::Window::new(brand_rich("Adjustments & Filters", 15.0))
         .open(&mut open)
         .default_width(panel_w)
         .max_width(panel_w)
@@ -6335,7 +6352,7 @@ fn draw_canvas_background_window(
     let panel_w = (screen.width() - 16.0).clamp(232.0, 300.0);
     let max_h = (screen.height() * 0.52).clamp(170.0, 360.0);
     let mut open = state.show_canvas_bg_window;
-    let mut win = egui::Window::new("Canvas Background")
+    let mut win = egui::Window::new(brand_rich("Canvas Background", 15.0))
         .open(&mut open)
         .default_width(panel_w)
         .max_width(panel_w)
@@ -6459,7 +6476,7 @@ fn draw_canvas_background_window(
 
 fn draw_shortcuts_window(ctx: &egui::Context, state: &mut StudioState) {
     let mut open = state.show_shortcuts_help;
-    egui::Window::new("sloppaint Shortcuts")
+    egui::Window::new(brand_rich("sloppaint Shortcuts", 15.0))
         .open(&mut open)
         .default_pos([340.0, 120.0])
         .resizable(false)
@@ -6517,7 +6534,7 @@ fn draw_timeline_bar(
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.strong("Timeline");
+                        ui.label(brand_rich("Timeline", 14.0));
                         if ui.button("|<").on_hover_text("First Frame").clicked() {
                             actions.jump_anim_frame = Some(0);
                         }
@@ -6906,7 +6923,7 @@ fn draw_rulers_3d_window(
     let panel_w = (screen.width() - 16.0).clamp(220.0, 292.0);
     let max_h = (screen.height() * 0.54).clamp(180.0, 390.0);
     let mut open = state.show_rulers_3d_window;
-    let mut win = egui::Window::new("Rulers & 3D Reference")
+    let mut win = egui::Window::new(brand_rich("Rulers & 3D Reference", 15.0))
         .open(&mut open)
         .default_width(panel_w)
         .max_width(panel_w)
@@ -7309,7 +7326,7 @@ fn draw_3d_scene_window(
     actions: &mut UiActions,
 ) {
     let mut open = state.show_3d_scene_panel;
-    egui::Window::new("3D Parts, Blendshapes & AO")
+    egui::Window::new(brand_rich("3D Parts, Blendshapes & AO", 15.0))
         .open(&mut open)
         .default_width(276.0)
         .frame(glass_card_frame())
@@ -7420,7 +7437,7 @@ fn draw_mobile_compact_chrome(
     match state.mobile_drawer_tab {
         1 => {
             let mut open = true;
-            egui::Window::new("Color")
+            egui::Window::new(brand_rich("Color", 15.0))
                 .open(&mut open)
                 .default_pos(default_pos)
                 .collapsible(false)
@@ -7449,7 +7466,7 @@ fn draw_mobile_compact_chrome(
         }
         6 => {
             let mut open = true;
-            egui::Window::new("Palettes")
+            egui::Window::new(brand_rich("Palettes", 15.0))
                 .open(&mut open)
                 .default_pos(default_pos)
                 .collapsible(false)
@@ -7478,7 +7495,7 @@ fn draw_mobile_compact_chrome(
         }
         2 => {
             let mut open = true;
-            egui::Window::new("Layers")
+            egui::Window::new(brand_rich("Layers", 15.0))
                 .open(&mut open)
                 .default_pos(default_pos)
                 .collapsible(false)
@@ -7507,7 +7524,7 @@ fn draw_mobile_compact_chrome(
         }
         3 => {
             let mut open = true;
-            egui::Window::new("Brush Menu")
+            egui::Window::new(brand_rich("Brush Menu", 15.0))
                 .open(&mut open)
                 .default_pos(default_pos)
                 .collapsible(false)
@@ -7537,7 +7554,7 @@ fn draw_mobile_compact_chrome(
         }
         4 => {
             let mut open = true;
-            egui::Window::new("Tools Menu")
+            egui::Window::new(brand_rich("Tools Menu", 15.0))
                 .open(&mut open)
                 .default_pos(default_pos)
                 .collapsible(false)
@@ -7566,7 +7583,7 @@ fn draw_mobile_compact_chrome(
         }
         5 => {
             let mut open = true;
-            egui::Window::new("Studio Panels")
+            egui::Window::new(brand_rich("Studio Panels", 15.0))
                 .open(&mut open)
                 .default_pos(default_pos)
                 .collapsible(false)
@@ -7679,7 +7696,7 @@ fn draw_reference_image_window(
     let mut open = state.show_reference_window;
     let mut clear_ref = false;
 
-    egui::Window::new("Reference Image")
+    egui::Window::new(brand_rich("Reference Image", 15.0))
         .open(&mut open)
         .default_pos([def_x, 58.0])
         .default_width(win_w)
@@ -7895,7 +7912,7 @@ fn draw_file_browser_modal(ctx: &egui::Context, state: &mut StudioState, actions
     let mut close_modal = false;
     let mut picked_path: Option<PathBuf> = None;
 
-    egui::Window::new(title)
+    egui::Window::new(brand_rich(title, 15.0))
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .collapsible(false)
         .resizable(false)
@@ -8095,7 +8112,7 @@ fn draw_profiler_hud(ctx: &egui::Context, state: &mut StudioState, prof: &Profil
     let screen = ctx.content_rect();
     let w = (screen.width() - 16.0).clamp(180.0, 224.0);
     let mut open = state.show_profiler_hud;
-    egui::Window::new("Profiler")
+    egui::Window::new(brand_rich("Profiler", 15.0))
         .open(&mut open)
         .default_pos([12.0, 44.0])
         .default_width(w)
@@ -8166,6 +8183,92 @@ fn draw_profiler_hud(ctx: &egui::Context, state: &mut StudioState, prof: &Profil
 
 // ── Startup Home Screen (Recent `.slop` Files + Brush Import Menu) ───────────────────────────────
 
+/// Recent-project row: filename over a truncated path with a remove button.
+/// The full path stays reachable via the hover tooltip on the path line.
+/// Returns `(open_clicked, remove_clicked)`.
+fn draw_recent_project_row(ui: &mut egui::Ui, row_w: f32, fname: &str, path: &str) -> (bool, bool) {
+    let remove_w = 26.0;
+    let (row_rect, row_resp) =
+        ui.allocate_exact_size(egui::vec2(row_w, 44.0), egui::Sense::hover());
+    if !ui.is_rect_visible(row_rect) {
+        return (false, false);
+    }
+    {
+        let p = ui.painter();
+        p.rect_filled(
+            row_rect,
+            8.0,
+            if row_resp.hovered() {
+                HOVER_FILL
+            } else {
+                BG_CARD_ALT
+            },
+        );
+        p.rect_stroke(
+            row_rect,
+            8.0,
+            egui::Stroke::new(1.0, BORDER_CARD),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    let text_rect = egui::Rect::from_min_max(
+        row_rect.left_top() + egui::vec2(10.0, 5.0),
+        row_rect.right_bottom() - egui::vec2(remove_w + 6.0, 5.0),
+    );
+    ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect), |ui| {
+        ui.vertical(|ui| {
+            ui.set_width(text_rect.width());
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.label(
+                egui::RichText::new(fname)
+                    .strong()
+                    .size(12.5)
+                    .color(TEXT_PRIMARY),
+            );
+            ui.add(
+                egui::Label::new(egui::RichText::new(path).size(10.5).color(TEXT_MUTED)).truncate(),
+            )
+            .on_hover_text(path);
+        });
+    });
+    let open_resp = ui.interact(
+        text_rect,
+        ui.make_persistent_id(("sloppaint_recent_row", path)),
+        egui::Sense::click(),
+    );
+
+    let rm_rect = egui::Rect::from_two_pos(
+        egui::pos2(
+            row_rect.right() - remove_w - 3.0,
+            row_rect.center().y - 12.0,
+        ),
+        egui::pos2(row_rect.right() - 3.0, row_rect.center().y + 12.0),
+    );
+    let rm_resp = ui.interact(
+        rm_rect,
+        ui.make_persistent_id(("sloppaint_recent_remove", path)),
+        egui::Sense::click(),
+    );
+    {
+        let p = ui.painter();
+        if rm_resp.hovered() {
+            p.rect_filled(rm_rect, 6.0, HOVER_FILL);
+        }
+        let c = rm_rect.center();
+        let glyph = if rm_resp.hovered() {
+            egui::Color32::WHITE
+        } else {
+            TEXT_MUTED
+        };
+        let st = egui::Stroke::new(1.6, glyph);
+        p.line_segment([c + egui::vec2(-4.0, -4.0), c + egui::vec2(4.0, 4.0)], st);
+        p.line_segment([c + egui::vec2(4.0, -4.0), c + egui::vec2(-4.0, 4.0)], st);
+    }
+
+    (open_resp.clicked(), rm_resp.clicked())
+}
+
 fn draw_home_launcher(ctx: &egui::Context, state: &mut StudioState, actions: &mut UiActions) {
     let screen = ctx.content_rect();
     let is_narrow = screen.height() > screen.width() || screen.width() < 640.0;
@@ -8198,13 +8301,12 @@ fn draw_home_launcher(ctx: &egui::Context, state: &mut StudioState, actions: &mu
         .frame(glass_card_frame())
         .show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    egui::RichText::new("sloppaint")
-                        .size(22.0)
-                        .strong()
-                        .color(egui::Color32::from_rgb(184, 166, 255)),
-                );
+                ui.label(brand_rich("sloppaint", 24.0).color(BRAND_WORDMARK));
+                let (star_r, _) =
+                    ui.allocate_exact_size(egui::vec2(18.0, 22.0), egui::Sense::hover());
+                draw_brand_star(ui.painter(), star_r.center(), 7.0, STAR_GOLD);
                 if !is_narrow {
+                    ui.add_space(2.0);
                     ui.label(
                         egui::RichText::new("Project Launcher & Brush Studio")
                             .size(13.0)
@@ -8234,7 +8336,7 @@ fn draw_home_launcher(ctx: &egui::Context, state: &mut StudioState, actions: &mu
                 ui.separator();
 
                 if state.launcher_tab == 1 {
-                    ui.label(egui::RichText::new("3D Texture Painting (.3dslop)").strong().size(14.0));
+                    ui.label(brand_rich("3D Texture Painting (.3dslop)", 14.0));
                     ui.small(
                         egui::RichText::new(
                             "Paint with all brushes, layers & Kubelka-Munk pigments directly onto an .obj/.fbx model.",
@@ -8275,7 +8377,9 @@ fn draw_home_launcher(ctx: &egui::Context, state: &mut StudioState, actions: &mu
                         }
                     });
                     ui.separator();
-                    ui.label(egui::RichText::new("Recent .3dslop Files").strong().color(TEXT_MUTED));
+                    ui.label(
+                        brand_rich("Recent .3dslop Files", 13.0).color(TEXT_MUTED),
+                    );
                     let mut remove_3d_idx: Option<usize> = None;
                     let mut open_3d_recent: Option<String> = None;
                     egui::ScrollArea::vertical()
@@ -8295,19 +8399,18 @@ fn draw_home_launcher(ctx: &egui::Context, state: &mut StudioState, actions: &mu
                                         .file_name()
                                         .and_then(|s| s.to_str())
                                         .unwrap_or(path_str);
-                                    ui.horizontal(|ui| {
-                                        let btn = egui::Button::new(format!("{fname}\n{path_str}"));
-                                        if ui
-                                            .add_sized([col_w - 42.0, 38.0], btn)
-                                            .on_hover_text(path_str)
-                                            .clicked()
-                                        {
-                                            open_3d_recent = Some(path_str.clone());
-                                        }
-                                        if ui.small_button("x").on_hover_text("Remove from recents").clicked() {
-                                            remove_3d_idx = Some(i);
-                                        }
-                                    });
+                                    let (opened, removed) = draw_recent_project_row(
+                                        ui,
+                                        (col_w - 34.0).max(140.0),
+                                        fname,
+                                        path_str,
+                                    );
+                                    if opened {
+                                        open_3d_recent = Some(path_str.clone());
+                                    }
+                                    if removed {
+                                        remove_3d_idx = Some(i);
+                                    }
                                 }
                             }
                         });
@@ -8323,7 +8426,7 @@ fn draw_home_launcher(ctx: &egui::Context, state: &mut StudioState, actions: &mu
                     return;
                 }
 
-                ui.label(egui::RichText::new("New & Recent .slop Projects").strong().size(14.0));
+                ui.label(brand_rich("New & Recent .slop Projects", 14.0));
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     for (w, h, lbl) in [
@@ -8380,7 +8483,7 @@ fn draw_home_launcher(ctx: &egui::Context, state: &mut StudioState, actions: &mu
                 });
 
                 ui.separator();
-                ui.label(egui::RichText::new("Recent .slop Files").strong().color(TEXT_MUTED));
+                ui.label(brand_rich("Recent .slop Files", 13.0).color(TEXT_MUTED));
                 let mut remove_idx: Option<usize> = None;
                 let mut open_recent: Option<String> = None;
                 egui::ScrollArea::vertical()
@@ -8400,19 +8503,18 @@ fn draw_home_launcher(ctx: &egui::Context, state: &mut StudioState, actions: &mu
                                     .file_name()
                                     .and_then(|s| s.to_str())
                                     .unwrap_or(path_str);
-                                ui.horizontal(|ui| {
-                                    let btn = egui::Button::new(format!("{fname}\n{path_str}"));
-                                    if ui
-                                        .add_sized([col_w - 42.0, 38.0], btn)
-                                        .on_hover_text(path_str)
-                                        .clicked()
-                                    {
-                                        open_recent = Some(path_str.clone());
-                                    }
-                                    if ui.small_button("x").on_hover_text("Remove from recents").clicked() {
-                                        remove_idx = Some(i);
-                                    }
-                                });
+                                let (opened, removed) = draw_recent_project_row(
+                                    ui,
+                                    (col_w - 34.0).max(140.0),
+                                    fname,
+                                    path_str,
+                                );
+                                if opened {
+                                    open_recent = Some(path_str.clone());
+                                }
+                                if removed {
+                                    remove_idx = Some(i);
+                                }
                             }
                         }
                     });
@@ -8428,7 +8530,7 @@ fn draw_home_launcher(ctx: &egui::Context, state: &mut StudioState, actions: &mu
             };
 
             let draw_brushes_col = |ui: &mut egui::Ui, state: &mut StudioState, actions: &mut UiActions| {
-                ui.label(egui::RichText::new("Brush Import Menu").strong().size(14.0));
+                ui.label(brand_rich("Brush Import Menu", 14.0));
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     if draw_gradient_button(ui, "Import Brush File...", egui::vec2(142.0, 28.0), 8)
@@ -8471,8 +8573,7 @@ fn draw_home_launcher(ctx: &egui::Context, state: &mut StudioState, actions: &mu
 
                 ui.separator();
                 ui.label(
-                    egui::RichText::new(format!("Loaded Brushes ({})", state.presets.len()))
-                        .strong()
+                    brand_rich(format!("Loaded Brushes ({})", state.presets.len()), 13.0)
                         .color(TEXT_MUTED),
                 );
                 egui::ScrollArea::vertical()
@@ -8528,7 +8629,13 @@ fn draw_home_launcher(ctx: &egui::Context, state: &mut StudioState, actions: &mu
 
             if let Some(msg) = &state.status_message {
                 ui.separator();
-                ui.small(egui::RichText::new(msg).color(ACCENT_INDIGO));
+                // Errors keep the error treatment instead of the info accent.
+                let col = if toast_is_error_message(msg) {
+                    ERROR_TEXT
+                } else {
+                    ACCENT_INDIGO
+                };
+                ui.small(egui::RichText::new(msg).color(col));
             }
         });
 }
@@ -8649,6 +8756,22 @@ fn hsv_to_color32(h: f32, s: f32, v: f32) -> egui::Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn brand_font_is_registered_in_shared_context() {
+        let ctx = crate::sloppaint_egui_context();
+        let ok = ctx.fonts(|f| {
+            let defs = f.definitions();
+            defs.font_data.contains_key(BRAND_FONT_NAME)
+                && defs
+                    .families
+                    .contains_key(&egui::FontFamily::Name(BRAND_FONT_NAME.into()))
+        });
+        assert!(
+            ok,
+            "the bundled MangoFill brand font must be registered as a named family"
+        );
+    }
 
     #[test]
     fn delete_brush_preset_and_pack_updates_selection_cleanly() {

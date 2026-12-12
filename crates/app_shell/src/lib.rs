@@ -30,6 +30,24 @@ use winit::window::{Window, WindowId};
 use crate::mobile_stubs::{GestureOutput, TouchGestureRecognizer, normalize_touch_force};
 use crate::renderer::Renderer;
 
+/// Brand display font (Mango Fill, CC0) used for the sloppaint wordmark and headings.
+const BRAND_FONT_BYTES: &[u8] = include_bytes!("fonts/MangoFill.otf");
+
+/// Creates the shared egui context with sloppaint's brand font installed as a
+/// named [`egui::FontFamily`] (see [`crate::ui::brand_font`]).
+pub(crate) fn sloppaint_egui_context() -> egui::Context {
+    let ctx = egui::Context::default();
+    ctx.add_font(egui::FontInsert::new(
+        crate::ui::BRAND_FONT_NAME,
+        egui::FontData::from_static(BRAND_FONT_BYTES),
+        vec![egui::InsertFontFamily {
+            family: egui::FontFamily::Name(crate::ui::BRAND_FONT_NAME.into()),
+            priority: egui::FontPriority::Highest,
+        }],
+    ));
+    ctx
+}
+
 /// Typed errors for the application shell.
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
@@ -140,7 +158,7 @@ impl App {
                 log::error!("GPU recovery failed: {rebuild_err}");
                 return;
             }
-            let egui_ctx = egui::Context::default();
+            let egui_ctx = sloppaint_egui_context();
             self.egui_state = Some(egui_winit::State::new(
                 egui_ctx,
                 egui::ViewportId::ROOT,
@@ -176,7 +194,7 @@ impl ApplicationHandler for App {
             }
         };
 
-        let egui_ctx = egui::Context::default();
+        let egui_ctx = sloppaint_egui_context();
         let egui_state = egui_winit::State::new(
             egui_ctx,
             egui::ViewportId::ROOT,
