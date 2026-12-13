@@ -2,6 +2,12 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT_DIR/scripts/release_common.sh"
+
+VERSION="$(read_workspace_version "$ROOT_DIR")"
+VERSION_CODE="$(version_to_code "$VERSION")"
+verify_or_sync_versions "$ROOT_DIR" "$VERSION" "$VERSION_CODE" --check
+
 IOS_DIR="$ROOT_DIR/ios"
 XCFW_DIR="$IOS_DIR/Frameworks/AppShellFFI.xcframework"
 MODE="build"
@@ -52,12 +58,12 @@ if [[ "$(uname -s)" == "Linux" ]]; then
         export CFLAGS_aarch64_apple_ios="${CFLAGS_aarch64_apple_ios:-} --target=aarch64-apple-ios -isysroot $IOS_SDK"
         echo "==> Using iPhoneOS SDK: $IOS_SDK"
     else
-        echo "Warning: No iPhoneOS SDK found. If C build scripts run, install xtool & run 'xtool setup <Xcode.xip>'." >&2
+        echo "Note: No iPhoneOS C SDK found locally; pure-Rust staticlib build can still run (--xcframework-only)." >&2
     fi
 fi
 
-echo "==> Building libapp_shell.a (aarch64-apple-ios)..."
-(cd "$ROOT_DIR" && cargo rustc --release -p app_shell --lib --target aarch64-apple-ios --crate-type staticlib)
+echo "==> Building libapp_shell.a (aarch64-apple-ios) for v$VERSION ($VERSION_CODE)..."
+(cd "$ROOT_DIR" && cargo rustc --release --offline -p app_shell --lib --target aarch64-apple-ios --crate-type staticlib)
 
 IOS_LIB="$ROOT_DIR/target/aarch64-apple-ios/release/libapp_shell.a"
 if [[ ! -f "$IOS_LIB" ]]; then
@@ -75,7 +81,7 @@ cp "$IOS_DIR/Headers/module.modulemap" "$XCFW_DIR/ios-arm64/Headers/"
 SIM_PLIST_ENTRY=""
 if [[ "$WITH_SIM" -eq 1 ]]; then
     echo "==> Building libapp_shell.a (aarch64-apple-ios-sim)..."
-    (cd "$ROOT_DIR" && cargo rustc --release -p app_shell --lib --target aarch64-apple-ios-sim --crate-type staticlib)
+    (cd "$ROOT_DIR" && cargo rustc --release --offline -p app_shell --lib --target aarch64-apple-ios-sim --crate-type staticlib)
     SIM_LIB="$ROOT_DIR/target/aarch64-apple-ios-sim/release/libapp_shell.a"
     mkdir -p "$XCFW_DIR/ios-arm64-simulator/Headers"
     cp "$SIM_LIB" "$XCFW_DIR/ios-arm64-simulator/libapp_shell.a"
@@ -133,6 +139,8 @@ cat > "$XCFW_DIR/Info.plist" <<EOF
 </dict>
 </plist>
 EOF
+
+copy_license_notices "$ROOT_DIR" "$XCFW_DIR"
 
 if [[ -f "$ROOT_DIR/packaging/sloppaint.png" ]]; then
     cp "$ROOT_DIR/packaging/sloppaint.png" "$IOS_DIR/AppIcon.png"

@@ -2,8 +2,37 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
+source "$ROOT_DIR/scripts/release_common.sh"
 
+RELEASE_MODE="${SLOPPAINT_RELEASE:-0}"
+ALLOW_DEBUG_KEYSTORE="${SLOPPAINT_ANDROID_ALLOW_DEBUG:-0}"
+for arg in "$@"; do
+    case "$arg" in
+        --release) RELEASE_MODE=1 ;;
+        --allow-debug-keystore) ALLOW_DEBUG_KEYSTORE=1 ;;
+        -h|--help)
+            echo "Usage: $0 [--release] [--allow-debug-keystore]"
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $arg" >&2
+            exit 1
+            ;;
+    esac
+done
+
+VERSION="$(read_workspace_version "$ROOT_DIR")"
+VERSION_CODE="$(version_to_code "$VERSION")"
+verify_or_sync_versions "$ROOT_DIR" "$VERSION" "$VERSION_CODE" --check
+
+if [[ "$RELEASE_MODE" -eq 1 ]] && [[ "$ALLOW_DEBUG_KEYSTORE" -ne 1 ]]; then
+    if [[ -z "${ANDROID_KEYSTORE:-}" ]] || [[ ! -f "${ANDROID_KEYSTORE:-}" ]]; then
+        echo "Error: ANDROID_KEYSTORE must point to an existing release keystore file in --release mode (set --allow-debug-keystore only for local unsigned dev testing)." >&2
+        exit 1
+    fi
+fi
+
+SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
 export PATH="$HOME/.cargo/bin:$PATH"
 
 if ! command -v cargo-ndk >/dev/null 2>&1; then
@@ -16,7 +45,7 @@ if [[ -z "$NDK_DIR" ]] && [[ -d "$SDK_DIR/ndk" ]]; then
     NDK_DIR="$(ls -1d "$SDK_DIR/ndk"/* 2>/dev/null | sort -V | tail -n 1 || true)"
 fi
 if [[ -z "$NDK_DIR" ]] || [[ ! -d "$NDK_DIR" ]]; then
-    echo "Error: Android NDK not installed. Set ANDROID_NDK_HOME or install NDK inside $SDK_DIR/ndk (e.g. Android Studio -> SDK Manager -> SDK Tools -> NDK)." >&2
+    echo "Error: Android NDK not installed. Set ANDROID_NDK_HOME or install NDK inside $SDK_DIR/ndk." >&2
     exit 1
 fi
 export ANDROID_NDK_HOME="$NDK_DIR"
@@ -36,9 +65,9 @@ APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
 STAGE="$ROOT_DIR/target/android/stage"
 OUT_APK="$ROOT_DIR/target/android/sloppaint.apk"
 rm -rf "$STAGE"
-mkdir -p "$STAGE/jniLibs" "$STAGE/compiled_res" "$STAGE/java_classes" "$STAGE/apk_contents/lib/arm64-v8a"
+mkdir -p "$STAGE/jniLibs" "$STAGE/compiled_res" "$STAGE/java_classes" "$STAGE/apk_contents/lib/arm64-v8a" "$STAGE/assets"
 
-echo "==> Compiling Android Java activity bridge..."
+echo "==> Compiling Android Java activity bridge (v$VERSION, code $VERSION_CODE)..."
 javac -source 11 -target 11 -Xlint:-options -classpath "$PLATFORM_JAR" -d "$STAGE/java_classes" \
     "$ROOT_DIR/android/src/com/sloppaint/app/SlopPaintActivity.java"
 CLASS_FILES=()
@@ -47,14 +76,20 @@ while IFS= read -r -d '' f; do
 done < <(find "$STAGE/java_classes" -name '*.class' -print0)
 "$D8" --min-api 26 --lib "$PLATFORM_JAR" --output "$STAGE/apk_contents" "${CLASS_FILES[@]}"
 
-echo "==> Building libapp_shell.so (arm64-v8a) via cargo-ndk..."
+echo "==> Building libapp_shell.so (arm64-v8a, 16KB page aligned) via cargo-ndk..."
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="${CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS:-} -C link-arg=-Wl,-z,max-page-size=16384"
 (cd "$ROOT_DIR" && cargo ndk -t arm64-v8a -P 26 -o "$STAGE/jniLibs" build --release -p app_shell)
 
-echo "==> Compiling resources and manifest with aapt2..."
+echo "==> Staging licenses and compiling resources/manifest with aapt2..."
+copy_license_notices "$ROOT_DIR" "$STAGE/assets"
 "$AAPT2" compile --dir "$ROOT_DIR/android/res" -o "$STAGE/res.flata"
 "$AAPT2" link \
     -o "$STAGE/base.apk" \
     --manifest "$ROOT_DIR/android/AndroidManifest.xml" \
+    --version-code "$VERSION_CODE" \
+    --version-name "$VERSION" \
+    --replace-version \
+    -A "$STAGE/assets" \
     -I "$PLATFORM_JAR" \
     -R "$STAGE/res.flata" \
     --auto-add-overlay
@@ -70,8 +105,9 @@ with zipfile.ZipFile("../unaligned.apk", "a", compression=zipfile.ZIP_DEFLATED) 
     zf.write("classes.dex")
 ')
 
-echo "==> Aligning and signing APK..."
-"$ZIPALIGN" -f 4 "$STAGE/unaligned.apk" "$STAGE/aligned.apk"
+echo "==> 16KB page-aligning and verifying APK..."
+"$ZIPALIGN" -f -P 16 4 "$STAGE/unaligned.apk" "$STAGE/aligned.apk"
+"$ZIPALIGN" -c -P 16 4 "$STAGE/aligned.apk"
 
 KEYSTORE="${ANDROID_KEYSTORE:-$ROOT_DIR/target/android/debug.keystore}"
 KEY_PASS="${ANDROID_KEY_PASS:-android}"
@@ -87,4 +123,4 @@ if [[ -n "$KEY_ALIAS" ]]; then
 fi
 "$APKSIGNER" "${SIGN_ARGS[@]}" "$STAGE/aligned.apk"
 
-echo "Built APK: $OUT_APK"
+echo "Built APK: $OUT_APK (v$VERSION / code $VERSION_CODE)"

@@ -601,6 +601,7 @@ fn run_linux_dialog(kind: DialogKind, default_name: &str) -> Result<Option<PathB
     }))
 }
 
+#[cfg(any(not(any(target_os = "android", target_os = "ios")), test))]
 fn resolved_default_name<'a>(spec: &'static DialogSpec, default_name: &'a str) -> &'a str {
     let trimmed = default_name.trim();
     if trimmed.is_empty() {

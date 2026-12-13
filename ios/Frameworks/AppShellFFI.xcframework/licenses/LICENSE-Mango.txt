@@ -1,0 +1,15 @@
+Mango font family ("Mango Fill" used by sloppaint as its brand display font)
+Copyright c Raymond Larabie (TYPO). All rights waived.
+
+Released under a "no rights reserved" Creative Commons Zero (CC0) license:
+https://creativecommons.org/publicdomain/zero/1.0/
+
+To the extent possible under law, Raymond Larabie has waived all copyright
+and related or neighboring rights to the fonts in the original archive.
+This work is published from Japan.
+
+Bundled file: MangoFill.otf (Mango Fill, weight 800, OpenType/CFF).
+Source archive: mango-scribble (Mango Fill / Mango Rg / Mango Scribble).
+The verbatim license text from the distribution archive is kept in
+LICENSE-Mango-original.txt; THIRD_PARTY_LICENSES.md at the repository root
+carries the summary attribution.
