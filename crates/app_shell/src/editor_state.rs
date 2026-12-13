@@ -57,6 +57,24 @@ pub(crate) struct EditorGpuCtx<'a> {
     pub viewport: [u32; 2],
 }
 
+impl<'a> EditorGpuCtx<'a> {
+    #[cfg(test)]
+    pub(crate) fn headless(
+        device: &'a wgpu::Device,
+        queue: &'a wgpu::Queue,
+        paint_gpu: &'a mut PaintGpuPipeline,
+        viewport: [u32; 2],
+    ) -> Self {
+        Self {
+            device,
+            queue,
+            paint_gpu,
+            ref_3d_gpu: None,
+            viewport,
+        }
+    }
+}
+
 /// Bundled fallback font for the Text tool (DejaVu Sans; license text in
 /// `crates/app_shell/src/fonts/LICENSE-DejaVu.txt`).
 const DEFAULT_TEXT_FONT_BYTES: &[u8] = include_bytes!("fonts/DejaVuSans.ttf");
@@ -5231,5 +5249,195 @@ mod tests {
                 .get_tile(TileCoord { x: 0, y: 0 })
                 .is_some()
         );
+    }
+
+    fn setup_headless_editor_256() -> Option<(
+        std::sync::MutexGuard<'static, ()>,
+        wgpu::Device,
+        wgpu::Queue,
+        PaintGpuPipeline,
+        EditorState,
+    )> {
+        let (guard, device, queue) = crate::paint_gpu::tests::create_headless_gpu()?;
+        let mut pipe = PaintGpuPipeline::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            256,
+            256,
+            256,
+            256,
+        );
+        let mut editor = EditorState::new_in_memory([256, 256]);
+        let doc = Document::new(256, 256).unwrap();
+        let mut timeline = Timeline::new(4, 12.0).unwrap();
+        let tid = timeline.tracks[0].id;
+        let _ = timeline.add_cel(tid, 0, 1, Some(doc.active_layer));
+        {
+            let mut ctx = EditorGpuCtx::headless(&device, &queue, &mut pipe, [256, 256]);
+            editor.install_document_state(
+                doc,
+                timeline,
+                0,
+                BTreeMap::new(),
+                BTreeMap::new(),
+                &mut ctx,
+            );
+        }
+        editor.camera = Camera2D {
+            pan: [0.0, 0.0],
+            zoom: 1.0,
+            rotation_rad: 0.0,
+        };
+        editor.studio.brush.radius_px = 12.0;
+        editor.studio.brush.opacity = 1.0;
+        editor.studio.brush.flow = 1.0;
+        editor.studio.picker.primary = paint_pigment::LinearRgba::from_srgb_u8(230, 40, 25, 255);
+        editor.studio.picker.set_bridge_t(0.0);
+        Some((guard, device, queue, pipe, editor))
+    }
+
+    fn read_active_pixel(doc: &mut Document, x: i32, y: i32) -> [f32; 4] {
+        let (coord, lx, ly) = TileGrid::canvas_to_tile(x, y);
+        doc.active_raster_mut()
+            .and_then(|g| g.get_tile(coord))
+            .and_then(|t| t.get_pixel(lx, ly).ok())
+            .unwrap_or([0.0; 4])
+    }
+
+    #[test]
+    fn editor_state_headless_brush_stroke_readback_undo_and_redo_ordering() {
+        let Some((_guard, device, queue, mut pipe, mut editor)) = setup_headless_editor_256()
+        else {
+            return;
+        };
+        let mut ctx = EditorGpuCtx::headless(&device, &queue, &mut pipe, [256, 256]);
+        editor.begin_stroke([64.0, 64.0], 1.0, 10, &mut ctx);
+        editor.move_stroke([96.0, 64.0], 1.0, 20, &mut ctx);
+        editor.end_stroke(&mut ctx);
+
+        assert_eq!(editor.history.undo_len(), 1);
+        assert_eq!(editor.history.redo_len(), 0);
+        let painted = read_active_pixel(&mut editor.doc, 64, 64);
+        assert!(painted[3] > 0.2, "expected readback alpha, got {painted:?}");
+
+        editor.undo(&mut ctx);
+        assert_eq!(editor.history.undo_len(), 0);
+        assert_eq!(editor.history.redo_len(), 1);
+        let after_undo_cpu = read_active_pixel(&mut editor.doc, 64, 64)[3];
+        assert!(
+            after_undo_cpu < 0.01,
+            "undo should clear CPU pixel, got {after_undo_cpu}"
+        );
+        let composed_undo = ctx
+            .paint_gpu
+            .readback_composed_tile_pixel(ctx.device, ctx.queue, TileCoord { x: 0, y: 0 }, 64, 64)
+            .expect("composed tile present");
+        assert!(
+            composed_undo[3] < 0.01,
+            "undo should re-compose GPU clear, got {composed_undo:?}"
+        );
+
+        editor.redo(&mut ctx);
+        assert_eq!(editor.history.undo_len(), 1);
+        assert_eq!(editor.history.redo_len(), 0);
+        let after_redo_cpu = read_active_pixel(&mut editor.doc, 64, 64);
+        assert!(
+            after_redo_cpu[3] > 0.2,
+            "redo must restore CPU pixel, got {after_redo_cpu:?}"
+        );
+    }
+
+    #[test]
+    fn editor_state_headless_cancel_stroke_rolls_back_brush_and_tool_session_pixels() {
+        let Some((_guard, device, queue, mut pipe, mut editor)) = setup_headless_editor_256()
+        else {
+            return;
+        };
+        let mut ctx = EditorGpuCtx::headless(&device, &queue, &mut pipe, [256, 256]);
+        // Cancel mid-flight brush stroke leaves zero history and clean pixels.
+        editor.begin_stroke([64.0, 64.0], 1.0, 10, &mut ctx);
+        editor.move_stroke([80.0, 64.0], 1.0, 20, &mut ctx);
+        editor.cancel_stroke(&mut ctx);
+        assert!(editor.active_brush.is_none());
+        assert_eq!(editor.history.undo_len(), 0);
+        let brush_cancelled_cpu = read_active_pixel(&mut editor.doc, 64, 64)[3];
+        assert!(
+            brush_cancelled_cpu < 0.01,
+            "cancelled brush left alpha {brush_cancelled_cpu}"
+        );
+
+        // Paint a permanent BucketFill stroke, then start Eraser and cancel it cleanly.
+        editor.set_active_tool(ToolKind::BucketFill, &mut ctx);
+        editor.begin_stroke([32.0, 32.0], 1.0, 30, &mut ctx);
+        editor.end_stroke(&mut ctx);
+        assert_eq!(editor.history.undo_len(), 1);
+
+        editor.set_active_tool(ToolKind::Eraser, &mut ctx);
+        editor.studio.tool_params.radius_px = 16.0;
+        editor.begin_stroke([32.0, 32.0], 1.0, 40, &mut ctx);
+        editor.cancel_stroke(&mut ctx);
+        assert_eq!(editor.history.undo_len(), 1);
+        let restored = read_active_pixel(&mut editor.doc, 32, 32);
+        assert!(
+            restored[3] > 0.5,
+            "cancelled eraser should restore fill alpha, got {restored:?}"
+        );
+    }
+
+    #[test]
+    fn editor_state_headless_set_active_tool_commits_open_brush_before_switching() {
+        let Some((_guard, device, queue, mut pipe, mut editor)) = setup_headless_editor_256()
+        else {
+            return;
+        };
+        let mut ctx = EditorGpuCtx::headless(&device, &queue, &mut pipe, [256, 256]);
+        editor.begin_stroke([64.0, 64.0], 1.0, 10, &mut ctx);
+        editor.move_stroke([84.0, 64.0], 1.0, 20, &mut ctx);
+        assert!(editor.active_brush.is_some());
+
+        editor.set_active_tool(ToolKind::Eraser, &mut ctx);
+        assert!(editor.active_brush.is_none());
+        assert_eq!(editor.studio.active_tool, ToolKind::Eraser);
+        assert_eq!(editor.history.undo_len(), 1);
+        let committed = read_active_pixel(&mut editor.doc, 64, 64);
+        assert!(
+            committed[3] > 0.2,
+            "tool switch must finish readback and commit brush"
+        );
+    }
+
+    #[test]
+    fn editor_state_headless_frame_doc_swap_clears_transient_sessions_and_isolates_history() {
+        let Some((_guard, device, queue, mut pipe, mut editor)) = setup_headless_editor_256()
+        else {
+            return;
+        };
+        let mut ctx = EditorGpuCtx::headless(&device, &queue, &mut pipe, [256, 256]);
+        editor.begin_stroke([48.0, 48.0], 1.0, 10, &mut ctx);
+        editor.end_stroke(&mut ctx);
+        editor.selection = SelectionMask::select_all(256, 256);
+        assert_eq!(editor.history.undo_len(), 1);
+
+        editor.switch_anim_frame(1, &mut ctx);
+        editor.recomposite_tiles(None, &mut ctx);
+        assert_eq!(editor.active_anim_frame, 1);
+        assert!(editor.selection.is_empty());
+        assert_eq!(editor.history.undo_len(), 0);
+        assert!(editor.frame_histories.contains_key(&0));
+        assert!(editor.frame_docs.contains_key(&0));
+        assert!(editor.doc.active_raster_mut().unwrap().tiles().is_empty());
+
+        // Paint on frame 1 and swap back to frame 0; frame 0 artwork & history return intact.
+        editor.begin_stroke([120.0, 120.0], 1.0, 20, &mut ctx);
+        editor.end_stroke(&mut ctx);
+        assert_eq!(editor.history.undo_len(), 1);
+
+        editor.switch_anim_frame(0, &mut ctx);
+        editor.recomposite_tiles(None, &mut ctx);
+        assert_eq!(editor.active_anim_frame, 0);
+        assert_eq!(editor.history.undo_len(), 1);
+        let f0_px = read_active_pixel(&mut editor.doc, 48, 48);
+        assert!(f0_px[3] > 0.2);
     }
 }
