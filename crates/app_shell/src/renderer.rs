@@ -26,15 +26,17 @@ use rulers_3d::{
     render_turntable_frames,
 };
 use tools_engine::{
-    CanvasClipboard, FloatingTransform, HistoryBuilder, HistoryStack, SelectShape, SelectionMask,
-    TextBoxSpec, TextRasterizer, ToolKind, ToolSession, TransformParams, copy_selected_pixels,
-    cut_selected_pixels,
+    CanvasClipboard, FloatingTransform, GridResolver, HistoryBuilder, HistoryEntry, HistoryStack,
+    SelectShape, SelectionMask, TextBoxSpec, TextRasterizer, ToolKind, ToolSession,
+    TransformParams, copy_selected_pixels, cut_selected_pixels,
 };
 use winit::window::Window;
 
 use crate::AppError;
 use crate::native_dialog::{DialogKind, PendingDialog};
-use crate::paint_gpu::{Camera2D, CanvasBgParams, DabRenderOptions, DabShapeGpu, PaintGpuPipeline};
+use crate::paint_gpu::{
+    Camera2D, CanvasBgParams, DabRenderOptions, DabShapeGpu, PaintGpuPipeline, ReadbackError,
+};
 use crate::profiling::FrameProfiler;
 use crate::ref_3d_gpu::Ref3dGpuPipeline;
 use crate::text_session::ActiveTextSession;
@@ -352,7 +354,6 @@ fn choose_format(
 }
 
 struct ActiveBrushStroke {
-    layer_id: LayerId,
     alpha_lock: bool,
     engine: StrokeEngine,
     reservoir: BrushReservoir,
@@ -362,8 +363,7 @@ struct ActiveBrushStroke {
     stroke_seed: u32,
     step_counter: u32,
     tilt: [f32; 2],
-    touched_tiles: HashSet<TileCoord>,
-    history: HistoryBuilder,
+    tx: EditTransaction,
 }
 
 #[derive(Debug)]
@@ -598,6 +598,22 @@ fn update_transform_drag(drag: &mut TransformDrag, ft: &mut FloatingTransform, c
             }
         }
     }
+}
+
+macro_rules! recomposite_target {
+    ($self:expr) => {
+        RecompositeTarget {
+            device: &$self.device,
+            queue: &$self.queue,
+            paint_gpu: &mut $self.paint_gpu,
+            doc: &mut $self.doc,
+            timeline: &$self.timeline,
+            active_anim_frame: $self.active_anim_frame,
+            frame_docs: &mut $self.frame_docs,
+            profiler: &mut $self.profiler,
+            tex_3d_paint_dirty: &mut $self.tex_3d_paint_dirty,
+        }
+    };
 }
 
 /// Owns all GPU resources, multi-layer [`Document`], active tools, history, and egui renderer.
@@ -935,9 +951,12 @@ impl Renderer {
         self.configure_surface();
     }
 
-    /// Switches active tool, committing any open transform or beginning a new one when needed.
+    /// Switches active tool, committing any open stroke/session or beginning transform when needed.
     pub fn set_active_tool(&mut self, next: ToolKind) {
         let prev = self.studio.active_tool;
+        if next != prev && (self.active_brush.is_some() || self.active_tool_session.is_some()) {
+            self.end_stroke();
+        }
         if self.text_session.is_some() && next != ToolKind::Text {
             self.commit_text_session();
         }
@@ -1095,20 +1114,23 @@ impl Renderer {
             self.restore_discarded_text_session(session, layer_id);
             return;
         }
-        let Some(grid) = self.raster_grid_mut(layer_id) else {
-            return;
-        };
-        let Some(entry) = session.finish(grid) else {
-            return;
+        let entry = {
+            let Some(grid) = self.raster_grid_mut(layer_id) else {
+                return;
+            };
+            let Some(entry) = session.finish(grid) else {
+                return;
+            };
+            entry
         };
         let coords: Vec<TileCoord> = entry.patches.iter().map(|patch| patch.coord).collect();
-        self.history.push(entry);
         if let Some(layer) = self.doc.find_layer_mut(layer_id) {
             layer.text_data = Some(spec);
         }
-        self.autosave_dirty = true;
-        if !coords.is_empty() {
-            self.recomposite_tiles(Some(&coords));
+        let mut target = recomposite_target!(self);
+        let side = commit_entry_on_target(&mut target, &mut self.history, Some(entry), &coords);
+        if side.mutated {
+            self.autosave_dirty = true;
         }
     }
 
@@ -1153,13 +1175,14 @@ impl Renderer {
         mut session: ActiveTextSession,
         layer_id: LayerId,
     ) {
-        let Some(grid) = self.raster_grid_mut(layer_id) else {
-            return;
+        let coords = {
+            let Some(grid) = self.raster_grid_mut(layer_id) else {
+                return;
+            };
+            session.restore_preview(grid)
         };
-        let coords = session.restore_preview(grid);
-        if !coords.is_empty() {
-            self.recomposite_tiles(Some(&coords));
-        }
+        let mut target = recomposite_target!(self);
+        recomposite_touched_on_target(&mut target, &coords);
     }
 
     fn raster_grid_mut(&mut self, id: LayerId) -> Option<&mut TileGrid> {
@@ -1359,7 +1382,6 @@ impl Renderer {
                 timestamp_ms,
             });
             self.active_brush = Some(ActiveBrushStroke {
-                layer_id: active_id,
                 alpha_lock,
                 engine,
                 reservoir,
@@ -1370,8 +1392,7 @@ impl Renderer {
                     ^ (self.studio.total_strokes as u32).wrapping_mul(2_654_435_761),
                 step_counter: 0,
                 tilt,
-                touched_tiles: HashSet::new(),
-                history: HistoryBuilder::new("Brush", active_id.0),
+                tx: EditTransaction::new("Brush", active_id),
             });
             self.flush_stroke_dabs(true);
             return;
@@ -1569,38 +1590,27 @@ impl Renderer {
         if self.active_brush.is_some() {
             self.flush_stroke_dabs(true);
             if let Some(stroke) = self.active_brush.take() {
-                let coords: Vec<TileCoord> = stroke.touched_tiles.into_iter().collect();
-                if let Some(layer) = self.doc.find_layer_mut(stroke.layer_id)
-                    && let LayerKind::Raster(grid) = &mut layer.kind
-                {
-                    self.paint_gpu.readback_layer_tiles(
-                        &self.device,
-                        &self.queue,
-                        stroke.layer_id,
-                        grid,
-                        &coords,
-                    );
-                    let entry = stroke.history.finish(grid);
-                    self.history.push(entry);
+                let mut target = recomposite_target!(self);
+                match commit_brush_stroke_on_target(stroke, &mut target, &mut self.history) {
+                    Ok(side) => {
+                        if side.stroked {
+                            self.studio.total_strokes += 1;
+                        }
+                        if side.mutated {
+                            self.autosave_dirty = true;
+                        }
+                    }
+                    Err(err) => {
+                        self.studio.status_message =
+                            Some(format!("Brush readback failed (undo skipped): {err}"));
+                    }
                 }
-                self.studio.total_strokes += 1;
-                self.autosave_dirty = true;
             }
             return;
         }
 
         if let Some((layer_id, session)) = self.active_tool_session.take() {
-            let mut target = RecompositeTarget {
-                device: &self.device,
-                queue: &self.queue,
-                paint_gpu: &mut self.paint_gpu,
-                doc: &mut self.doc,
-                timeline: &self.timeline,
-                active_anim_frame: self.active_anim_frame,
-                frame_docs: &mut self.frame_docs,
-                profiler: &mut self.profiler,
-                tex_3d_paint_dirty: &mut self.tex_3d_paint_dirty,
-            };
+            let mut target = recomposite_target!(self);
             let outcome = commit_tool_session_and_recomposite(
                 layer_id,
                 session,
@@ -1675,7 +1685,7 @@ impl Renderer {
         let dabs_per_step = dyn_cfg.count.clamp(1, 8) as usize;
         let mut prepared: Vec<BrushDabGpu> = Vec::with_capacity(new_count * dabs_per_step);
         let mut prepared_shapes: Vec<DabShapeGpu> = Vec::with_capacity(new_count * dabs_per_step);
-        let layer_id = stroke.layer_id;
+        let layer_id = stroke.tx.layer_id;
         let alpha_lock = stroke.alpha_lock;
 
         let grid_ref = self.doc.find_layer(layer_id).and_then(|l| match &l.kind {
@@ -1831,7 +1841,7 @@ impl Renderer {
         // Snapshot pre-stroke tiles in HistoryBuilder before GPU writes/readback.
         let candidate_tiles = crate::paint_gpu::tiles_touched_by_dabs(&prepared);
         if let Some(g) = grid_ref {
-            stroke.history.snapshot_many(g, &candidate_tiles);
+            stroke.tx.snapshot(g, &candidate_tiles);
         }
 
         let render_opts = DabRenderOptions {
@@ -1860,9 +1870,7 @@ impl Renderer {
             Vec::new()
         };
 
-        for &coord in &touched {
-            stroke.touched_tiles.insert(coord);
-        }
+        stroke.tx.record_touched(&touched);
         self.profiler
             .add_dab_ms(dab_t0.elapsed().as_secs_f32() * 1000.0);
         if !touched.is_empty() {
@@ -1887,26 +1895,18 @@ impl Renderer {
                 session.tool,
                 ToolKind::LassoFill | ToolKind::Eyedropper | ToolKind::Select | ToolKind::Transform
             )
-            && let Some(layer) = self.doc.find_layer_mut(layer_id)
-            && let LayerKind::Raster(grid) = &mut layer.kind
+            && let Some(grid) = self.raster_grid_mut(layer_id)
         {
             let commit = session.end(grid);
             if let Some(entry) = commit.history_entry {
                 let touched = HistoryStack::apply_entry(grid, &entry, true);
-                if !touched.is_empty() {
-                    self.recomposite_tiles(Some(&touched));
-                }
+                let mut target = recomposite_target!(self);
+                recomposite_touched_on_target(&mut target, &touched);
             }
         }
-        if let Some(stroke) = self.active_brush.take()
-            && let Some(layer) = self.doc.find_layer_mut(stroke.layer_id)
-            && let LayerKind::Raster(grid) = &mut layer.kind
-        {
-            let entry = stroke.history.finish(grid);
-            let touched = HistoryStack::apply_entry(grid, &entry, true);
-            if !touched.is_empty() {
-                self.recomposite_tiles(Some(&touched));
-            }
+        if let Some(stroke) = self.active_brush.take() {
+            let mut target = recomposite_target!(self);
+            stroke.tx.cancel_on_target(&mut target);
         }
     }
 
@@ -1916,41 +1916,17 @@ impl Renderer {
             self.cancel_transform_session();
             return;
         }
-        let Some(entry) = self.history.pop_undo() else {
-            return;
-        };
-        let target_id = LayerId(entry.layer_id);
-        let touched = if let Some(layer) = self.doc.find_layer_mut(target_id)
-            && let LayerKind::Raster(grid) = &mut layer.kind
-        {
-            HistoryStack::apply_entry(grid, &entry, true)
-        } else {
-            Vec::new()
-        };
-        self.history.push_redo(entry);
-        self.autosave_dirty = true;
-        if !touched.is_empty() {
-            self.recomposite_tiles(Some(&touched));
+        let mut target = recomposite_target!(self);
+        if apply_history_dispatch_on_target(&mut target, &mut self.history, true) {
+            self.autosave_dirty = true;
         }
     }
 
     /// Redoes the latest undone edit (`Ctrl+Y`).
     pub fn redo(&mut self) {
-        let Some(entry) = self.history.pop_redo() else {
-            return;
-        };
-        let target_id = LayerId(entry.layer_id);
-        let touched = if let Some(layer) = self.doc.find_layer_mut(target_id)
-            && let LayerKind::Raster(grid) = &mut layer.kind
-        {
-            HistoryStack::apply_entry(grid, &entry, false)
-        } else {
-            Vec::new()
-        };
-        self.history.push_undo_keep_redo(entry);
-        self.autosave_dirty = true;
-        if !touched.is_empty() {
-            self.recomposite_tiles(Some(&touched));
+        let mut target = recomposite_target!(self);
+        if apply_history_dispatch_on_target(&mut target, &mut self.history, false) {
+            self.autosave_dirty = true;
         }
     }
 
@@ -1960,25 +1936,34 @@ impl Renderer {
             return;
         }
         let active_id = self.doc.active_layer;
-        if let Some(layer) = self.doc.find_layer_mut(active_id)
-            && let LayerKind::Raster(grid) = &mut layer.kind
-            && let Some(bounds) = self.selection.bounds()
-        {
-            let coords = tools_engine::tiles_in_radius(
-                Vec2::new(
-                    (bounds[0] + bounds[2]) as f32 * 0.5,
-                    (bounds[1] + bounds[3]) as f32 * 0.5,
-                ),
-                ((bounds[2] - bounds[0]).max(bounds[3] - bounds[1]) as f32) * 0.75 + 2.0,
-            );
-            let mut builder = HistoryBuilder::new("Delete Selection", active_id.0);
-            builder.snapshot_many(grid, &coords);
+        let Some(bounds) = self.selection.bounds() else {
+            return;
+        };
+        let coords = tools_engine::tiles_in_radius(
+            Vec2::new(
+                (bounds[0] + bounds[2]) as f32 * 0.5,
+                (bounds[1] + bounds[3]) as f32 * 0.5,
+            ),
+            ((bounds[2] - bounds[0]).max(bounds[3] - bounds[1]) as f32) * 0.75 + 2.0,
+        );
+        let mut tx = EditTransaction::new("Delete Selection", active_id);
+        let (entry, touched) = {
+            let Some(layer) = self.doc.find_layer_mut(active_id) else {
+                return;
+            };
+            let LayerKind::Raster(grid) = &mut layer.kind else {
+                return;
+            };
+            tx.snapshot(grid, &coords);
             let touched = self.selection.delete_selected(grid);
-            if !touched.is_empty() {
-                self.history.push(builder.finish(grid));
-                self.autosave_dirty = true;
-                self.recomposite_tiles(Some(&touched));
+            if touched.is_empty() {
+                return;
             }
+            (tx.builder.finish(grid), touched)
+        };
+        let mut target = recomposite_target!(self);
+        if commit_entry_on_target(&mut target, &mut self.history, Some(entry), &touched).mutated {
+            self.autosave_dirty = true;
         }
     }
 
@@ -2040,17 +2025,20 @@ impl Renderer {
             self.studio.status_message = Some("Select a visible raster layer to cut.".to_string());
             return;
         }
-        let LayerKind::Raster(grid) = &mut layer.kind else {
-            return;
-        };
-        if let Some((clip, entry, touched)) =
+        let outcome = {
+            let LayerKind::Raster(grid) = &mut layer.kind else {
+                return;
+            };
             cut_selected_pixels(grid, active_id.0, &self.selection)
-        {
+        };
+        if let Some((clip, entry, touched)) = outcome {
             let [x0, y0, x1, y1] = clip.bounds;
             self.clipboard = Some(clip);
-            self.history.push(entry);
-            self.autosave_dirty = true;
-            self.recomposite_tiles(Some(&touched));
+            let mut target = recomposite_target!(self);
+            if commit_entry_on_target(&mut target, &mut self.history, Some(entry), &touched).mutated
+            {
+                self.autosave_dirty = true;
+            }
             self.studio.status_message = Some(format!("Cut {}x{} region.", x1 - x0, y1 - y0));
         } else {
             self.studio.status_message = Some("Nothing in selection/layer to cut.".to_string());
@@ -2103,13 +2091,13 @@ impl Renderer {
         };
         self.transform_drag = None;
         self.transform_preview_dirty = false;
-        if let Some(layer) = self.doc.find_layer_mut(layer_id)
-            && let LayerKind::Raster(grid) = &mut layer.kind
-        {
-            let (entry, touched) = ft.commit(grid);
-            self.history.push(entry);
+        let Some((entry, touched)) = self.raster_grid_mut(layer_id).map(|grid| ft.commit(grid))
+        else {
+            return;
+        };
+        let mut target = recomposite_target!(self);
+        if commit_entry_on_target(&mut target, &mut self.history, Some(entry), &touched).mutated {
             self.autosave_dirty = true;
-            self.recomposite_tiles(Some(&touched));
         }
     }
 
@@ -2119,12 +2107,11 @@ impl Renderer {
             return;
         };
         self.transform_drag = None;
-        if let Some(layer) = self.doc.find_layer_mut(layer_id)
-            && let LayerKind::Raster(grid) = &mut layer.kind
-        {
-            let touched = ft.cancel(grid);
-            self.recomposite_tiles(Some(&touched));
-        }
+        let Some(touched) = self.raster_grid_mut(layer_id).map(|grid| ft.cancel(grid)) else {
+            return;
+        };
+        let mut target = recomposite_target!(self);
+        recomposite_touched_on_target(&mut target, &touched);
     }
 
     /// Scales the active brush or pixel-tool radius by `factor` (`[` / `]` shortcuts).
@@ -3408,17 +3395,7 @@ impl Renderer {
     }
 
     fn recomposite_tiles(&mut self, coords: Option<&[TileCoord]>) {
-        let mut target = RecompositeTarget {
-            device: &self.device,
-            queue: &self.queue,
-            paint_gpu: &mut self.paint_gpu,
-            doc: &mut self.doc,
-            timeline: &self.timeline,
-            active_anim_frame: self.active_anim_frame,
-            frame_docs: &mut self.frame_docs,
-            profiler: &mut self.profiler,
-            tex_3d_paint_dirty: &mut self.tex_3d_paint_dirty,
-        };
+        let mut target = recomposite_target!(self);
         recomposite_tiles_with_state(&mut target, coords);
     }
 
@@ -5137,11 +5114,148 @@ struct RecompositeTarget<'a> {
     tex_3d_paint_dirty: &'a mut bool,
 }
 
+struct DocumentGridResolver<'a>(&'a mut Document);
+
+impl GridResolver for DocumentGridResolver<'_> {
+    fn grid_mut(&mut self, layer_id: u64) -> Option<&mut TileGrid> {
+        let layer = self.0.find_layer_mut(LayerId(layer_id))?;
+        match &mut layer.kind {
+            LayerKind::Raster(grid) => Some(grid),
+            _ => None,
+        }
+    }
+}
+
+/// Single edit-transaction orchestrator owning pre-edit snapshots (`HistoryBuilder`),
+/// touched-tile tracking, and unified commit/cancel/recomposite side effects.
+struct EditTransaction {
+    layer_id: LayerId,
+    builder: HistoryBuilder,
+    touched_tiles: HashSet<TileCoord>,
+}
+
+impl EditTransaction {
+    fn new(label: impl Into<String>, layer_id: LayerId) -> Self {
+        Self {
+            layer_id,
+            builder: HistoryBuilder::new(label, layer_id.0),
+            touched_tiles: HashSet::new(),
+        }
+    }
+
+    fn snapshot(&mut self, grid: &TileGrid, coords: &[TileCoord]) {
+        self.builder.snapshot_many(grid, coords);
+    }
+
+    fn record_touched(&mut self, coords: &[TileCoord]) {
+        for &coord in coords {
+            self.touched_tiles.insert(coord);
+        }
+    }
+
+    fn cancel_on_target(self, target: &mut RecompositeTarget<'_>) {
+        let touched = {
+            let mut resolver = DocumentGridResolver(target.doc);
+            let Some(grid) = resolver.grid_mut(self.layer_id.0) else {
+                return;
+            };
+            self.builder.rollback(grid)
+        };
+        recomposite_touched_on_target(target, &touched);
+    }
+}
+
+#[derive(Default)]
+struct CommitSideEffects {
+    stroked: bool,
+    mutated: bool,
+}
+
 #[derive(Default)]
 struct ToolSessionCommitOutcome {
     picked_color: Option<paint_pigment::LinearRgba>,
     stroked: bool,
     mutated: bool,
+}
+
+fn recomposite_touched_on_target(target: &mut RecompositeTarget<'_>, touched: &[TileCoord]) {
+    if !touched.is_empty() {
+        recomposite_tiles_with_state(target, Some(touched));
+    }
+}
+
+fn commit_entry_on_target(
+    target: &mut RecompositeTarget<'_>,
+    history: &mut HistoryStack,
+    entry: Option<HistoryEntry>,
+    touched: &[TileCoord],
+) -> CommitSideEffects {
+    let mutated = entry.is_some() || !touched.is_empty();
+    if let Some(entry) = entry {
+        history.push(entry);
+    }
+    let stroked = !touched.is_empty();
+    recomposite_touched_on_target(target, touched);
+    CommitSideEffects { stroked, mutated }
+}
+
+fn apply_history_dispatch_on_target(
+    target: &mut RecompositeTarget<'_>,
+    history: &mut HistoryStack,
+    undo: bool,
+) -> bool {
+    let dispatch = {
+        let mut resolver = DocumentGridResolver(target.doc);
+        if undo {
+            history.undo_with(&mut resolver)
+        } else {
+            history.redo_with(&mut resolver)
+        }
+    };
+    let Some(dispatch) = dispatch else {
+        return false;
+    };
+    recomposite_touched_on_target(target, &dispatch.touched_tiles);
+    true
+}
+
+fn finish_brush_stroke_after_readback(
+    tx: EditTransaction,
+    grid: &TileGrid,
+    readback: Result<(), ReadbackError>,
+    history: &mut HistoryStack,
+) -> Result<CommitSideEffects, ReadbackError> {
+    readback?;
+    let touched = !tx.touched_tiles.is_empty();
+    let entry = tx.builder.finish(grid);
+    let has_entry = !entry.patches.is_empty();
+    history.push(entry);
+    Ok(CommitSideEffects {
+        stroked: true,
+        mutated: has_entry || touched,
+    })
+}
+
+fn commit_brush_stroke_on_target(
+    stroke: ActiveBrushStroke,
+    target: &mut RecompositeTarget<'_>,
+    history: &mut HistoryStack,
+) -> Result<CommitSideEffects, ReadbackError> {
+    let coords: Vec<TileCoord> = stroke.tx.touched_tiles.iter().copied().collect();
+    let Some(layer) = target.doc.find_layer_mut(stroke.tx.layer_id) else {
+        return Ok(CommitSideEffects::default());
+    };
+    let LayerKind::Raster(grid) = &mut layer.kind else {
+        return Ok(CommitSideEffects::default());
+    };
+    let readback = target.paint_gpu.readback_layer_tiles(
+        target.device,
+        target.queue,
+        stroke.tx.layer_id,
+        grid,
+        &coords,
+    );
+    finish_brush_stroke_after_readback(stroke.tx, grid, readback, history)
 }
 
 fn recomposite_tiles_with_state(target: &mut RecompositeTarget<'_>, coords: Option<&[TileCoord]>) {
@@ -5204,20 +5318,12 @@ fn commit_tool_session_and_recomposite(
         return ToolSessionCommitOutcome::default();
     };
     let commit = session.end(grid);
-    let mut outcome = ToolSessionCommitOutcome {
+    let side = commit_entry_on_target(target, history, commit.history_entry, &commit.touched_tiles);
+    ToolSessionCommitOutcome {
         picked_color: commit.picked_color,
-        stroked: false,
-        mutated: commit.history_entry.is_some(),
-    };
-    if let Some(entry) = commit.history_entry {
-        history.push(entry);
+        stroked: side.stroked,
+        mutated: side.mutated,
     }
-    if !commit.touched_tiles.is_empty() {
-        recomposite_tiles_with_state(target, Some(&commit.touched_tiles));
-        outcome.stroked = true;
-        outcome.mutated = true;
-    }
-    outcome
 }
 
 #[cfg(test)]
@@ -5707,6 +5813,106 @@ mod tests {
         assert!(
             composed_px[3] > 0.05,
             "onion ghost alpha must remain visible in composed output after tool commit, got {composed_px:?}"
+        );
+    }
+
+    #[test]
+    fn brush_commit_aborts_history_push_on_readback_error() {
+        let mut grid = TileGrid::new();
+        let coord = TileCoord { x: 0, y: 0 };
+        let mut tx = EditTransaction::new("Brush", LayerId(1));
+        tx.snapshot(&grid, &[coord]);
+        tx.record_touched(&[coord]);
+        grid.set_pixel(10, 10, [1.0, 0.2, 0.2, 1.0]);
+
+        let mut history = HistoryStack::default();
+        let err = finish_brush_stroke_after_readback(
+            tx,
+            &grid,
+            Err(ReadbackError::BufferMap("device lost".to_string())),
+            &mut history,
+        )
+        .err()
+        .expect("readback failure must return error");
+        assert!(matches!(err, ReadbackError::BufferMap(_)));
+        assert_eq!(history.undo_len(), 0);
+    }
+
+    #[test]
+    fn switch_tool_mid_session_commits_open_tool_session_and_dispatches_undo() {
+        let Some((_gpu_guard, device, queue)) = crate::paint_gpu::tests::create_headless_gpu()
+        else {
+            return;
+        };
+        let mut pipe = PaintGpuPipeline::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            256,
+            256,
+            256,
+            256,
+        );
+        let mut doc = Document::new(256, 256).unwrap();
+        let active_id = doc.active_layer;
+        let timeline = Timeline::new(1, 12.0).unwrap();
+        let mut frame_docs = BTreeMap::new();
+        let mut history = HistoryStack::default();
+        let mut profiler = FrameProfiler::default();
+        let mut tex_3d_paint_dirty = false;
+
+        let session = {
+            let layer = doc.find_layer_mut(active_id).unwrap();
+            let LayerKind::Raster(grid) = &mut layer.kind else {
+                panic!("expected raster layer");
+            };
+            ToolSession::begin(
+                ToolKind::BucketFill,
+                tools_engine::ToolParams::default(),
+                [256, 256],
+                [0.2, 0.8, 0.3, 1.0],
+                active_id.0,
+                Vec2::new(32.0, 32.0),
+                grid,
+            )
+        };
+
+        let mut target = RecompositeTarget {
+            device: &device,
+            queue: &queue,
+            paint_gpu: &mut pipe,
+            doc: &mut doc,
+            timeline: &timeline,
+            active_anim_frame: 0,
+            frame_docs: &mut frame_docs,
+            profiler: &mut profiler,
+            tex_3d_paint_dirty: &mut tex_3d_paint_dirty,
+        };
+        let outcome =
+            commit_tool_session_and_recomposite(active_id, session, &mut target, &mut history);
+        assert!(outcome.mutated);
+        assert_eq!(history.undo_len(), 1);
+        assert!(apply_history_dispatch_on_target(
+            &mut target,
+            &mut history,
+            true
+        ));
+        assert_eq!(history.undo_len(), 0);
+        assert_eq!(history.redo_len(), 1);
+        assert!(target.doc.active_raster_mut().unwrap().tiles().is_empty());
+        assert!(apply_history_dispatch_on_target(
+            &mut target,
+            &mut history,
+            false
+        ));
+        assert_eq!(history.undo_len(), 1);
+        assert!(
+            target
+                .doc
+                .active_raster_mut()
+                .unwrap()
+                .get_tile(TileCoord { x: 0, y: 0 })
+                .is_some()
         );
     }
 }

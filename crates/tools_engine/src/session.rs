@@ -293,8 +293,7 @@ mod tests {
         let (c, lx, ly) = TileGrid::canvas_to_tile(25, 20);
         assert!(grid.get_tile(c).unwrap().get_pixel(lx, ly).unwrap()[3] > 0.9);
 
-        let undone = history.pop_undo().unwrap();
-        HistoryStack::apply_entry(&mut grid, &undone, true);
+        history.undo_with(&mut grid).unwrap();
         assert!(grid.get_tile(c).is_none());
     }
 
@@ -356,9 +355,7 @@ mod tests {
         history.push(entry);
 
         // --- Undo: pre-fill pixels + medium restored exactly, new tile cleared. ---
-        let undone = history.pop_undo().unwrap();
-        let restored = HistoryStack::apply_entry(&mut grid, &undone, true);
-        history.push_redo(undone);
+        let restored = history.undo_with(&mut grid).unwrap().touched_tiles;
         assert!(restored.contains(&TileCoord { x: 1, y: 0 }));
         assert!(
             grid.get_tile(TileCoord { x: 1, y: 0 }).is_none(),
@@ -382,8 +379,7 @@ mod tests {
         );
 
         // --- Redo: filled pixels + medium restored exactly, new tile re-created. ---
-        let redone = history.pop_redo().unwrap();
-        HistoryStack::apply_entry(&mut grid, &redone, false);
+        history.redo_with(&mut grid).unwrap();
         assert_eq!(
             grid.get_tile(c0).unwrap().get_pixel(lx0, ly0).unwrap(),
             fill,
@@ -458,9 +454,7 @@ mod tests {
         history.push(entry);
 
         // --- Undo: new tile cleared, pre-existing pixels + medium restored exactly. ---
-        let undone = history.pop_undo().unwrap();
-        HistoryStack::apply_entry(&mut grid, &undone, true);
-        history.push_redo(undone);
+        history.undo_with(&mut grid).unwrap();
         assert!(grid.get_tile(TileCoord { x: 1, y: 0 }).is_none());
         assert_eq!(
             grid.get_tile(c0).unwrap().get_pixel(lx0, ly0).unwrap(),
@@ -480,8 +474,7 @@ mod tests {
         );
 
         // --- Redo: fill restored on both tiles. ---
-        let redone = history.pop_redo().unwrap();
-        HistoryStack::apply_entry(&mut grid, &redone, false);
+        history.redo_with(&mut grid).unwrap();
         let inside1 = grid.get_tile(c1).unwrap().get_pixel(lx1, ly1).unwrap();
         assert!(inside1[3] > 0.99 && (inside1[1] - 0.9).abs() < 1e-3);
         let inside0 = grid.get_tile(c0).unwrap().get_pixel(lx0, ly0).unwrap();

@@ -10,10 +10,8 @@
 //! whole session collapses into a single undo entry when finalized with
 //! [`ActiveTextSession::finish`].
 
-use std::collections::HashMap;
-
 use layer_psd::LayerId;
-use paint_core::{CanvasTile, TileCoord, TileGrid};
+use paint_core::{TileCoord, TileGrid};
 use tools_engine::{HistoryBuilder, TextAlign, TextBoxSpec, TextRasterizer};
 
 /// Live text editing session targeting one raster layer.
@@ -24,9 +22,6 @@ pub struct ActiveTextSession {
     spec: TextBoxSpec,
     caret: usize,
     builder: HistoryBuilder,
-    /// Pristine tile state for every tile this session touched
-    /// (`None` = the tile did not exist before the session).
-    originals: HashMap<TileCoord, Option<CanvasTile>>,
     caret_rect: [f32; 3],
     box_bbox: [f32; 4],
     has_pixels: bool,
@@ -56,7 +51,6 @@ impl ActiveTextSession {
             caret: 0,
             spec,
             builder,
-            originals: HashMap::new(),
             caret_rect,
             box_bbox: layout.box_bbox,
             has_pixels: false,
@@ -234,14 +228,12 @@ impl ActiveTextSession {
     /// changed (the set to re-composite on the GPU).
     pub fn refresh_preview(&mut self, grid: &mut TileGrid) -> Vec<TileCoord> {
         let layout = self.rasterizer.layout(&self.spec);
-        // First touch wins: the undo entry keeps the pre-session pixels even
+        // First touch wins: `HistoryBuilder` retains pre-session snapshots even
         // when later edits widen the affected area.
         for coord in layout.affected_tiles() {
-            self.originals
-                .entry(coord)
-                .or_insert_with(|| grid.get_tile(coord).cloned());
+            self.builder.snapshot_before(grid, coord);
         }
-        self.restore_tiles(grid);
+        self.builder.restore_before(grid);
         let caret = layout
             .caret_positions
             .get(
@@ -263,9 +255,7 @@ impl ActiveTextSession {
     /// Rewinds every tile this session touched to its pristine state and
     /// returns the affected tile coordinates (for GPU re-composite).
     pub fn restore_preview(&mut self, grid: &mut TileGrid) -> Vec<TileCoord> {
-        let coords: Vec<TileCoord> = self.originals.keys().copied().collect();
-        self.restore_tiles(grid);
-        coords
+        self.builder.restore_before(grid)
     }
 
     /// Finalizes the undo entry for this session. Returns `None` when nothing
@@ -277,19 +267,6 @@ impl ActiveTextSession {
             return None;
         }
         Some(self.builder.finish(grid))
-    }
-
-    fn restore_tiles(&mut self, grid: &mut TileGrid) {
-        for (coord, tile) in &self.originals {
-            match tile {
-                Some(tile) => {
-                    grid.insert_tile(*coord, tile.clone());
-                }
-                None => {
-                    grid.remove_tile(*coord);
-                }
-            }
-        }
     }
 
     fn set_caret(&mut self, next: usize) -> bool {

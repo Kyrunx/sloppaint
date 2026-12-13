@@ -53,6 +53,27 @@ impl HistoryBuilder {
         }
     }
 
+    /// Rewinds every tile captured so far back to its pre-edit snapshot in `grid`
+    /// and returns the modified [`TileCoord`]s.
+    pub fn restore_before(&self, grid: &mut TileGrid) -> Vec<TileCoord> {
+        let mut coords = Vec::with_capacity(self.before_tiles.len());
+        for (&coord, before) in &self.before_tiles {
+            match before {
+                Some(tile) => grid.insert_tile(coord, tile.clone()),
+                None => {
+                    grid.remove_tile(coord);
+                }
+            }
+            coords.push(coord);
+        }
+        coords
+    }
+
+    /// Aborts an in-progress edit, rewinding captured tiles without emitting a [`HistoryEntry`].
+    pub fn rollback(self, grid: &mut TileGrid) -> Vec<TileCoord> {
+        self.restore_before(grid)
+    }
+
     /// Finalizes the [`HistoryEntry`] by recording the post-edit tiles from `grid`.
     #[must_use]
     pub fn finish(self, grid: &TileGrid) -> HistoryEntry {
@@ -90,6 +111,24 @@ fn entry_bytes(entry: &HistoryEntry) -> usize {
         .iter()
         .map(|p| (usize::from(p.before.is_some()) + usize::from(p.after.is_some())) * tile_bytes)
         .sum()
+}
+
+/// Resolves mutable [`TileGrid`] storage for a target layer during history dispatch.
+pub trait GridResolver {
+    fn grid_mut(&mut self, layer_id: u64) -> Option<&mut TileGrid>;
+}
+
+impl GridResolver for TileGrid {
+    fn grid_mut(&mut self, _layer_id: u64) -> Option<&mut TileGrid> {
+        Some(self)
+    }
+}
+
+/// Outcome of dispatching an undo or redo step through [`HistoryStack`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryDispatch {
+    pub layer_id: u64,
+    pub touched_tiles: Vec<TileCoord>,
 }
 
 /// Bounded undo/redo stack of tile-level [`HistoryEntry`] diffs.
@@ -153,41 +192,38 @@ impl HistoryStack {
         self.undo_stack.push(entry);
     }
 
-    /// Pops the latest undo entry, applies `before` tiles onto `grid`, and returns
-    /// `(layer_id, affected_coords)`.
-    pub fn undo_on<F>(&mut self, mut get_grid: F) -> Option<(u64, Vec<TileCoord>)>
-    where
-        F: FnMut(u64) -> Option<&'static mut TileGrid>,
-    {
+    /// Undoes the latest entry using `resolver`, pushes it onto the redo stack,
+    /// and returns the target layer ID alongside modified [`TileCoord`]s.
+    pub fn undo_with(&mut self, resolver: &mut impl GridResolver) -> Option<HistoryDispatch> {
         let entry = self.undo_stack.pop()?;
-        let coords: Vec<TileCoord> = entry.patches.iter().map(|p| p.coord).collect();
-        if let Some(grid) = get_grid(entry.layer_id) {
-            apply_patches(grid, &entry.patches, true);
-        }
+        let touched_tiles = if let Some(grid) = resolver.grid_mut(entry.layer_id) {
+            Self::apply_entry(grid, &entry, true)
+        } else {
+            Vec::new()
+        };
         let layer_id = entry.layer_id;
         self.redo_stack.push(entry);
-        Some((layer_id, coords))
+        Some(HistoryDispatch {
+            layer_id,
+            touched_tiles,
+        })
     }
 
-    /// Applies the top undo entry directly to `grid` if `entry.layer_id == expected_layer_id`,
-    /// or pops & returns the entry for caller-managed multi-layer dispatch.
-    pub fn pop_undo(&mut self) -> Option<HistoryEntry> {
-        self.undo_stack.pop()
-    }
-
-    /// Pops the top redo entry for caller-managed multi-layer dispatch.
-    pub fn pop_redo(&mut self) -> Option<HistoryEntry> {
-        self.redo_stack.pop()
-    }
-
-    /// Moves an undone entry back onto the redo stack.
-    pub fn push_redo(&mut self, entry: HistoryEntry) {
-        self.redo_stack.push(entry);
-    }
-
-    /// Moves a redone entry back onto the undo stack without clearing redo.
-    pub fn push_undo_keep_redo(&mut self, entry: HistoryEntry) {
+    /// Redoes the latest undone entry using `resolver`, pushes it back onto the
+    /// undo stack (preserving remaining redo entries), and returns affected coords.
+    pub fn redo_with(&mut self, resolver: &mut impl GridResolver) -> Option<HistoryDispatch> {
+        let entry = self.redo_stack.pop()?;
+        let touched_tiles = if let Some(grid) = resolver.grid_mut(entry.layer_id) {
+            Self::apply_entry(grid, &entry, false)
+        } else {
+            Vec::new()
+        };
+        let layer_id = entry.layer_id;
         self.undo_stack.push(entry);
+        Some(HistoryDispatch {
+            layer_id,
+            touched_tiles,
+        })
     }
 
     /// Applies an entry's `before` (`undo = true`) or `after` (`undo = false`) tiles to `grid`
@@ -219,9 +255,7 @@ fn apply_patches(grid: &mut TileGrid, patches: &[TilePatch], use_before: bool) {
         };
         match src {
             Some(tile_copy) => {
-                let target = grid.get_or_create_tile(patch.coord);
-                target.pixels_mut().copy_from_slice(tile_copy.pixels());
-                target.medium_mut().copy_from_slice(tile_copy.medium());
+                grid.insert_tile(patch.coord, tile_copy.clone());
             }
             None => {
                 grid.remove_tile(patch.coord);
@@ -249,21 +283,95 @@ mod tests {
         stack.push(entry);
         assert_eq!(stack.undo_len(), 1);
 
-        let undone = stack.pop_undo().unwrap();
-        HistoryStack::apply_entry(&mut grid, &undone, true);
-        stack.push_redo(undone);
+        let undo_dispatch = stack.undo_with(&mut grid).unwrap();
+        assert_eq!(undo_dispatch.layer_id, 1);
+        assert_eq!(undo_dispatch.touched_tiles, vec![coord]);
+        assert!(grid.get_tile(coord).unwrap().is_dirty());
         assert_eq!(
             grid.get_tile(coord).unwrap().get_pixel(10, 10).unwrap(),
             [0.2, 0.4, 0.6, 1.0]
         );
 
-        let redone = stack.pop_redo().unwrap();
-        HistoryStack::apply_entry(&mut grid, &redone, false);
-        stack.push_undo_keep_redo(redone);
+        let redo_dispatch = stack.redo_with(&mut grid).unwrap();
+        assert_eq!(redo_dispatch.layer_id, 1);
+        assert_eq!(redo_dispatch.touched_tiles, vec![coord]);
+        assert!(grid.get_tile(coord).unwrap().is_dirty());
         assert_eq!(
             grid.get_tile(coord).unwrap().get_pixel(10, 10).unwrap(),
             [0.9, 0.1, 0.1, 1.0]
         );
+    }
+
+    #[test]
+    fn history_stack_dispatch_routes_by_layer_removes_new_tiles_and_handles_missing_layers() {
+        struct MapResolver(HashMap<u64, TileGrid>);
+        impl GridResolver for MapResolver {
+            fn grid_mut(&mut self, layer_id: u64) -> Option<&mut TileGrid> {
+                self.0.get_mut(&layer_id)
+            }
+        }
+
+        let mut resolver = MapResolver(HashMap::new());
+        resolver.0.insert(10, TileGrid::new());
+        resolver.0.insert(20, TileGrid::new());
+
+        let new_coord = TileCoord { x: 1, y: 0 };
+        let mut stack = HistoryStack::new(16);
+
+        // Layer 10 allocates a brand-new tile; layer 20 modifies an existing pixel.
+        let mut b1 = HistoryBuilder::new("Layer 10 New Tile", 10);
+        b1.snapshot_before(&resolver.0[&10], new_coord);
+        resolver
+            .0
+            .get_mut(&10)
+            .unwrap()
+            .set_pixel(260, 10, [1.0, 0.2, 0.3, 1.0]);
+        stack.push(b1.finish(&resolver.0[&10]));
+
+        resolver
+            .0
+            .get_mut(&20)
+            .unwrap()
+            .set_pixel(5, 5, [0.1, 0.1, 0.9, 1.0]);
+        let c0 = TileCoord { x: 0, y: 0 };
+        let mut b2 = HistoryBuilder::new("Layer 20 Edit", 20);
+        b2.snapshot_before(&resolver.0[&20], c0);
+        resolver
+            .0
+            .get_mut(&20)
+            .unwrap()
+            .set_pixel(5, 5, [0.9, 0.9, 0.1, 1.0]);
+        stack.push(b2.finish(&resolver.0[&20]));
+
+        // Undo layer 20, then undo layer 10 (removes newly allocated tile).
+        let d2 = stack.undo_with(&mut resolver).unwrap();
+        assert_eq!(d2.layer_id, 20);
+        assert_eq!(
+            resolver.0[&20]
+                .get_tile(c0)
+                .unwrap()
+                .get_pixel(5, 5)
+                .unwrap(),
+            [0.1, 0.1, 0.9, 1.0]
+        );
+
+        let d1 = stack.undo_with(&mut resolver).unwrap();
+        assert_eq!(d1.layer_id, 10);
+        assert!(resolver.0[&10].get_tile(new_coord).is_none());
+        assert!(stack.undo_with(&mut resolver).is_none());
+
+        // Redo layer 10 re-materializes the tile dirty.
+        let r1 = stack.redo_with(&mut resolver).unwrap();
+        assert_eq!(r1.layer_id, 10);
+        assert!(resolver.0[&10].get_tile(new_coord).unwrap().is_dirty());
+
+        // If layer 20 is deleted before redo, dispatch cleanly moves entry without touching missing layer.
+        resolver.0.remove(&20);
+        let r2 = stack.redo_with(&mut resolver).unwrap();
+        assert_eq!(r2.layer_id, 20);
+        assert!(r2.touched_tiles.is_empty());
+        assert_eq!(stack.undo_len(), 2);
+        assert_eq!(stack.redo_len(), 0);
     }
 
     #[test]

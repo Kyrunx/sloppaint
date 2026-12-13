@@ -9,7 +9,9 @@ pub mod text;
 pub mod tools;
 pub mod transform;
 
-pub use history::{HistoryBuilder, HistoryEntry, HistoryStack, TilePatch};
+pub use history::{
+    GridResolver, HistoryBuilder, HistoryDispatch, HistoryEntry, HistoryStack, TilePatch,
+};
 pub use selection::{SelectShape, SelectionMask, SelectionOp, SelectionOptions};
 pub use session::{ToolCommit, ToolSession};
 pub use text::{

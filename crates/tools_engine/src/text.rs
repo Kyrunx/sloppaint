@@ -1034,9 +1034,7 @@ mod tests {
         stack.push(entry);
 
         // --- Undo: exact pre-text pixels + medium, new tile removed. ---
-        let undone = stack.pop_undo().unwrap();
-        let restored = HistoryStack::apply_entry(&mut grid, &undone, true);
-        stack.push_redo(undone);
+        let restored = stack.undo_with(&mut grid).unwrap().touched_tiles;
         assert!(restored.contains(&TileCoord { x: 1, y: 0 }));
         assert!(
             grid.get_tile(TileCoord { x: 1, y: 0 }).is_none(),
@@ -1058,8 +1056,7 @@ mod tests {
         );
 
         // --- Redo: rasterized text re-applied. ---
-        let redone = stack.pop_redo().unwrap();
-        HistoryStack::apply_entry(&mut grid, &redone, false);
+        stack.redo_with(&mut grid).unwrap();
         assert!(grid.get_tile(TileCoord { x: 1, y: 0 }).is_some());
         let redone_pixel = grid.get_tile(c0).unwrap().get_pixel(lx0, ly0).unwrap();
         assert!(redone_pixel[3] > 0.9 && redone_pixel[0] > 0.9);

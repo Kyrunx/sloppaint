@@ -1133,8 +1133,7 @@ mod tests {
         let entry = session.end(&mut grid).history_entry.unwrap();
         let mut history = crate::HistoryStack::default();
         history.push(entry);
-        let undone = history.pop_undo().unwrap();
-        crate::HistoryStack::apply_entry(&mut grid, &undone, true);
+        history.undo_with(&mut grid).unwrap();
 
         let restored = grid
             .get_tile(mid_c)
