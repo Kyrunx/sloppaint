@@ -1000,16 +1000,6 @@ impl PaintGpuPipeline {
         }
     }
 
-    /// Uploads any dirty CPU tiles across all layers in `doc` to GPU buffers.
-    pub fn sync_document_tiles(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        doc: &mut Document,
-    ) {
-        self.sync_layers_slice(device, queue, &mut doc.layers, None);
-    }
-
     fn sync_layers_slice(
         &mut self,
         device: &wgpu::Device,
@@ -3403,7 +3393,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn all_five_wgsl_shaders_validate_cleanly() {
+    fn all_four_live_wgsl_shaders_validate_cleanly() {
         let Some((_gpu_guard, device, _queue)) = create_headless_gpu() else {
             eprintln!(
                 "[WARN] No headless GPU adapter found; skipping device shader validation (set SLOPPAINT_REQUIRE_GPU=1 to require GPU)."
@@ -3418,10 +3408,6 @@ pub(crate) mod tests {
             ("paint_dab.wgsl", PAINT_DAB_SHADER),
             ("canvas_compose.wgsl", CANVAS_COMPOSE_SHADER),
             ("layer_composite.wgsl", LAYER_COMPOSITE_SHADER),
-            (
-                "checkerboard.wgsl",
-                include_str!("../shaders/checkerboard.wgsl"),
-            ),
             (
                 "reference_3d.wgsl",
                 include_str!("../shaders/reference_3d.wgsl"),

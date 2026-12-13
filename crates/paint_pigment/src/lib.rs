@@ -88,7 +88,7 @@ fn linear_to_srgb_u8(c: f32) -> u8 {
         .min(255.0) as u8
 }
 
-/// Color interpolation space used by [`ColorMixer::mix`].
+/// Color interpolation space used by [`DefaultColorMixer::mix`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MixMode {
     /// Perceptually uniform Oklab interpolation (Bjorn Ottosson).
@@ -98,34 +98,26 @@ pub enum MixMode {
     Pigment,
 }
 
-/// Contract for color mixing operations.
-///
-/// Implementations must be total: any finite `t` (even out of range) must
-/// produce a finite [`LinearRgba`].
-pub trait ColorMixer {
-    /// Mixes `a` into `b` with weight `t`, clamped to `[0.0, 1.0]`.
-    ///
-    /// `t = 0.0` returns `a`, `t = 1.0` returns `b`.
-    fn mix(&self, a: LinearRgba, b: LinearRgba, t: f32, mode: MixMode) -> LinearRgba;
-
-    /// Convenience wrapper mixing at `t = 0.5`.
-    fn midpoint(&self, a: LinearRgba, b: LinearRgba, mode: MixMode) -> LinearRgba {
-        self.mix(a, b, 0.5, mode)
-    }
-}
-
-/// Default mixer: Oklab for [`MixMode::Oklab`]; the Kubelka-Munk spectral
+/// Color mixer: Oklab for [`MixMode::Oklab`]; the Kubelka-Munk spectral
 /// solver for [`MixMode::Pigment`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DefaultColorMixer;
 
-impl ColorMixer for DefaultColorMixer {
-    fn mix(&self, a: LinearRgba, b: LinearRgba, t: f32, mode: MixMode) -> LinearRgba {
+impl DefaultColorMixer {
+    /// Mixes `a` into `b` with weight `t`, clamped to `[0.0, 1.0]`.
+    #[must_use]
+    pub fn mix(&self, a: LinearRgba, b: LinearRgba, t: f32, mode: MixMode) -> LinearRgba {
         let t = t.clamp(0.0, 1.0);
         match mode {
             MixMode::Oklab => mix_oklab(a, b, t),
             MixMode::Pigment => crate::kubelka_munk::mix_pigment(a, b, t),
         }
+    }
+
+    /// Convenience wrapper mixing at `t = 0.5`.
+    #[must_use]
+    pub fn midpoint(&self, a: LinearRgba, b: LinearRgba, mode: MixMode) -> LinearRgba {
+        self.mix(a, b, 0.5, mode)
     }
 }
 

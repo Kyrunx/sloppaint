@@ -24,14 +24,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use winit::application::ApplicationHandler;
-use winit::event::{
-    ElementState, Force, Ime, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
-};
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
-use crate::mobile_stubs::{GestureOutput, TouchGestureRecognizer, normalize_touch_force};
+use crate::mobile_stubs::{GestureOutput, TouchGestureRecognizer};
 use crate::renderer::Renderer;
 use crate::studio_state::ImeTracker;
 
@@ -832,12 +830,6 @@ fn should_swallow_for_ui(
     !active_canvas_drag
         && !is_redraw_or_resize
         && (egui_consumed || (is_pointer_press_or_wheel && over_ui_area))
-}
-
-/// Normalizes a `winit::event::Force` reading into `[0.05, 1.0]`.
-#[must_use]
-pub fn force_to_pressure(force: Force) -> f32 {
-    normalize_touch_force(force)
 }
 
 fn is_never_swallowed_window_event(event: &WindowEvent) -> bool {

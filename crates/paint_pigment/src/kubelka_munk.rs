@@ -21,42 +21,16 @@ const R_MIN: f32 = 0.001;
 /// Maximum physically valid reflectance (avoids R = 1 singularities).
 const R_MAX: f32 = 0.999;
 
-/// Spectral absorption (`K`) and scattering (`S`) coefficients per band.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SpectralPigment {
-    /// Absorption coefficient per band.
-    pub k: [f32; SPECTRAL_BANDS],
-    /// Scattering coefficient per band.
-    pub s: [f32; SPECTRAL_BANDS],
-}
-
-impl SpectralPigment {
-    /// Builds a pigment from per-band K/S ratios (S normalized to 1.0).
-    #[must_use]
-    pub fn from_ks_ratios(ks: [f32; SPECTRAL_BANDS]) -> Self {
-        Self {
-            k: ks,
-            s: [1.0; SPECTRAL_BANDS],
-        }
-    }
-
-    /// Per-band K/S ratios.
-    #[must_use]
-    pub fn ks_ratios(&self) -> [f32; SPECTRAL_BANDS] {
-        core::array::from_fn(|i| self.k[i] / self.s[i].max(f32::EPSILON))
-    }
-}
-
 /// Reflectance -> K/S ratio: `(1 - R)^2 / (2 R)`.
 #[must_use]
-pub fn reflectance_to_ks(r: f32) -> f32 {
+pub(crate) fn reflectance_to_ks(r: f32) -> f32 {
     let r = r.clamp(R_MIN, R_MAX);
     (1.0 - r) * (1.0 - r) / (2.0 * r)
 }
 
 /// K/S ratio -> reflectance: `1 + K/S - sqrt((K/S)^2 + 2 K/S)`.
 #[must_use]
-pub fn ks_to_reflectance(ks: f32) -> f32 {
+pub(crate) fn ks_to_reflectance(ks: f32) -> f32 {
     let ks = ks.max(0.0);
     1.0 + ks - (ks * ks + 2.0 * ks).sqrt()
 }
@@ -65,7 +39,7 @@ pub fn ks_to_reflectance(ks: f32) -> f32 {
 ///
 /// `(K/S)_mix = (1 - t) (K/S)_A + t (K/S)_B`.
 #[must_use]
-pub fn km_mix_ks(
+pub(crate) fn km_mix_ks(
     a: [f32; SPECTRAL_BANDS],
     b: [f32; SPECTRAL_BANDS],
     t: f32,
@@ -79,7 +53,7 @@ pub fn km_mix_ks(
 /// Converts both to K/S, mixes additively, converts back to reflectance
 /// and clamps to `[R_MIN, R_MAX]`.
 #[must_use]
-pub fn km_mix_reflectance(
+pub(crate) fn km_mix_reflectance(
     a: [f32; SPECTRAL_BANDS],
     b: [f32; SPECTRAL_BANDS],
     t: f32,
@@ -261,8 +235,9 @@ pub fn rgb_to_reflectance(color: LinearRgba) -> [f32; SPECTRAL_BANDS] {
 }
 
 /// Full RGB -> spectrum -> RGB round trip (fit plus integration).
+#[cfg(test)]
 #[must_use]
-pub fn rgb_round_trip(color: LinearRgba) -> LinearRgba {
+fn rgb_round_trip(color: LinearRgba) -> LinearRgba {
     let spectrum = rgb_to_reflectance(color);
     let rgb = spectrum_to_rgb(spectrum);
     LinearRgba {

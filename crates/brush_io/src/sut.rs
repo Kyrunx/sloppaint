@@ -12,7 +12,7 @@ use crate::preset::{
     BrushDynamics, BrushIoError, BrushPack, BrushSourceFormat, ImportedBrush, TipBitmap,
 };
 
-const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+use crate::SQLITE_MAGIC;
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
 /// Parses a Clip Studio Paint `.sut` SQLite 3 archive from raw bytes.
@@ -665,7 +665,9 @@ fn read_varint(buf: &[u8], start: usize) -> Result<(i64, usize), BrushIoError> {
             return Ok((val as i64, i + 1));
         }
     }
-    unreachable!()
+    Err(BrushIoError::InvalidSqlite(
+        "SQLite varint exceeded 9-byte limit".to_string(),
+    ))
 }
 
 fn decode_record(payload: &[u8]) -> Result<Vec<SqliteValue>, BrushIoError> {

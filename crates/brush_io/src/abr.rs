@@ -730,7 +730,9 @@ fn decode_abr_bitmap(
         }
         8 => TipBitmap::from_u8_grayscale(width, height, &raw, false),
         16 => TipBitmap::from_u16_be_grayscale(width, height, &raw, false),
-        _ => unreachable!(),
+        other => Err(BrushIoError::MalformedAbr(format!(
+            "unsupported ABR bitmap depth {other}"
+        ))),
     }
 }
 

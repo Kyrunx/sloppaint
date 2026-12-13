@@ -356,10 +356,6 @@ impl TipBitmap {
     }
 }
 
-/// Spec-style alias for [`TipBitmap`]: a normalized single-channel raster
-/// coverage mask (`0.0..=1.0`) used for runtime custom brush tips and grain.
-pub type RasterMask = TipBitmap;
-
 /// Complete cross-app brush dynamics, shape, taper, scatter, color jitter, and paper grain
 /// matching Photoshop (`.abr`), Clip Studio Paint (`.sut`), and Procreate (`.brush`).
 #[derive(Debug, Clone, PartialEq)]
@@ -497,20 +493,16 @@ pub struct ImportedBrush {
 impl ImportedBrush {
     /// Replaces the custom brush tip mask; `None` restores the procedural
     /// round/oval dab falloff.
-    pub fn set_custom_tip(&mut self, mask: Option<RasterMask>) {
+    pub fn set_custom_tip(&mut self, mask: Option<TipBitmap>) {
         self.tip = mask;
     }
 
     /// Replaces the custom paper/grain texture mask; `None` restores the
     /// procedural cold-press paper grain.
-    pub fn set_custom_grain(&mut self, mask: Option<RasterMask>) {
+    pub fn set_custom_grain(&mut self, mask: Option<TipBitmap>) {
         self.texture = mask;
     }
 }
-
-/// Spec-style alias for [`ImportedBrush`]: the unified cross-format brush
-/// preset (engine params + dynamics + optional custom tip/grain masks).
-pub type UnifiedBrushPreset = ImportedBrush;
 
 /// Collection of imported brush presets decoded from one brush file.
 #[derive(Debug, Clone, PartialEq)]
@@ -630,8 +622,5 @@ mod tests {
         preset.set_custom_tip(None);
         preset.set_custom_grain(None);
         assert!(preset.tip.is_none() && preset.texture.is_none());
-        // The spec-style alias resolves to the same type.
-        let _alias: RasterMask = tip;
-        let _alias2: UnifiedBrushPreset = preset;
     }
 }

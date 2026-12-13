@@ -14,7 +14,9 @@
 //!   with arc-length even dab spacing and tile dispatch.
 
 pub mod background;
+pub mod brush;
 pub mod stroke;
+pub mod surface;
 pub mod wet_paint;
 
 pub use background::CanvasBackground;

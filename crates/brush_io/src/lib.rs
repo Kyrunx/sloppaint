@@ -12,8 +12,7 @@ use std::path::Path;
 
 pub use abr::import_abr_bytes;
 pub use preset::{
-    BrushDynamics, BrushIoError, BrushPack, BrushSourceFormat, ImportedBrush, RasterMask,
-    TipBitmap, UnifiedBrushPreset,
+    BrushDynamics, BrushIoError, BrushPack, BrushSourceFormat, ImportedBrush, TipBitmap,
 };
 pub use procreate::{import_procreate_bytes, import_procreate_dir};
 pub use store::{
@@ -21,7 +20,7 @@ pub use store::{
 };
 pub use sut::import_sut_bytes;
 
-const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+pub(crate) const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const ZIP_MAGIC: &[u8; 4] = b"PK\x03\x04";
 
 /// Imports a brush pack from raw file bytes, auto-detecting `.sut`, `.brush`/`.brushset`, and `.abr`.

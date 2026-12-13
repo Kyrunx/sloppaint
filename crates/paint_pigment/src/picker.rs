@@ -4,7 +4,7 @@
 //! mixed color at `t`, plus an evenly spaced strip of intermediate swatches
 //! for UI rendering (e.g. a gradient ribbon between two palette slots).
 
-use crate::{ColorMixer, DefaultColorMixer, LinearRgba, MixMode};
+use crate::{DefaultColorMixer, LinearRgba, MixMode};
 
 /// Interactive two-swatch color picker with a pigment-accurate bridge.
 #[derive(Debug, Clone)]

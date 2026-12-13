@@ -5,7 +5,7 @@ use std::collections::{HashSet, VecDeque};
 
 use glam::Vec2;
 use paint_core::{TILE_SIZE, TileCoord, TileGrid};
-use paint_pigment::{ColorMixer, DefaultColorMixer, LinearRgba, MixMode};
+use paint_pigment::{DefaultColorMixer, LinearRgba, MixMode};
 
 /// Available interactive canvas tools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

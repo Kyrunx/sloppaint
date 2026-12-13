@@ -308,9 +308,20 @@ impl Timeline {
         if !fps.is_finite() || fps <= 0.0 {
             return Err(AnimError::InvalidConfig("fps must be finite and > 0"));
         }
-        Ok(Self {
-            fps,
-            total_frames,
+        Ok(Self::new_clamped(total_frames, fps))
+    }
+
+    /// Creates a timeline clamping `total_frames >= 1` and non-positive/non-finite `fps` to `12.0`.
+    #[must_use]
+    pub fn new_clamped(total_frames: u32, fps: f32) -> Self {
+        let clean_fps = if fps.is_finite() && fps > 0.0 {
+            fps
+        } else {
+            12.0
+        };
+        Self {
+            fps: clean_fps,
+            total_frames: total_frames.max(1),
             tracks: vec![AnimTrack::new(1, "Track 1")],
             tags: Vec::new(),
             cues: Vec::new(),
@@ -318,7 +329,13 @@ impl Timeline {
             onion_skin: OnionSkinConfig::default(),
             next_track_id: 2,
             next_cel_id: 1,
-        })
+        }
+    }
+
+    /// Creates an infallible 1-frame `12 fps` timeline for single-frame/fallback contexts.
+    #[must_use]
+    pub fn first_frame() -> Self {
+        Self::new_clamped(1, 12.0)
     }
 
     /// Creates a new track and returns its ID.

@@ -197,16 +197,24 @@ impl Document {
         if width == 0 || height == 0 {
             return Err(LayerError::InvalidDimensions { width, height });
         }
+        Ok(Self::new_clamped(width, height))
+    }
+
+    /// Creates a new document with a single empty `"Layer 1"` raster layer,
+    /// clamping zero dimensions to at least `1x1` so callers in infallible contexts
+    /// need no fallback unwrap.
+    #[must_use]
+    pub fn new_clamped(width: u32, height: u32) -> Self {
         let first = Layer::new_raster(LayerId(1), "Layer 1");
-        Ok(Self {
-            width,
-            height,
+        Self {
+            width: width.max(1),
+            height: height.max(1),
             layers: vec![first],
             active_layer: LayerId(1),
             value_check_overlay: false,
             background: CanvasBackground::default(),
             next_id: 2,
-        })
+        }
     }
 
     /// Returns the internal monotonic next layer ID counter (used by project serializers).

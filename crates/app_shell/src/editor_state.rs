@@ -637,10 +637,8 @@ impl EditorState {
     pub fn new_in_memory(viewport: [u32; 2]) -> Self {
         let studio = StudioState::default();
         let [doc_w, doc_h] = studio.readback().document_size();
-        let doc = Document::new(doc_w, doc_h)
-            .unwrap_or_else(|_| Document::new(1, 1).unwrap_or_else(|_| unreachable!()));
-        let mut timeline = Timeline::new(4, 12.0)
-            .unwrap_or_else(|_| Timeline::new(1, 12.0).unwrap_or_else(|_| unreachable!()));
+        let doc = Document::new_clamped(doc_w, doc_h);
+        let mut timeline = Timeline::new_clamped(4, 12.0);
         let track_id = timeline.tracks[0].id;
         let _ = timeline.add_cel(track_id, 0, 1, Some(doc.active_layer));
         let camera = Camera2D::fit_document(viewport[0], viewport[1], doc_w, doc_h);
@@ -735,10 +733,8 @@ impl EditorState {
             .set_autosave_path(default_autosave_slop_path().display().to_string());
         let [doc_w, doc_h] = self.studio.readback().document_size();
         if [self.doc.width, self.doc.height] != [doc_w, doc_h] {
-            let doc = Document::new(doc_w, doc_h)
-                .unwrap_or_else(|_| Document::new(1, 1).unwrap_or_else(|_| unreachable!()));
-            let mut timeline = Timeline::new(4, 12.0)
-                .unwrap_or_else(|_| Timeline::new(1, 12.0).unwrap_or_else(|_| unreachable!()));
+            let doc = Document::new_clamped(doc_w, doc_h);
+            let mut timeline = Timeline::new_clamped(4, 12.0);
             let track_id = timeline.tracks[0].id;
             let _ = timeline.add_cel(track_id, 0, 1, Some(doc.active_layer));
             self.doc = doc;
@@ -3189,8 +3185,7 @@ impl EditorState {
 
     fn new_empty_frame_doc(&self) -> Document {
         let [w, h] = self.studio.readback().document_size();
-        let mut doc = Document::new(w.max(1), h.max(1))
-            .unwrap_or_else(|_| Document::new(1, 1).unwrap_or_else(|_| unreachable!()));
+        let mut doc = Document::new_clamped(w, h);
         // The active document's background is the source of truth for the whole
         // animation; newly created frames inherit it instead of resetting to the
         // default checkerboard.
@@ -4127,10 +4122,8 @@ impl EditorState {
     fn reset_new_canvas(&mut self, w: u32, h: u32, ctx: &mut EditorGpuCtx<'_>) {
         let cw = w.max(64);
         let ch = h.max(64);
-        let doc = Document::new(cw, ch)
-            .unwrap_or_else(|_| Document::new(1, 1).unwrap_or_else(|_| unreachable!()));
-        let mut timeline = Timeline::new(4, 12.0)
-            .unwrap_or_else(|_| Timeline::new(1, 12.0).unwrap_or_else(|_| unreachable!()));
+        let doc = Document::new_clamped(cw, ch);
+        let mut timeline = Timeline::new_clamped(4, 12.0);
         let track_id = timeline.tracks[0].id;
         let _ = timeline.add_cel(track_id, 0, 1, Some(doc.active_layer));
 
@@ -4150,10 +4143,10 @@ impl EditorState {
             .playback
             .current_frame
             .min(project.timeline.total_frames.saturating_sub(1));
-        let active_doc = project.frame_docs.remove(&target_frame).unwrap_or_else(|| {
-            Document::new(project.width.max(1), project.height.max(1))
-                .unwrap_or_else(|_| Document::new(1, 1).unwrap_or_else(|_| unreachable!()))
-        });
+        let active_doc = project
+            .frame_docs
+            .remove(&target_frame)
+            .unwrap_or_else(|| Document::new_clamped(project.width, project.height));
         project.timeline.playback.current_frame = target_frame;
         self.studio.export_excluded = project.export_excluded;
         self.studio.studio_mode = StudioMode::Canvas2D;
@@ -4369,8 +4362,7 @@ impl EditorState {
                 }
                 self.mesh_3d = proj.mesh;
                 self.model_3d_source = proj.model_source;
-                let timeline = Timeline::new(1, 12.0)
-                    .unwrap_or_else(|_| Timeline::new(1, 12.0).unwrap_or_else(|_| unreachable!()));
+                let timeline = Timeline::first_frame();
                 self.install_document_state(
                     proj.document,
                     timeline,
@@ -4691,8 +4683,7 @@ impl EditorState {
                 self.studio
                     .readback_mut()
                     .set_psd_path(path.display().to_string());
-                let mut timeline = Timeline::new(4, 12.0)
-                    .unwrap_or_else(|_| Timeline::new(1, 12.0).unwrap_or_else(|_| unreachable!()));
+                let mut timeline = Timeline::new_clamped(4, 12.0);
                 let track_id = timeline.tracks[0].id;
                 let _ = timeline.add_cel(track_id, 0, 1, Some(loaded.active_layer));
                 self.install_document_state(

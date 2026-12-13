@@ -10,7 +10,7 @@ use anim_timeline::SpriteSheetConfig;
 use brush_io::{BrushDynamics, BrushSourceFormat, ImportedBrush, TipBitmap};
 use layer_psd::{BlendMode, LayerId, ValueCorrection};
 use paint_core::wet_paint::BrushPresetParams;
-use paint_pigment::{BetweenColorPicker, ColorMixer, DefaultColorMixer, LinearRgba};
+use paint_pigment::{BetweenColorPicker, DefaultColorMixer, LinearRgba};
 use rulers_3d::{Camera3D, GuideKind, PerspectiveRuler};
 use std::collections::HashSet;
 use std::path::PathBuf;

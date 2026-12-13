@@ -413,6 +413,7 @@ pub fn stylus_from_winit_force(force: Option<Force>, azimuth_rad: f32) -> Stylus
 
 /// Converts Android `AMotionEvent` axis readings (`PRESSURE`, `ORIENTATION` radians, `TILT` radians
 /// away from vertical) into [`StylusReading`] for `paint_core::StylusPoint`.
+#[cfg(test)]
 #[must_use]
 pub fn stylus_from_android_motion(
     pressure: f32,
@@ -435,6 +436,7 @@ pub fn stylus_from_android_motion(
 
 /// Converts iOS Apple Pencil `UITouch` values (`force`, `maximumPossibleForce`,
 /// `azimuthAngle`, `altitudeAngle`) into [`StylusReading`].
+#[cfg(test)]
 #[must_use]
 pub fn stylus_from_ios_touch(
     force: f32,
@@ -583,8 +585,6 @@ struct TrackedTouch {
     start_pos: [f32; 2],
     curr_pos: [f32; 2],
     prev_pos: [f32; 2],
-    /// Touchdown timestamp (ms) of this individual finger.
-    start_ms: u64,
 }
 
 /// A second/third finger landing within this many ms of finger #1 — and before
@@ -640,12 +640,6 @@ impl TouchGestureRecognizer {
     #[must_use]
     pub fn is_dragging(&self) -> bool {
         self.painting || self.multi_touch_active
-    }
-
-    /// Touchdown timestamp (ms) of the still-tracked finger `id`, if any.
-    #[must_use]
-    pub fn touch_start_ms(&self, id: u64) -> Option<u64> {
-        self.touches.get(&id).map(|t| t.start_ms)
     }
 
     /// Returns `true` if `touch` originates from a stylus/pen rather than a finger/palm.
@@ -712,7 +706,6 @@ impl TouchGestureRecognizer {
                             start_pos: pos,
                             curr_pos: pos,
                             prev_pos: pos,
-                            start_ms: now_ms,
                         },
                     );
 
@@ -733,7 +726,6 @@ impl TouchGestureRecognizer {
                         start_pos: pos,
                         curr_pos: pos,
                         prev_pos: pos,
-                        start_ms: now_ms,
                     });
                     self.peak_fingers = self.peak_fingers.max(self.touches.len());
                     let was_painting = self.painting;
@@ -867,20 +859,6 @@ pub fn android_main(android_app: winit::platform::android::activity::AndroidApp)
     }
 }
 
-/// Android runner callable from Rust wrappers on Android, returning
-/// [`AppError::MobileUnsupported`] on non-Android host platforms.
-pub fn run_android() -> Result<(), AppError> {
-    #[cfg(not(target_os = "android"))]
-    {
-        log::warn!("run_android called on non-Android platform");
-        Err(AppError::MobileUnsupported)
-    }
-    #[cfg(target_os = "android")]
-    {
-        Err(AppError::MobileUnsupported)
-    }
-}
-
 /// iOS entry point running the `winit` event loop on `UIApplication`.
 pub fn run_ios() -> Result<(), AppError> {
     #[cfg(target_os = "ios")]
@@ -932,7 +910,6 @@ mod tests {
 
     #[test]
     fn host_stubs_return_typed_error_on_linux() {
-        assert!(matches!(run_android(), Err(AppError::MobileUnsupported)));
         assert!(matches!(run_ios(), Err(AppError::MobileUnsupported)));
     }
 
@@ -1098,14 +1075,11 @@ mod tests {
             rec.on_touch(&mk_touch(2, TouchPhase::Started, 140.0, 100.0, None), 40),
             GestureOutput::CancelStrokeForGesture
         );
-        // Finger #3 joins; per-finger start timestamps are tracked.
+        // Finger #3 joins cleanly.
         assert_eq!(
             rec.on_touch(&mk_touch(3, TouchPhase::Started, 180.0, 100.0, None), 60),
             GestureOutput::None
         );
-        assert_eq!(rec.touch_start_ms(1), Some(10));
-        assert_eq!(rec.touch_start_ms(2), Some(40));
-        assert_eq!(rec.touch_start_ms(3), Some(60));
 
         // All three lift within 200 ms of touchdown with negligible movement.
         let _ = rec.on_touch(&mk_touch(1, TouchPhase::Ended, 100.0, 100.0, None), 150);
