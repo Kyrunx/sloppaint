@@ -54,8 +54,6 @@ pub fn dialog_kind_to_android_id(kind: DialogKind) -> i32 {
         DialogKind::SaveGif => 16,
         DialogKind::Save3dRenderPng => 17,
         DialogKind::OpenCanvasBgTexture => 20,
-        // 21 = font picker; the Android activity falls back to "no filter" for
-        // unknown ids (desktop-first feature).
         DialogKind::OpenFontFile => 21,
     }
 }
@@ -1335,6 +1333,18 @@ mod tests {
         }
         assert_eq!(android_id_to_dialog_kind(-1), None);
         assert_eq!(android_id_to_dialog_kind(99), None);
+
+        let java_src =
+            include_str!("../../../android/src/com/sloppaint/app/SlopPaintActivity.java");
+        assert!(java_src.contains("KIND_OPEN_FONT_FILE = 21;"));
+        assert!(java_src.contains("MAX_DIALOG_KIND = KIND_OPEN_FONT_FILE;"));
+        assert!(java_src.contains("requestCode > REQUEST_BASE + MAX_DIALOG_KIND"));
+        assert!(
+            java_src.contains("case KIND_OPEN_FONT_FILE:\n                return name + \".ttf\";")
+        );
+        assert!(
+            java_src.contains("case KIND_OPEN_FONT_FILE:\n                return \"font.ttf\";")
+        );
     }
 
     #[test]

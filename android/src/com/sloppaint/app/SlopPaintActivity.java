@@ -29,6 +29,8 @@ public class SlopPaintActivity extends NativeActivity {
     private static final int KIND_OPEN_BRUSH_TIP_IMAGE = 18;
     private static final int KIND_OPEN_BRUSH_GRAIN_IMAGE = 19;
     private static final int KIND_OPEN_CANVAS_BG_TEXTURE = 20;
+    private static final int KIND_OPEN_FONT_FILE = 21;
+    private static final int MAX_DIALOG_KIND = KIND_OPEN_FONT_FILE;
     private static final int KIND_PICK_BRUSH_DIR = 1;
     private static final int KIND_OPEN_PSD = 2;
     private static final int KIND_SAVE_PSD = 3;
@@ -168,10 +170,10 @@ public class SlopPaintActivity extends NativeActivity {
             }
             case KIND_OPEN_MODEL_3D:
             case KIND_NEW_3DSLOP_MODEL:
-            case KIND_OPEN_3DSLOP: {
-                // .obj/.fbx/.3dslop have no registered MIME type on Android, so
-                // SAF can only offer all files; the staged name keeps the right
-                // extension via ensureDefaultExtension for the native loader.
+            case KIND_OPEN_3DSLOP:
+            case KIND_OPEN_FONT_FILE: {
+                // .obj/.fbx/.3dslop and font files (.ttf/.otf/.ttc) lack uniform MIME types on Android,
+                // so SAF offers all files and ensureDefaultExtension preserves/adds a safe suffix.
                 Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
                 i.addCategory(Intent.CATEGORY_OPENABLE);
                 i.setType("*/*");
@@ -191,7 +193,7 @@ public class SlopPaintActivity extends NativeActivity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode < REQUEST_BASE || requestCode > REQUEST_BASE + KIND_OPEN_CANVAS_BG_TEXTURE) {
+        if (requestCode < REQUEST_BASE || requestCode > REQUEST_BASE + MAX_DIALOG_KIND) {
             return;
         }
         final int kindId = requestCode - REQUEST_BASE;
@@ -509,6 +511,8 @@ public class SlopPaintActivity extends NativeActivity {
             case KIND_OPEN_MODEL_3D:
             case KIND_NEW_3DSLOP_MODEL:
                 return name + ".obj";
+            case KIND_OPEN_FONT_FILE:
+                return name + ".ttf";
             default:
                 return name;
         }
@@ -548,6 +552,8 @@ public class SlopPaintActivity extends NativeActivity {
                 return "grain.png";
             case KIND_OPEN_CANVAS_BG_TEXTURE:
                 return "bg_texture.png";
+            case KIND_OPEN_FONT_FILE:
+                return "font.ttf";
             default:
                 return "file";
         }
