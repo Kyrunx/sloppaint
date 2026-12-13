@@ -6,6 +6,7 @@
 //! [`mobile_stubs::run_ios`] (iOS).
 
 pub mod app_icon;
+pub(crate) mod gpu_shell;
 pub mod mobile_stubs;
 pub mod native_dialog;
 pub mod paint_gpu;

@@ -35,12 +35,12 @@ use tools_engine::{
 use winit::window::Window;
 
 use crate::AppError;
+use crate::gpu_shell::GpuShell;
 use crate::native_dialog::{DialogKind, PendingDialog};
 use crate::paint_gpu::{
     Camera2D, CanvasBgParams, DabRenderOptions, PaintGpuPipeline, ReadbackError,
 };
 use crate::profiling::FrameProfiler;
-use crate::ref_3d_gpu::Ref3dGpuPipeline;
 use crate::text_session::ActiveTextSession;
 use crate::ui::{
     CanvasOverlay, ColorPalette, MAX_PALETTE_COLORS, ReferenceImageData, StudioMode, StudioState,
@@ -255,7 +255,6 @@ fn can_draw_at_canvas_pos(doc_size: [u32; 2], canvas_pos: Vec2, tool: ToolKind) 
     canvas_pos.x >= 0.0 && canvas_pos.y >= 0.0 && canvas_pos.x < w && canvas_pos.y < h
 }
 
-/// Clamps surface dimensions to at least 1x1 (wgpu forbids zero-sized swap chains).
 struct DecodedImageRgba {
     width: u32,
     height: u32,
@@ -328,31 +327,6 @@ fn decode_image_file_rgba(
         linear,
         srgb,
     })
-}
-
-fn clamp_size(width: u32, height: u32) -> (u32, u32) {
-    (width.max(1), height.max(1))
-}
-
-/// Picks a gamma-space surface format preferred by `egui-wgpu`, falling back
-/// to sRGB or the first supported format.
-fn choose_format(
-    surface: &wgpu::Surface<'_>,
-    adapter: &wgpu::Adapter,
-) -> Result<wgpu::TextureFormat, AppError> {
-    let caps = surface.get_capabilities(adapter);
-    caps.formats
-        .iter()
-        .copied()
-        .find(|f| *f == wgpu::TextureFormat::Bgra8Unorm || *f == wgpu::TextureFormat::Rgba8Unorm)
-        .or_else(|| {
-            caps.formats.iter().copied().find(|f| {
-                *f == wgpu::TextureFormat::Bgra8UnormSrgb
-                    || *f == wgpu::TextureFormat::Rgba8UnormSrgb
-            })
-        })
-        .or_else(|| caps.formats.first().copied())
-        .ok_or(AppError::NoSurfaceFormat)
 }
 
 struct ActiveBrushStroke {
@@ -601,9 +575,9 @@ fn update_transform_drag(drag: &mut TransformDrag, ft: &mut FloatingTransform, c
 macro_rules! recomposite_target {
     ($self:expr) => {
         RecompositeTarget {
-            device: &$self.device,
-            queue: &$self.queue,
-            paint_gpu: &mut $self.paint_gpu,
+            device: &$self.gpu.device,
+            queue: &$self.gpu.queue,
+            paint_gpu: &mut $self.gpu.paint_gpu,
             doc: &mut $self.doc,
             timeline: &$self.timeline,
             active_anim_frame: $self.active_anim_frame,
@@ -616,15 +590,7 @@ macro_rules! recomposite_target {
 
 /// Owns all GPU resources, multi-layer [`Document`], active tools, history, and egui renderer.
 pub struct Renderer {
-    instance: wgpu::Instance,
-    adapter: wgpu::Adapter,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    surface: Option<wgpu::Surface<'static>>,
-    surface_format: wgpu::TextureFormat,
-    paint_gpu: PaintGpuPipeline,
-    ref_3d_gpu: Ref3dGpuPipeline,
-    egui_renderer: egui_wgpu::Renderer,
+    gpu: GpuShell,
     pub doc: Document,
     pub camera: Camera2D,
     pub studio: StudioState,
@@ -656,35 +622,9 @@ pub struct Renderer {
     hovered_drop_file: Option<std::path::PathBuf>,
     pending_dialog: Option<PendingDialog>,
     profiler: FrameProfiler,
-    width: u32,
-    height: u32,
     tex_3d_paint_dirty: bool,
     last_3d_uv_pos: Option<Vec2>,
     model_3d_source: String,
-}
-
-fn request_compatible_adapter(
-    instance: &wgpu::Instance,
-    surface: &wgpu::Surface<'_>,
-) -> Result<wgpu::Adapter, AppError> {
-    let attempts = [
-        (wgpu::PowerPreference::HighPerformance, false),
-        (wgpu::PowerPreference::LowPower, false),
-        (wgpu::PowerPreference::LowPower, true),
-    ];
-    for (power_preference, force_fallback_adapter) in attempts {
-        if let Ok(adapter) =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference,
-                force_fallback_adapter,
-                compatible_surface: Some(surface),
-                apply_limit_buckets: false,
-            }))
-        {
-            return Ok(adapter);
-        }
-    }
-    Err(AppError::NoAdapter)
 }
 
 impl Renderer {
@@ -695,22 +635,7 @@ impl Renderer {
     /// Returns [`AppError::Surface`], [`AppError::NoAdapter`],
     /// [`AppError::Device`], or [`AppError::NoSurfaceFormat`] if GPU setup fails.
     pub fn new(window: Arc<Window>) -> Result<Self, AppError> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let surface = instance.create_surface(Arc::clone(&window))?;
-
-        let adapter = request_compatible_adapter(&instance, &surface)?;
-
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
-
-        let size = window.inner_size();
-        let (width, height) = clamp_size(size.width, size.height);
-        let surface_format = choose_format(&surface, &adapter)?;
-
-        let mut studio = StudioState {
-            max_gpu_tex_dim: device.limits().max_texture_dimension_2d.max(256),
-            ..StudioState::default()
-        };
+        let mut studio = StudioState::default();
         if let Some(lib_path) = default_brush_library_path()
             && let Ok(saved) = brush_io::load_brush_library(&lib_path)
             && !saved.is_empty()
@@ -745,38 +670,19 @@ impl Renderer {
         }
         studio.autosave_path = default_autosave_slop_path().display().to_string();
         let [doc_w, doc_h] = studio.document_size;
+        let mesh_3d = builtin_mannequin();
+        let gpu = GpuShell::new_for_window(window, doc_w, doc_h, studio.presets.first(), &mesh_3d)?;
+        studio.max_gpu_tex_dim = gpu.max_gpu_tex_dim();
         let doc = Document::new(doc_w, doc_h)
             .unwrap_or_else(|_| Document::new(1, 1).unwrap_or_else(|_| unreachable!()));
         let mut timeline = Timeline::new(4, 12.0)
             .unwrap_or_else(|_| Timeline::new(1, 12.0).unwrap_or_else(|_| unreachable!()));
         let track_id = timeline.tracks[0].id;
         let _ = timeline.add_cel(track_id, 0, 1, Some(doc.active_layer));
-        let camera = Camera2D::fit_document(width, height, doc_w, doc_h);
-        let mut paint_gpu =
-            PaintGpuPipeline::new(&device, &queue, surface_format, width, height, doc_w, doc_h);
-        if let Some(first) = studio.presets.first() {
-            paint_gpu.set_brush_tip(&device, first.tip.as_ref());
-            paint_gpu.set_brush_grain(&device, first.texture.as_ref());
-        }
-        let mesh_3d = builtin_mannequin();
-        let ref_3d_gpu = Ref3dGpuPipeline::new(&device, surface_format, width, height, &mesh_3d);
+        let camera = Camera2D::fit_document(gpu.width, gpu.height, doc_w, doc_h);
 
-        let egui_renderer = egui_wgpu::Renderer::new(
-            &device,
-            surface_format,
-            egui_wgpu::RendererOptions::default(),
-        );
-
-        let renderer = Self {
-            instance,
-            adapter,
-            device,
-            queue,
-            surface: Some(surface),
-            surface_format,
-            paint_gpu,
-            ref_3d_gpu,
-            egui_renderer,
+        let mut renderer = Self {
+            gpu,
             doc,
             camera,
             studio,
@@ -808,14 +714,10 @@ impl Renderer {
             hovered_drop_file: None,
             pending_dialog: None,
             profiler: FrameProfiler::default(),
-            width,
-            height,
             tex_3d_paint_dirty: false,
             last_3d_uv_pos: None,
             model_3d_source: "mannequin".to_string(),
         };
-        renderer.configure_surface();
-        let mut renderer = renderer;
         renderer.try_restore_interrupted_session();
         Ok(renderer)
     }
@@ -837,8 +739,7 @@ impl Renderer {
     /// keeping the `Device`, `Queue`, canvas tiles, and GPU pipelines alive in memory.
     pub fn suspend_surface(&mut self) {
         self.cancel_or_end_active_input();
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-        self.surface = None;
+        self.gpu.suspend_surface();
     }
 
     /// Rebuilds the swapchain surface on resume or swapchain loss using the existing `wgpu::Instance`
@@ -849,18 +750,7 @@ impl Renderer {
     /// Returns [`AppError::Surface`] or [`AppError::NoSurfaceFormat`] if surface creation fails.
     pub fn recreate_surface(&mut self, window: Arc<Window>) -> Result<(), AppError> {
         self.suspend_surface();
-        let size = window.inner_size();
-        let (width, height) = clamp_size(size.width, size.height);
-        self.width = width;
-        self.height = height;
-        let surface = self.instance.create_surface(window)?;
-        let caps = surface.get_capabilities(&self.adapter);
-        if caps.formats.is_empty() {
-            return Err(AppError::NoSurfaceFormat);
-        }
-        self.surface = Some(surface);
-        self.configure_surface();
-        self.paint_gpu.clear_gpu_tiles();
+        self.gpu.recreate_surface(window)?;
         self.recomposite_tiles(None);
         Ok(())
     }
@@ -873,80 +763,22 @@ impl Renderer {
     /// Returns an [`AppError`] if GPU initialization still fails.
     pub fn rebuild_gpu_for_window(&mut self, window: Arc<Window>) -> Result<(), AppError> {
         self.suspend_surface();
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let surface = instance.create_surface(Arc::clone(&window))?;
-        let adapter = request_compatible_adapter(&instance, &surface)?;
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
-
-        let size = window.inner_size();
-        let (width, height) = clamp_size(size.width, size.height);
-        let surface_format = choose_format(&surface, &adapter)?;
         let [doc_w, doc_h] = self.studio.document_size;
-        let mut paint_gpu =
-            PaintGpuPipeline::new(&device, &queue, surface_format, width, height, doc_w, doc_h);
-        if let Some(active_idx) = self.studio.active_preset
-            && let Some(preset) = self.studio.presets.get(active_idx)
-        {
-            paint_gpu.set_brush_tip(&device, preset.tip.as_ref());
-            paint_gpu.set_brush_grain(&device, preset.texture.as_ref());
-        }
-        let ref_3d_gpu =
-            Ref3dGpuPipeline::new(&device, surface_format, width, height, &self.mesh_3d);
-        let egui_renderer = egui_wgpu::Renderer::new(
-            &device,
-            surface_format,
-            egui_wgpu::RendererOptions::default(),
-        );
-
-        self.instance = instance;
-        self.adapter = adapter;
-        self.device = device;
-        self.queue = queue;
-        self.studio.max_gpu_tex_dim = self.device.limits().max_texture_dimension_2d.max(256);
-        self.surface_format = surface_format;
-        self.paint_gpu = paint_gpu;
-        self.ref_3d_gpu = ref_3d_gpu;
-        self.egui_renderer = egui_renderer;
-        self.width = width;
-        self.height = height;
-        self.surface = Some(surface);
-        self.configure_surface();
+        let active_preset = self
+            .studio
+            .active_preset
+            .and_then(|idx| self.studio.presets.get(idx));
+        self.gpu
+            .rebuild_for_window(window, doc_w, doc_h, active_preset, &self.mesh_3d)?;
+        self.studio.max_gpu_tex_dim = self.gpu.max_gpu_tex_dim();
         self.tex_3d_paint_dirty = true;
         self.recomposite_tiles(None);
         Ok(())
     }
 
-    fn configure_surface(&self) {
-        let Some(surface) = &self.surface else {
-            return;
-        };
-        let (width, height) = clamp_size(self.width, self.height);
-        surface.configure(
-            &self.device,
-            &wgpu::SurfaceConfiguration {
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                format: self.surface_format,
-                color_space: wgpu::SurfaceColorSpace::Auto,
-                width,
-                height,
-                present_mode: wgpu::PresentMode::Fifo,
-                desired_maximum_frame_latency: 2,
-                alpha_mode: wgpu::CompositeAlphaMode::Auto,
-                view_formats: vec![],
-            },
-        );
-    }
-
     /// Updates swapchain size after window resize.
     pub fn resize(&mut self, width: u32, height: u32) {
-        let (width, height) = clamp_size(width, height);
-        if width == self.width && height == self.height {
-            return;
-        }
-        self.width = width;
-        self.height = height;
-        self.configure_surface();
+        self.gpu.resize(width, height);
     }
 
     /// Switches active tool, committing any open stroke/session or beginning transform when needed.
@@ -1286,7 +1118,7 @@ impl Renderer {
         if self.is_3d_paint_viewport_active() {
             let hit = self.mesh_3d.raycast_screen_to_uv(
                 screen_pos,
-                [self.width.max(1) as f32, self.height.max(1) as f32],
+                [self.gpu.width.max(1) as f32, self.gpu.height.max(1) as f32],
                 &self.studio.camera_3d,
             )?;
             let [doc_w, doc_h] = self.studio.document_size;
@@ -1711,9 +1543,9 @@ impl Renderer {
             && let LayerKind::Raster(grid) = &mut layer.kind
         {
             stroke.tx.snapshot(grid, &candidate_tiles);
-            self.paint_gpu.dispatch_dabs_on_layer_full(
-                &self.device,
-                &self.queue,
+            self.gpu.paint_gpu.dispatch_dabs_on_layer_full(
+                &self.gpu.device,
+                &self.gpu.queue,
                 grid,
                 layer_id,
                 render_opts,
@@ -2467,7 +2299,7 @@ impl Renderer {
                 grid.clear();
                 self.history.push(builder.finish(grid));
             }
-            self.paint_gpu.clear_gpu_tiles();
+            self.gpu.paint_gpu.clear_gpu_tiles();
             need_recomposite = true;
         }
         if actions.dry_paint {
@@ -2638,14 +2470,16 @@ impl Renderer {
             self.mesh_3d = builtin_mannequin();
             self.studio.selected_joint_idx = 0;
             self.studio.camera_3d.enabled = true;
-            self.ref_3d_gpu
-                .upload_mesh(&self.device, &self.queue, &self.mesh_3d);
+            self.gpu
+                .ref_3d_gpu
+                .upload_mesh(&self.gpu.device, &self.gpu.queue, &self.mesh_3d);
             self.studio.status_message = Some("Reset 3D Artist Mannequin".to_string());
         }
         if actions.reset_pose_3d {
             self.mesh_3d.skeleton.reset_pose();
-            self.ref_3d_gpu
-                .upload_mesh(&self.device, &self.queue, &self.mesh_3d);
+            self.gpu
+                .ref_3d_gpu
+                .upload_mesh(&self.gpu.device, &self.gpu.queue, &self.mesh_3d);
         }
         if actions.apply_action_ik_3d {
             if self.mesh_3d.skeleton.joints.len() >= 15 {
@@ -2663,20 +2497,23 @@ impl Renderer {
                     Vec3::new(-0.18, 0.28, 0.35),
                     Vec3::new(0.0, 0.4, 1.0),
                 );
-                self.ref_3d_gpu
-                    .upload_mesh(&self.device, &self.queue, &self.mesh_3d);
+                self.gpu
+                    .ref_3d_gpu
+                    .upload_mesh(&self.gpu.device, &self.gpu.queue, &self.mesh_3d);
                 self.studio.camera_3d.enabled = true;
             }
         } else if actions.pose_3d_dirty || actions.mesh_3d_dirty {
-            self.ref_3d_gpu
-                .upload_mesh(&self.device, &self.queue, &self.mesh_3d);
+            self.gpu
+                .ref_3d_gpu
+                .upload_mesh(&self.gpu.device, &self.gpu.queue, &self.mesh_3d);
         }
         if actions.compute_auto_ao {
             let t0 = Instant::now();
             self.mesh_3d
                 .compute_ambient_occlusion(self.studio.ao_quality_samples);
-            self.ref_3d_gpu
-                .upload_mesh(&self.device, &self.queue, &self.mesh_3d);
+            self.gpu
+                .ref_3d_gpu
+                .upload_mesh(&self.gpu.device, &self.gpu.queue, &self.mesh_3d);
             let ms = t0.elapsed().as_millis();
             self.studio.status_message = Some(format!(
                 "Calculated Auto AO ({} verts, {} samples in {} ms)",
@@ -2687,8 +2524,9 @@ impl Renderer {
         }
         if actions.clear_auto_ao {
             self.mesh_3d.clear_ambient_occlusion();
-            self.ref_3d_gpu
-                .upload_mesh(&self.device, &self.queue, &self.mesh_3d);
+            self.gpu
+                .ref_3d_gpu
+                .upload_mesh(&self.gpu.device, &self.gpu.queue, &self.mesh_3d);
             self.studio.status_message = Some("Cleared baked Auto AO".to_string());
         }
         if actions.pick_anim_dir_dialog && self.pending_dialog.is_none() {
@@ -2807,7 +2645,7 @@ impl Renderer {
 
         if actions.reset_view {
             let [dw, dh] = self.studio.document_size;
-            self.camera = Camera2D::fit_document(self.width, self.height, dw, dh);
+            self.camera = Camera2D::fit_document(self.gpu.width, self.gpu.height, dw, dh);
         }
 
         if need_recomposite {
@@ -2913,10 +2751,14 @@ impl Renderer {
             self.studio.show_home_screen = false;
             self.autosave_dirty = false;
             self.last_autosave_at = Instant::now();
-            self.paint_gpu.clear_gpu_tiles();
+            self.gpu.paint_gpu.clear_gpu_tiles();
             self.apply_canvas_background();
-            self.camera =
-                Camera2D::fit_document(self.width, self.height, self.doc.width, self.doc.height);
+            self.camera = Camera2D::fit_document(
+                self.gpu.width,
+                self.gpu.height,
+                self.doc.width,
+                self.doc.height,
+            );
             self.recomposite_tiles(None);
             self.studio.status_message = Some("Restored drawing session".to_string());
         }
@@ -3128,8 +2970,12 @@ impl Renderer {
     fn sync_canvas_background(&mut self) {
         let params = self.canvas_bg_params();
         let texture = self.doc.background.texture();
-        self.paint_gpu
-            .set_canvas_background(&self.device, &self.queue, params, texture);
+        self.gpu.paint_gpu.set_canvas_background(
+            &self.gpu.device,
+            &self.gpu.queue,
+            params,
+            texture,
+        );
     }
 
     /// Pushes only the background uniform parameters to the GPU (no texture
@@ -3137,7 +2983,7 @@ impl Renderer {
     /// texture pixels are unchanged, so slider drags stay cheap.
     fn push_canvas_bg_params(&mut self) {
         let params = self.canvas_bg_params();
-        self.paint_gpu.update_canvas_bg_params(params);
+        self.gpu.paint_gpu.update_canvas_bg_params(params);
     }
 
     /// Propagates the active background to every frame document and re-syncs the
@@ -3191,7 +3037,7 @@ impl Renderer {
             .insert(self.active_anim_frame, prev_hist);
 
         self.active_anim_frame = clamped;
-        self.paint_gpu.clear_gpu_tiles();
+        self.gpu.paint_gpu.clear_gpu_tiles();
     }
 
     fn delete_active_anim_frame(&mut self) {
@@ -3244,7 +3090,7 @@ impl Renderer {
         self.frame_docs = shifted;
         self.frame_histories = shifted_hists;
         self.active_anim_frame = next_frame;
-        self.paint_gpu.clear_gpu_tiles();
+        self.gpu.paint_gpu.clear_gpu_tiles();
         self.studio.status_message = Some(format!("Deleted frame {}", cur + 1));
     }
 
@@ -3475,10 +3321,12 @@ impl Renderer {
         self.studio.brush = preset.params;
         self.studio.brush_dynamics = preset.dynamics;
         self.studio.active_tool = ToolKind::Brush;
-        self.paint_gpu
-            .set_brush_tip(&self.device, preset.tip.as_ref());
-        self.paint_gpu
-            .set_brush_grain(&self.device, preset.texture.as_ref());
+        self.gpu
+            .paint_gpu
+            .set_brush_tip(&self.gpu.device, preset.tip.as_ref());
+        self.gpu
+            .paint_gpu
+            .set_brush_grain(&self.gpu.device, preset.texture.as_ref());
         self.studio.status_message = Some(format!("Selected brush preset \"{}\"", preset.name));
     }
 
@@ -3526,7 +3374,9 @@ impl Renderer {
                 let idx = self.ensure_active_preset_idx();
                 self.studio.presets[idx].set_custom_tip(Some(mask));
                 let tip = self.studio.presets[idx].tip.clone();
-                self.paint_gpu.set_brush_tip(&self.device, tip.as_ref());
+                self.gpu
+                    .paint_gpu
+                    .set_brush_tip(&self.gpu.device, tip.as_ref());
                 self.save_brush_library_to_disk();
                 self.studio.status_message =
                     Some(format!("Custom brush tip loaded from {}", path.display()));
@@ -3546,7 +3396,9 @@ impl Renderer {
                 let idx = self.ensure_active_preset_idx();
                 self.studio.presets[idx].set_custom_grain(Some(mask));
                 let grain = self.studio.presets[idx].texture.clone();
-                self.paint_gpu.set_brush_grain(&self.device, grain.as_ref());
+                self.gpu
+                    .paint_gpu
+                    .set_brush_grain(&self.gpu.device, grain.as_ref());
                 self.save_brush_library_to_disk();
                 self.studio.status_message =
                     Some(format!("Custom brush grain loaded from {}", path.display()));
@@ -3567,7 +3419,7 @@ impl Renderer {
         {
             self.studio.presets[idx].set_custom_tip(None);
         }
-        self.paint_gpu.set_brush_tip(&self.device, None);
+        self.gpu.paint_gpu.set_brush_tip(&self.gpu.device, None);
         self.studio.status_message = Some("Brush tip reset to procedural default".to_string());
     }
 
@@ -3581,7 +3433,7 @@ impl Renderer {
         {
             self.studio.presets[idx].set_custom_grain(None);
         }
-        self.paint_gpu.set_brush_grain(&self.device, None);
+        self.gpu.paint_gpu.set_brush_grain(&self.gpu.device, None);
         self.studio.status_message = Some("Brush grain reset to procedural default".to_string());
     }
 
@@ -3723,8 +3575,8 @@ impl Renderer {
         if let Some(next) = next_idx {
             self.apply_brush_preset(next);
         } else {
-            self.paint_gpu.set_brush_tip(&self.device, None);
-            self.paint_gpu.set_brush_grain(&self.device, None);
+            self.gpu.paint_gpu.set_brush_tip(&self.gpu.device, None);
+            self.gpu.paint_gpu.set_brush_grain(&self.gpu.device, None);
         }
         self.studio.status_message = Some(format!("Deleted brush preset \"{removed_name}\""));
     }
@@ -3738,8 +3590,8 @@ impl Renderer {
         if let Some(next) = next_idx {
             self.apply_brush_preset(next);
         } else {
-            self.paint_gpu.set_brush_tip(&self.device, None);
-            self.paint_gpu.set_brush_grain(&self.device, None);
+            self.gpu.paint_gpu.set_brush_tip(&self.gpu.device, None);
+            self.gpu.paint_gpu.set_brush_grain(&self.gpu.device, None);
         }
         let label = std::path::Path::new(source_path)
             .file_name()
@@ -4015,10 +3867,10 @@ impl Renderer {
         self.select_drag = None;
         self.selection.clear();
         self.history = HistoryStack::default();
-        self.paint_gpu.clear_gpu_tiles();
+        self.gpu.paint_gpu.clear_gpu_tiles();
         self.autosave_dirty = false;
         self.last_autosave_at = Instant::now();
-        self.camera = Camera2D::fit_document(self.width, self.height, cw, ch);
+        self.camera = Camera2D::fit_document(self.gpu.width, self.gpu.height, cw, ch);
         self.recomposite_tiles(None);
         self.studio.status_message = Some(format!("Created {cw}x{ch} canvas"));
     }
@@ -4060,12 +3912,16 @@ impl Renderer {
         self.select_drag = None;
         self.selection.clear();
         self.history = HistoryStack::default();
-        self.paint_gpu.clear_gpu_tiles();
+        self.gpu.paint_gpu.clear_gpu_tiles();
         self.apply_canvas_background();
         self.autosave_dirty = false;
         self.last_autosave_at = Instant::now();
-        self.camera =
-            Camera2D::fit_document(self.width, self.height, self.doc.width, self.doc.height);
+        self.camera = Camera2D::fit_document(
+            self.gpu.width,
+            self.gpu.height,
+            self.doc.width,
+            self.doc.height,
+        );
     }
 
     fn load_slop_path(&mut self, path: &std::path::Path) {
@@ -4142,8 +3998,9 @@ impl Renderer {
                 self.studio.selected_joint_idx = 0;
                 self.studio.camera_3d.enabled = true;
                 self.studio.camera_3d.target = [0.0, 0.5, 0.0];
-                self.ref_3d_gpu
-                    .upload_mesh(&self.device, &self.queue, &self.mesh_3d);
+                self.gpu
+                    .ref_3d_gpu
+                    .upload_mesh(&self.gpu.device, &self.gpu.queue, &self.mesh_3d);
             }
             Err(err) => {
                 self.studio.status_message = Some(format!("3D import error: {err}"));
@@ -4195,7 +4052,7 @@ impl Renderer {
         self.active_brush = None;
         self.active_tool_session = None;
         self.text_session = None;
-        self.paint_gpu.clear_gpu_tiles();
+        self.gpu.paint_gpu.clear_gpu_tiles();
 
         self.mesh_3d = mesh;
         self.model_3d_source = source_label.to_string();
@@ -4207,13 +4064,15 @@ impl Renderer {
         self.studio.show_home_screen = false;
         self.studio.camera_3d.enabled = true;
         self.studio.camera_3d.frame_mesh(&self.mesh_3d);
-        self.camera = Camera2D::fit_document(self.width, self.height, sz, sz);
+        self.camera = Camera2D::fit_document(self.gpu.width, self.gpu.height, sz, sz);
 
-        self.ref_3d_gpu
-            .upload_mesh(&self.device, &self.queue, &self.mesh_3d);
-        self.ref_3d_gpu
-            .ensure_paint_texture(&self.device, &self.queue, sz, sz);
-        self.ref_3d_gpu.clear_paint_texture(&self.queue);
+        self.gpu
+            .ref_3d_gpu
+            .upload_mesh(&self.gpu.device, &self.gpu.queue, &self.mesh_3d);
+        self.gpu
+            .ref_3d_gpu
+            .ensure_paint_texture(&self.gpu.device, &self.gpu.queue, sz, sz);
+        self.gpu.ref_3d_gpu.clear_paint_texture(&self.gpu.queue);
         self.recomposite_tiles(None);
         self.studio.status_message = Some(format!(
             "3D Texture Paint: \"{}\" ({} tris, {}x{} UV canvas)",
@@ -4290,7 +4149,7 @@ impl Renderer {
                 self.active_brush = None;
                 self.active_tool_session = None;
                 self.text_session = None;
-                self.paint_gpu.clear_gpu_tiles();
+                self.gpu.paint_gpu.clear_gpu_tiles();
 
                 self.studio.document_size = [proj.tex_width, proj.tex_height];
                 self.studio.camera_3d = proj.camera;
@@ -4300,21 +4159,22 @@ impl Renderer {
                 self.studio.show_rulers_3d_window = false;
                 self.studio.show_home_screen = false;
                 self.camera = Camera2D::fit_document(
-                    self.width,
-                    self.height,
+                    self.gpu.width,
+                    self.gpu.height,
                     proj.tex_width,
                     proj.tex_height,
                 );
 
-                self.ref_3d_gpu
-                    .upload_mesh(&self.device, &self.queue, &self.mesh_3d);
-                self.ref_3d_gpu.ensure_paint_texture(
-                    &self.device,
-                    &self.queue,
+                self.gpu
+                    .ref_3d_gpu
+                    .upload_mesh(&self.gpu.device, &self.gpu.queue, &self.mesh_3d);
+                self.gpu.ref_3d_gpu.ensure_paint_texture(
+                    &self.gpu.device,
+                    &self.gpu.queue,
                     proj.tex_width,
                     proj.tex_height,
                 );
-                self.ref_3d_gpu.clear_paint_texture(&self.queue);
+                self.gpu.ref_3d_gpu.clear_paint_texture(&self.gpu.queue);
                 self.recomposite_tiles(None);
                 self.studio.status_message = Some(format!(
                     "Opened .3dslop \"{}\" ({}x{})",
@@ -4612,12 +4472,12 @@ impl Renderer {
                 self.floating_transform = None;
                 self.history = HistoryStack::default();
                 self.frame_histories.clear();
-                self.paint_gpu.clear_gpu_tiles();
+                self.gpu.paint_gpu.clear_gpu_tiles();
                 self.autosave_dirty = false;
                 self.last_autosave_at = Instant::now();
                 self.camera = Camera2D::fit_document(
-                    self.width,
-                    self.height,
+                    self.gpu.width,
+                    self.gpu.height,
                     self.doc.width,
                     self.doc.height,
                 );
@@ -4640,26 +4500,11 @@ impl Renderer {
         window: &Window,
         egui_state: &mut egui_winit::State,
     ) -> Result<(), AppError> {
-        let Some(surface) = &self.surface else {
+        let Some(frame) = self.gpu.current_surface_texture()? else {
             return Ok(());
         };
         let frame_t0 = Instant::now();
         self.profiler.begin_frame();
-        let frame = match surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(texture)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                return Ok(());
-            }
-            wgpu::CurrentSurfaceTexture::Outdated => {
-                self.configure_surface();
-                return Ok(());
-            }
-            wgpu::CurrentSurfaceTexture::Lost => return Err(AppError::SurfaceLost),
-            wgpu::CurrentSurfaceTexture::Validation => {
-                return Err(AppError::SurfaceValidation);
-            }
-        };
 
         let _ = self.poll_file_dialog();
 
@@ -4700,9 +4545,9 @@ impl Renderer {
         }
 
         let [doc_w, doc_h] = self.studio.document_size;
-        self.paint_gpu.update_uniforms(
-            &self.queue,
-            [self.width, self.height],
+        self.gpu.paint_gpu.update_uniforms(
+            &self.gpu.queue,
+            [self.gpu.width, self.gpu.height],
             self.camera,
             [doc_w, doc_h],
             self.studio.impasto_strength,
@@ -4714,26 +4559,31 @@ impl Renderer {
             .tessellate(full_output.shapes, pixels_per_point);
 
         let screen_desc = egui_wgpu::ScreenDescriptor {
-            size_in_pixels: [self.width, self.height],
+            size_in_pixels: [self.gpu.width, self.gpu.height],
             pixels_per_point,
         };
 
         for (id, image_deltas) in &full_output.textures_delta.set {
             for image_delta in image_deltas {
-                self.egui_renderer
-                    .update_texture(&self.device, &self.queue, *id, image_delta);
+                self.gpu.egui_renderer.update_texture(
+                    &self.gpu.device,
+                    &self.gpu.queue,
+                    *id,
+                    image_delta,
+                );
             }
         }
 
         let mut encoder = self
+            .gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("studio_frame_encoder"),
             });
 
-        let extra_cmds = self.egui_renderer.update_buffers(
-            &self.device,
-            &self.queue,
+        let extra_cmds = self.gpu.egui_renderer.update_buffers(
+            &self.gpu.device,
+            &self.gpu.queue,
             &mut encoder,
             &clipped_primitives,
             &screen_desc,
@@ -4741,13 +4591,17 @@ impl Renderer {
 
         let in_3d_paint_view = self.is_3d_paint_viewport_active();
         if self.studio.studio_mode == StudioMode::TexturePaint3D {
-            self.ref_3d_gpu
-                .ensure_paint_texture(&self.device, &self.queue, doc_w, doc_h);
+            self.gpu.ref_3d_gpu.ensure_paint_texture(
+                &self.gpu.device,
+                &self.gpu.queue,
+                doc_w,
+                doc_h,
+            );
             if self.tex_3d_paint_dirty {
-                self.ref_3d_gpu.clear_paint_texture(&self.queue);
-                self.paint_gpu.copy_composed_to_texture(
+                self.gpu.ref_3d_gpu.clear_paint_texture(&self.gpu.queue);
+                self.gpu.paint_gpu.copy_composed_to_texture(
                     &mut encoder,
-                    self.ref_3d_gpu.paint_texture(),
+                    self.gpu.ref_3d_gpu.paint_texture(),
                     doc_w,
                     doc_h,
                 );
@@ -4782,21 +4636,28 @@ impl Renderer {
                 multiview_mask: None,
             });
             if !in_3d_paint_view {
-                pass.set_viewport(0.0, 0.0, self.width as f32, self.height as f32, 0.0, 1.0);
-                pass.set_scissor_rect(0, 0, self.width, self.height);
-                self.paint_gpu.render_canvas(&mut pass);
+                pass.set_viewport(
+                    0.0,
+                    0.0,
+                    self.gpu.width as f32,
+                    self.gpu.height as f32,
+                    0.0,
+                    1.0,
+                );
+                pass.set_scissor_rect(0, 0, self.gpu.width, self.gpu.height);
+                self.gpu.paint_gpu.render_canvas(&mut pass);
             }
         }
 
-        let is_srgb = self.surface_format.is_srgb();
+        let is_srgb = self.gpu.surface_format.is_srgb();
         if in_3d_paint_view || self.studio.camera_3d.enabled {
-            self.ref_3d_gpu.render(
-                &self.device,
-                &self.queue,
+            self.gpu.ref_3d_gpu.render(
+                &self.gpu.device,
+                &self.gpu.queue,
                 &mut encoder,
                 &view,
-                self.width,
-                self.height,
+                self.gpu.width,
+                self.gpu.height,
                 &self.studio.camera_3d,
                 self.mesh_3d.material_color,
                 in_3d_paint_view,
@@ -4823,29 +4684,37 @@ impl Renderer {
                     multiview_mask: None,
                 })
                 .forget_lifetime();
-            pass.set_viewport(0.0, 0.0, self.width as f32, self.height as f32, 0.0, 1.0);
-            pass.set_scissor_rect(0, 0, self.width, self.height);
-            self.egui_renderer
+            pass.set_viewport(
+                0.0,
+                0.0,
+                self.gpu.width as f32,
+                self.gpu.height as f32,
+                0.0,
+                1.0,
+            );
+            pass.set_scissor_rect(0, 0, self.gpu.width, self.gpu.height);
+            self.gpu
+                .egui_renderer
                 .render(&mut pass, &clipped_primitives, &screen_desc);
         }
 
         let mut cmds = extra_cmds;
         cmds.push(encoder.finish());
-        self.queue.submit(cmds);
-        self.queue.present(frame);
+        self.gpu.queue.submit(cmds);
+        self.gpu.queue.present(frame);
 
         self.profiler.commit_frame_with_mem(
             frame_t0.elapsed().as_secs_f32() * 1000.0,
             ui_ms,
-            self.paint_gpu.gpu_tile_count(),
-            self.paint_gpu.gpu_vram_bytes(),
-            self.paint_gpu.evicted_tile_count(),
+            self.gpu.paint_gpu.gpu_tile_count(),
+            self.gpu.paint_gpu.gpu_vram_bytes(),
+            self.gpu.paint_gpu.evicted_tile_count(),
             self.history.undo_len(),
             self.history.total_bytes(),
         );
 
         for id in &full_output.textures_delta.free {
-            self.egui_renderer.free_texture(id);
+            self.gpu.egui_renderer.free_texture(id);
         }
         full_output.textures_delta.clear();
 
@@ -5111,13 +4980,6 @@ fn commit_tool_session_and_recomposite(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn clamp_size_rejects_zero() {
-        assert_eq!(clamp_size(0, 0), (1, 1));
-        assert_eq!(clamp_size(800, 600), (800, 600));
-        assert_eq!(clamp_size(0, 600), (1, 600));
-    }
 
     #[test]
     fn atomic_autosave_overwrites_same_file_cleanly() {
