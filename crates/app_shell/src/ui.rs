@@ -222,6 +222,8 @@ pub struct StudioState {
     pub reference_image: Option<ReferenceImageData>,
     pub max_gpu_tex_dim: u32,
     pub color_panel_tab: u8,
+    pub color_panel_mode: RightPanelMode,
+    pub layers_panel_mode: RightPanelMode,
     pub palettes: Vec<ColorPalette>,
     pub active_palette: usize,
     pub palette_grad_anchor: Option<(usize, usize)>,
@@ -260,6 +262,35 @@ pub enum StudioMode {
     #[default]
     Canvas2D,
     TexturePaint3D,
+}
+
+/// Placement mode for Color/Palettes and Layers panels in non-compact desktop mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RightPanelMode {
+    /// Pinned inside the right-hand column.
+    #[default]
+    Docked,
+    /// Detached into a draggable floating window.
+    Floating,
+    /// Collapsed into a slim right-edge dock rail.
+    Collapsed,
+}
+
+fn encode_right_panel_mode(mode: RightPanelMode) -> &'static str {
+    match mode {
+        RightPanelMode::Docked => "docked",
+        RightPanelMode::Floating => "floating",
+        RightPanelMode::Collapsed => "collapsed",
+    }
+}
+
+fn parse_right_panel_mode(raw: &str) -> Option<RightPanelMode> {
+    match raw.trim() {
+        "docked" => Some(RightPanelMode::Docked),
+        "floating" => Some(RightPanelMode::Floating),
+        "collapsed" => Some(RightPanelMode::Collapsed),
+        _ => None,
+    }
 }
 
 /// Maximum number of color swatches stored in a single palette.
@@ -437,6 +468,8 @@ pub fn encode_workspace_layout(state: &StudioState) -> String {
          autosave_enabled={}\n\
          autosave_interval_secs={}\n\
          color_panel_tab={}\n\
+         color_panel_mode={}\n\
+         layers_panel_mode={}\n\
          active_palette={}\n\
          mobile_compact_ui={}\n",
         state.show_tools_hud,
@@ -450,6 +483,8 @@ pub fn encode_workspace_layout(state: &StudioState) -> String {
         state.autosave_enabled,
         state.autosave_interval_secs.clamp(15, 1800),
         state.color_panel_tab,
+        encode_right_panel_mode(state.color_panel_mode),
+        encode_right_panel_mode(state.layers_panel_mode),
         state.active_palette,
         compact_mode,
     )
@@ -525,6 +560,16 @@ pub fn apply_workspace_layout(state: &mut StudioState, text: &str) {
             "color_panel_tab" => {
                 if let Ok(tab) = v.parse::<u8>() {
                     state.color_panel_tab = tab.min(1);
+                }
+            }
+            "color_panel_mode" => {
+                if let Some(mode) = parse_right_panel_mode(v) {
+                    state.color_panel_mode = mode;
+                }
+            }
+            "layers_panel_mode" => {
+                if let Some(mode) = parse_right_panel_mode(v) {
+                    state.layers_panel_mode = mode;
                 }
             }
             "active_palette" => {
@@ -740,6 +785,8 @@ impl Default for StudioState {
             reference_image: None,
             max_gpu_tex_dim: 2048,
             color_panel_tab: 0,
+            color_panel_mode: RightPanelMode::Docked,
+            layers_panel_mode: RightPanelMode::Docked,
             palettes: builtin_default_palettes(),
             active_palette: 0,
             palette_grad_anchor: None,
@@ -1940,6 +1987,18 @@ fn draw_top_bar(
                         ui.separator();
                         ui.checkbox(&mut state.show_tools_hud, "Show Tools HUD");
                         ui.checkbox(&mut state.show_brush_editor, "Show Brush Editor");
+                        if !compact_ui {
+                            draw_right_panel_view_submenu(
+                                ui,
+                                "Color & Palettes Panel",
+                                &mut state.color_panel_mode,
+                            );
+                            draw_right_panel_view_submenu(
+                                ui,
+                                "Layers Panel",
+                                &mut state.layers_panel_mode,
+                            );
+                        }
                         ui.checkbox(&mut state.show_timeline_bar, "Show Timeline Bar");
                         ui.checkbox(&mut state.show_rulers_3d_window, "Show Rulers & 3D Reference");
                         ui.checkbox(&mut state.show_reference_window, "Show Reference Image");
@@ -2675,6 +2734,227 @@ fn draw_tool_glyph(p: &egui::Painter, rect: egui::Rect, kind: ToolKind, fg: egui
 
 // ── Right Column: Color Wheel Card & Layers Card ─────────────────────────────────────────────────
 
+fn draw_right_panel_view_submenu(ui: &mut egui::Ui, label: &str, mode: &mut RightPanelMode) {
+    ui.menu_button(label, |ui| {
+        if ui
+            .selectable_label(*mode == RightPanelMode::Docked, "Docked (Right Column)")
+            .clicked()
+        {
+            *mode = RightPanelMode::Docked;
+            ui.close();
+        }
+        if ui
+            .selectable_label(*mode == RightPanelMode::Floating, "Floating Window")
+            .clicked()
+        {
+            *mode = RightPanelMode::Floating;
+            ui.close();
+        }
+        if ui
+            .selectable_label(*mode == RightPanelMode::Collapsed, "Collapsed (Edge Dock)")
+            .clicked()
+        {
+            *mode = RightPanelMode::Collapsed;
+            ui.close();
+        }
+    });
+}
+
+fn panel_chrome_icon_button(
+    ui: &mut egui::Ui,
+    tip: &str,
+    draw_glyph: impl FnOnce(&egui::Painter, egui::Rect, egui::Color32),
+) -> egui::Response {
+    let size = egui::vec2(18.0, 18.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        if resp.hovered() {
+            p.rect_filled(rect, 4.0, HOVER_FILL);
+            p.rect_stroke(
+                rect,
+                4.0,
+                egui::Stroke::new(1.0, BORDER_CARD),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let fg = if resp.hovered() {
+            TEXT_PRIMARY
+        } else {
+            TEXT_MUTED
+        };
+        draw_glyph(p, rect, fg);
+    }
+    resp.on_hover_text(tip)
+}
+
+fn draw_panel_dock_glyph(p: &egui::Painter, r: egui::Rect, fg: egui::Color32) {
+    let inner = r.shrink(3.5);
+    p.rect_stroke(
+        inner,
+        1.5,
+        egui::Stroke::new(1.2, fg),
+        egui::StrokeKind::Inside,
+    );
+    let bar = egui::Rect::from_min_max(
+        egui::pos2(inner.right() - 4.0, inner.top() + 1.0),
+        egui::pos2(inner.right() - 1.0, inner.bottom() - 1.0),
+    );
+    p.rect_filled(bar, 0.5, fg);
+}
+
+fn draw_panel_float_glyph(p: &egui::Painter, r: egui::Rect, fg: egui::Color32) {
+    let back = egui::Rect::from_min_size(r.min + egui::vec2(3.5, 5.5), egui::vec2(7.5, 7.5));
+    let front = egui::Rect::from_min_size(r.min + egui::vec2(6.5, 3.5), egui::vec2(7.5, 7.5));
+    p.rect_stroke(
+        back,
+        1.0,
+        egui::Stroke::new(1.1, fg),
+        egui::StrokeKind::Inside,
+    );
+    p.rect_filled(front, 1.0, BG_WELL);
+    p.rect_stroke(
+        front,
+        1.0,
+        egui::Stroke::new(1.2, fg),
+        egui::StrokeKind::Inside,
+    );
+}
+
+fn draw_panel_collapse_glyph(p: &egui::Painter, r: egui::Rect, fg: egui::Color32) {
+    let c = r.center();
+    p.line_segment(
+        [egui::pos2(c.x - 3.5, c.y - 3.5), egui::pos2(c.x, c.y)],
+        egui::Stroke::new(1.4, fg),
+    );
+    p.line_segment(
+        [egui::pos2(c.x, c.y), egui::pos2(c.x - 3.5, c.y + 3.5)],
+        egui::Stroke::new(1.4, fg),
+    );
+    p.line_segment(
+        [
+            egui::pos2(c.x + 3.0, c.y - 4.0),
+            egui::pos2(c.x + 3.0, c.y + 4.0),
+        ],
+        egui::Stroke::new(1.4, fg),
+    );
+}
+
+fn draw_color_dock_glyph(p: &egui::Painter, r: egui::Rect, fg: egui::Color32) {
+    let c = r.center();
+    p.circle_stroke(c, 7.0, egui::Stroke::new(1.8, fg));
+    p.circle_filled(c, 2.4, fg);
+}
+
+fn draw_layers_dock_glyph(p: &egui::Painter, r: egui::Rect, fg: egui::Color32) {
+    let c = r.center();
+    for dy in [-3.5f32, 0.0, 3.5] {
+        let pts = vec![
+            egui::pos2(c.x, c.y + dy - 2.5),
+            egui::pos2(c.x + 7.0, c.y + dy),
+            egui::pos2(c.x, c.y + dy + 2.5),
+            egui::pos2(c.x - 7.0, c.y + dy),
+        ];
+        p.add(egui::Shape::closed_line(pts, egui::Stroke::new(1.3, fg)));
+    }
+}
+
+/// Draws Dock / Float / Collapse header controls in `right_to_left` layout.
+fn draw_right_panel_mode_controls(ui: &mut egui::Ui, mode: &mut RightPanelMode, panel_label: &str) {
+    if panel_chrome_icon_button(
+        ui,
+        &format!("Collapse {panel_label} into right-edge dock"),
+        draw_panel_collapse_glyph,
+    )
+    .clicked()
+    {
+        *mode = RightPanelMode::Collapsed;
+        return;
+    }
+    match *mode {
+        RightPanelMode::Docked => {
+            if panel_chrome_icon_button(
+                ui,
+                &format!("Undock {panel_label} into floating window"),
+                draw_panel_float_glyph,
+            )
+            .clicked()
+            {
+                *mode = RightPanelMode::Floating;
+            }
+        }
+        RightPanelMode::Floating => {
+            if panel_chrome_icon_button(
+                ui,
+                &format!("Dock {panel_label} into right column"),
+                draw_panel_dock_glyph,
+            )
+            .clicked()
+            {
+                *mode = RightPanelMode::Docked;
+            }
+        }
+        RightPanelMode::Collapsed => {}
+    }
+}
+
+fn draw_collapsed_rail_entry(
+    ui: &mut egui::Ui,
+    mode: &mut RightPanelMode,
+    label: &str,
+    glyph: fn(&egui::Painter, egui::Rect, egui::Color32),
+) {
+    let resp = dock_icon_button(ui, false, glyph).on_hover_text(format!(
+        "Dock {label} into right column (right-click to float)"
+    ));
+    if resp.clicked() {
+        *mode = RightPanelMode::Docked;
+    } else if resp.secondary_clicked() {
+        *mode = RightPanelMode::Floating;
+    }
+    if panel_chrome_icon_button(ui, &format!("Float {label} window"), draw_panel_float_glyph)
+        .clicked()
+    {
+        *mode = RightPanelMode::Floating;
+    }
+}
+
+fn draw_right_dock_rail(ctx: &egui::Context, state: &mut StudioState) {
+    egui::Area::new(egui::Id::unique("sloppaint_right_dock_rail"))
+        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 46.0))
+        .show(ctx, |ui| {
+            glass_card_frame()
+                .corner_radius(egui::CornerRadius::same(14))
+                .inner_margin(egui::Margin::symmetric(5, 7))
+                .show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 4.0);
+                        if state.color_panel_mode == RightPanelMode::Collapsed {
+                            draw_collapsed_rail_entry(
+                                ui,
+                                &mut state.color_panel_mode,
+                                "Color & Palettes",
+                                draw_color_dock_glyph,
+                            );
+                        }
+                        if state.color_panel_mode == RightPanelMode::Collapsed
+                            && state.layers_panel_mode == RightPanelMode::Collapsed
+                        {
+                            ui.separator();
+                        }
+                        if state.layers_panel_mode == RightPanelMode::Collapsed {
+                            draw_collapsed_rail_entry(
+                                ui,
+                                &mut state.layers_panel_mode,
+                                "Layers",
+                                draw_layers_dock_glyph,
+                            );
+                        }
+                    });
+                });
+        });
+}
+
 fn draw_right_panels(
     ctx: &egui::Context,
     state: &mut StudioState,
@@ -2690,206 +2970,301 @@ fn draw_right_panels(
     let max_h = (screen.height() - 56.0 - bottom_reserved).max(260.0);
     let compact_right = max_h < 680.0;
 
-    egui::Area::new(egui::Id::unique("sloppaint_right_column"))
-        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 46.0))
-        .show(ctx, |ui| {
-            ui.set_max_width(230.0);
-            ui.set_max_height(max_h);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing =
-                    egui::vec2(0.0, if compact_right { 5.0 } else { 7.0 });
-                draw_color_card(ui, state, actions);
-                let layers_scroll_max = (max_h - 375.0).clamp(72.0, 148.0);
-                draw_layers_card_sized(ui, state, doc, actions, layers_scroll_max);
-            });
-        });
-}
+    let any_collapsed = state.color_panel_mode == RightPanelMode::Collapsed
+        || state.layers_panel_mode == RightPanelMode::Collapsed;
+    let any_docked = state.color_panel_mode == RightPanelMode::Docked
+        || state.layers_panel_mode == RightPanelMode::Docked;
 
-fn draw_color_card(ui: &mut egui::Ui, state: &mut StudioState, actions: &mut UiActions) {
-    let card_w = ui.available_width().clamp(186.0, 214.0);
-    glass_card_frame()
-        .inner_margin(egui::Margin::symmetric(8, 6))
-        .show(ui, |ui| {
-            ui.set_width(card_w);
-            ui.spacing_mut().item_spacing.y = 2.5;
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut state.color_panel_tab, 0, "Colors");
-                ui.selectable_value(&mut state.color_panel_tab, 1, "Palettes");
-                if state.color_panel_tab == 0 {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.selectable_value(&mut state.picker.mode, MixMode::Oklab, "Lab");
-                        ui.selectable_value(&mut state.picker.mode, MixMode::Pigment, "KM");
-                    });
-                }
-            });
+    if any_collapsed {
+        draw_right_dock_rail(ctx, state);
+    }
 
-            if state.color_panel_tab == 1 {
-                draw_palettes_contents(ui, state, false, actions);
-                return;
-            }
-
-            // Active edited swatch (Primary or Secondary).
-            let target_swatch = if state.edit_secondary_swatch {
-                &mut state.picker.secondary
-            } else {
-                &mut state.picker.primary
-            };
-            let [mut h, mut s, mut v] = linear_to_hsv(*target_swatch);
-            let hsv_id = ui.make_persistent_id("sloppaint_hsv_cache");
-            // Keep hue & saturation stable when V==0 or S==0 by caching in egui temp data.
-            let (cached_h, cached_s): (f32, f32) =
-                ui.ctx().data(|d| d.get_temp(hsv_id).unwrap_or((h, s)));
-            if s < 0.002 {
-                h = cached_h;
-            }
-            if v < 0.002 {
-                h = cached_h;
-                s = cached_s;
-            }
-
-            let wheel_changed = draw_color_wheel_triangle(ui, &mut h, &mut s, &mut v);
-            let mut hsb_changed = wheel_changed;
-
-            hsb_changed |= draw_hue_gradient_slider(ui, "Hue", &mut h);
-            hsb_changed |= draw_sat_gradient_slider(ui, "Saturation", h, &mut s, v);
-            hsb_changed |= draw_val_gradient_slider(ui, "Brightness", h, s, &mut v);
-
-            ui.ctx().data_mut(|d| d.insert_temp(hsv_id, (h, s)));
-
-            if hsb_changed {
-                let updated = hsv_to_linear(h, s, v);
-                if state.edit_secondary_swatch {
-                    state.picker.secondary = updated;
-                } else {
-                    state.picker.primary = updated;
-                }
-            }
-
-            ui.add_space(2.0);
-            // Header row: Segmented Pigment Picker + Primary/Secondary swap circles.
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(format!("{} Segment Picker", state.picker.steps))
-                        .small()
-                        .color(TEXT_MUTED),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let sec_u8 = state.picker.secondary.to_srgb_u8();
-                    let pri_u8 = state.picker.primary.to_srgb_u8();
-                    if swatch_dot_button(
-                        ui,
-                        egui::Color32::from_rgb(sec_u8[0], sec_u8[1], sec_u8[2]),
-                        state.edit_secondary_swatch,
-                    )
-                    .on_hover_text("Click to edit Secondary swatch")
-                    .clicked()
-                    {
-                        state.edit_secondary_swatch = true;
+    if any_docked {
+        let dock_offset_x = if any_collapsed { -62.0 } else { -10.0 };
+        egui::Area::new(egui::Id::unique("sloppaint_right_column"))
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(dock_offset_x, 46.0))
+            .show(ctx, |ui| {
+                ui.set_max_width(230.0);
+                ui.set_max_height(max_h);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing =
+                        egui::vec2(0.0, if compact_right { 5.0 } else { 7.0 });
+                    if state.color_panel_mode == RightPanelMode::Docked {
+                        draw_color_card_ex(ui, state, actions, true);
                     }
-                    if ui
-                        .small_button("<>")
-                        .on_hover_text("Swap Primary/Secondary")
-                        .clicked()
-                    {
-                        state.picker.swap_swatches();
-                    }
-                    if swatch_dot_button(
-                        ui,
-                        egui::Color32::from_rgb(pri_u8[0], pri_u8[1], pri_u8[2]),
-                        !state.edit_secondary_swatch,
-                    )
-                    .on_hover_text("Click to edit Primary swatch")
-                    .clicked()
-                    {
-                        state.edit_secondary_swatch = false;
+                    if state.layers_panel_mode == RightPanelMode::Docked {
+                        let layers_scroll_max = if state.color_panel_mode == RightPanelMode::Docked
+                        {
+                            (max_h - 395.0).clamp(72.0, 148.0)
+                        } else {
+                            (max_h - 150.0).clamp(110.0, 420.0)
+                        };
+                        draw_layers_card_sized_ex(ui, state, doc, actions, layers_scroll_max, true);
                     }
                 });
             });
+    }
 
-            // Rounded segmented Kubelka-Munk strip.
-            let strip = state.picker.generate_bridge_strip();
-            let count = strip.len().max(1);
-            let strip_w = ui.available_width();
-            let (strip_rect, strip_resp) =
-                ui.allocate_exact_size(egui::vec2(strip_w, 17.0), egui::Sense::click_and_drag());
-            if ui.is_rect_visible(strip_rect) {
-                let p = ui.painter();
-                p.rect_filled(strip_rect, 6.0, BG_WELL);
-                let seg_w = strip_w / count as f32;
-                for (i, swatch) in strip.iter().enumerate() {
-                    let t = if count > 1 {
-                        i as f32 / (count - 1) as f32
-                    } else {
-                        0.5
-                    };
-                    let [r, g, b, _] = swatch.to_srgb_u8();
-                    let col = egui::Color32::from_rgb(r, g, b);
-                    let x0 = strip_rect.left() + seg_w * i as f32;
-                    let seg_rect = egui::Rect::from_min_max(
-                        egui::pos2(x0, strip_rect.top()),
-                        egui::pos2(x0 + seg_w, strip_rect.bottom()),
-                    );
-                    let cr = if i == 0 {
-                        egui::CornerRadius {
-                            nw: 6,
-                            sw: 6,
-                            ne: 0,
-                            se: 0,
-                        }
-                    } else if i + 1 == count {
-                        egui::CornerRadius {
-                            nw: 0,
-                            sw: 0,
-                            ne: 6,
-                            se: 6,
-                        }
-                    } else {
-                        egui::CornerRadius::ZERO
-                    };
-                    p.rect_filled(seg_rect, cr, col);
-                    let selected = (state.picker.bridge_t - t).abs() <= (0.5 / count as f32);
-                    if selected {
-                        p.rect_stroke(
-                            seg_rect.shrink(1.0),
-                            3.0,
-                            egui::Stroke::new(2.0, egui::Color32::WHITE),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-                }
-            }
-            if (strip_resp.clicked() || strip_resp.dragged())
-                && let Some(ptr) = strip_resp.interact_pointer_pos()
-            {
-                let norm = ((ptr.x - strip_rect.left()) / strip_w).clamp(0.0, 1.0);
-                let snapped = if count > 1 {
-                    (norm * (count - 1) as f32).round() / (count - 1) as f32
-                } else {
-                    0.5
-                };
-                state.picker.set_bridge_t(snapped);
-            }
+    if state.color_panel_mode == RightPanelMode::Floating {
+        let default_x = (screen.width() - 486.0).max(76.0);
+        let mut open = true;
+        egui::Window::new(brand_rich("Color & Palettes", 15.0))
+            .open(&mut open)
+            .default_pos([default_x, 56.0])
+            .default_width(232.0)
+            .max_width(240.0)
+            .resizable(false)
+            .collapsible(false)
+            .frame(glass_card_frame())
+            .show(ctx, |ui| {
+                draw_color_card_contents(ui, state, actions, true);
+            });
+        if !open {
+            state.color_panel_mode = RightPanelMode::Collapsed;
+        }
+    }
 
-            let [pr, pg, pb, _] = state.picker.picked_color().to_srgb_u8();
-            ui.horizontal(|ui| {
-                ui.monospace(egui::RichText::new(format!("#{pr:02X}{pg:02X}{pb:02X}")).small());
-                let mut t = state.picker.bridge_t;
-                if ui
-                    .add(egui::Slider::new(&mut t, 0.0..=1.0).show_value(false))
-                    .on_hover_text("Smooth bridge mix")
-                    .changed()
-                {
-                    state.picker.set_bridge_t(t);
-                }
-                if ui
-                    .small_button("50%")
-                    .on_hover_text("Snap bridge mix to the exact 50/50 midpoint")
-                    .clicked()
-                {
-                    state.picker.snap_exact_midpoint();
-                }
+    if state.layers_panel_mode == RightPanelMode::Floating {
+        let default_x = (screen.width() - 486.0).max(76.0);
+        let default_y = if state.color_panel_mode == RightPanelMode::Floating {
+            450.0f32.min((screen.height() - 280.0).max(96.0))
+        } else {
+            56.0
+        };
+        let mut open = true;
+        egui::Window::new(brand_rich("Layers", 15.0))
+            .open(&mut open)
+            .default_pos([default_x, default_y])
+            .default_width(232.0)
+            .max_width(240.0)
+            .resizable(false)
+            .collapsible(false)
+            .frame(glass_card_frame())
+            .show(ctx, |ui| {
+                draw_layers_card_contents(ui, state, doc, actions, 210.0, true);
+            });
+        if !open {
+            state.layers_panel_mode = RightPanelMode::Collapsed;
+        }
+    }
+}
+
+fn draw_color_card(ui: &mut egui::Ui, state: &mut StudioState, actions: &mut UiActions) {
+    draw_color_card_ex(ui, state, actions, false);
+}
+
+fn draw_color_card_ex(
+    ui: &mut egui::Ui,
+    state: &mut StudioState,
+    actions: &mut UiActions,
+    allow_dock_controls: bool,
+) {
+    glass_card_frame()
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            draw_color_card_contents(ui, state, actions, allow_dock_controls);
+        });
+}
+
+fn draw_color_card_contents(
+    ui: &mut egui::Ui,
+    state: &mut StudioState,
+    actions: &mut UiActions,
+    allow_dock_controls: bool,
+) {
+    let card_w = ui.available_width().clamp(186.0, 214.0);
+    ui.set_width(card_w);
+    ui.spacing_mut().item_spacing.y = 2.5;
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut state.color_panel_tab, 0, "Colors");
+        ui.selectable_value(&mut state.color_panel_tab, 1, "Palettes");
+        if allow_dock_controls {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                draw_right_panel_mode_controls(ui, &mut state.color_panel_mode, "Color & Palettes");
+            });
+        } else if state.color_panel_tab == 0 {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.selectable_value(&mut state.picker.mode, MixMode::Oklab, "Lab");
+                ui.selectable_value(&mut state.picker.mode, MixMode::Pigment, "KM");
+            });
+        }
+    });
+
+    if state.color_panel_tab == 1 {
+        draw_palettes_contents(ui, state, false, actions);
+        return;
+    }
+
+    if allow_dock_controls {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Mix").small().color(TEXT_MUTED));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.selectable_value(&mut state.picker.mode, MixMode::Oklab, "Lab");
+                ui.selectable_value(&mut state.picker.mode, MixMode::Pigment, "KM");
             });
         });
+    }
+
+    // Active edited swatch (Primary or Secondary).
+    let target_swatch = if state.edit_secondary_swatch {
+        &mut state.picker.secondary
+    } else {
+        &mut state.picker.primary
+    };
+    let [mut h, mut s, mut v] = linear_to_hsv(*target_swatch);
+    let hsv_id = ui.make_persistent_id("sloppaint_hsv_cache");
+    // Keep hue & saturation stable when V==0 or S==0 by caching in egui temp data.
+    let (cached_h, cached_s): (f32, f32) = ui.ctx().data(|d| d.get_temp(hsv_id).unwrap_or((h, s)));
+    if s < 0.002 {
+        h = cached_h;
+    }
+    if v < 0.002 {
+        h = cached_h;
+        s = cached_s;
+    }
+
+    let wheel_changed = draw_color_wheel_triangle(ui, &mut h, &mut s, &mut v);
+    let mut hsb_changed = wheel_changed;
+
+    hsb_changed |= draw_hue_gradient_slider(ui, "Hue", &mut h);
+    hsb_changed |= draw_sat_gradient_slider(ui, "Saturation", h, &mut s, v);
+    hsb_changed |= draw_val_gradient_slider(ui, "Brightness", h, s, &mut v);
+
+    ui.ctx().data_mut(|d| d.insert_temp(hsv_id, (h, s)));
+
+    if hsb_changed {
+        let updated = hsv_to_linear(h, s, v);
+        if state.edit_secondary_swatch {
+            state.picker.secondary = updated;
+        } else {
+            state.picker.primary = updated;
+        }
+    }
+
+    ui.add_space(2.0);
+    // Header row: Segmented Pigment Picker + Primary/Secondary swap circles.
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(format!("{} Segment Picker", state.picker.steps))
+                .small()
+                .color(TEXT_MUTED),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let sec_u8 = state.picker.secondary.to_srgb_u8();
+            let pri_u8 = state.picker.primary.to_srgb_u8();
+            if swatch_dot_button(
+                ui,
+                egui::Color32::from_rgb(sec_u8[0], sec_u8[1], sec_u8[2]),
+                state.edit_secondary_swatch,
+            )
+            .on_hover_text("Click to edit Secondary swatch")
+            .clicked()
+            {
+                state.edit_secondary_swatch = true;
+            }
+            if ui
+                .small_button("<>")
+                .on_hover_text("Swap Primary/Secondary")
+                .clicked()
+            {
+                state.picker.swap_swatches();
+            }
+            if swatch_dot_button(
+                ui,
+                egui::Color32::from_rgb(pri_u8[0], pri_u8[1], pri_u8[2]),
+                !state.edit_secondary_swatch,
+            )
+            .on_hover_text("Click to edit Primary swatch")
+            .clicked()
+            {
+                state.edit_secondary_swatch = false;
+            }
+        });
+    });
+
+    // Rounded segmented Kubelka-Munk strip.
+    let strip = state.picker.generate_bridge_strip();
+    let count = strip.len().max(1);
+    let strip_w = ui.available_width();
+    let (strip_rect, strip_resp) =
+        ui.allocate_exact_size(egui::vec2(strip_w, 17.0), egui::Sense::click_and_drag());
+    if ui.is_rect_visible(strip_rect) {
+        let p = ui.painter();
+        p.rect_filled(strip_rect, 6.0, BG_WELL);
+        let seg_w = strip_w / count as f32;
+        for (i, swatch) in strip.iter().enumerate() {
+            let t = if count > 1 {
+                i as f32 / (count - 1) as f32
+            } else {
+                0.5
+            };
+            let [r, g, b, _] = swatch.to_srgb_u8();
+            let col = egui::Color32::from_rgb(r, g, b);
+            let x0 = strip_rect.left() + seg_w * i as f32;
+            let seg_rect = egui::Rect::from_min_max(
+                egui::pos2(x0, strip_rect.top()),
+                egui::pos2(x0 + seg_w, strip_rect.bottom()),
+            );
+            let cr = if i == 0 {
+                egui::CornerRadius {
+                    nw: 6,
+                    sw: 6,
+                    ne: 0,
+                    se: 0,
+                }
+            } else if i + 1 == count {
+                egui::CornerRadius {
+                    nw: 0,
+                    sw: 0,
+                    ne: 6,
+                    se: 6,
+                }
+            } else {
+                egui::CornerRadius::ZERO
+            };
+            p.rect_filled(seg_rect, cr, col);
+            let selected = (state.picker.bridge_t - t).abs() <= (0.5 / count as f32);
+            if selected {
+                p.rect_stroke(
+                    seg_rect.shrink(1.0),
+                    3.0,
+                    egui::Stroke::new(2.0, egui::Color32::WHITE),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+    }
+    if (strip_resp.clicked() || strip_resp.dragged())
+        && let Some(ptr) = strip_resp.interact_pointer_pos()
+    {
+        let norm = ((ptr.x - strip_rect.left()) / strip_w).clamp(0.0, 1.0);
+        let snapped = if count > 1 {
+            (norm * (count - 1) as f32).round() / (count - 1) as f32
+        } else {
+            0.5
+        };
+        state.picker.set_bridge_t(snapped);
+    }
+
+    let [pr, pg, pb, _] = state.picker.picked_color().to_srgb_u8();
+    ui.horizontal(|ui| {
+        ui.monospace(egui::RichText::new(format!("#{pr:02X}{pg:02X}{pb:02X}")).small());
+        let mut t = state.picker.bridge_t;
+        if ui
+            .add(egui::Slider::new(&mut t, 0.0..=1.0).show_value(false))
+            .on_hover_text("Smooth bridge mix")
+            .changed()
+        {
+            state.picker.set_bridge_t(t);
+        }
+        if ui
+            .small_button("50%")
+            .on_hover_text("Snap bridge mix to the exact 50/50 midpoint")
+            .clicked()
+        {
+            state.picker.snap_exact_midpoint();
+        }
+    });
 }
 
 fn swatch_dot_button(ui: &mut egui::Ui, color: egui::Color32, selected: bool) -> egui::Response {
@@ -3472,235 +3847,246 @@ fn draw_layers_card(
     doc: &mut Document,
     actions: &mut UiActions,
 ) {
-    draw_layers_card_sized(ui, state, doc, actions, 140.0);
+    draw_layers_card_sized_ex(ui, state, doc, actions, 140.0, false);
 }
 
-fn draw_layers_card_sized(
+fn draw_layers_card_sized_ex(
     ui: &mut egui::Ui,
     state: &mut StudioState,
     doc: &mut Document,
     actions: &mut UiActions,
     scroll_max_h: f32,
+    allow_dock_controls: bool,
 ) {
-    let card_w = ui.available_width().clamp(186.0, 214.0);
     glass_card_frame()
         .inner_margin(egui::Margin::symmetric(8, 6))
         .show(ui, |ui| {
-            ui.set_width(card_w);
-            ui.spacing_mut().item_spacing.y = 3.0;
-            ui.horizontal(|ui| {
-                ui.label(brand_rich("Layers", 14.0));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .selectable_label(doc.value_check_overlay, "Gray")
-                        .on_hover_text("Toggle grayscale value check")
-                        .clicked()
-                    {
-                        doc.value_check_overlay = !doc.value_check_overlay;
-                        actions.recomposite_all = true;
-                    }
-                    if ui
-                        .small_button("ZIP")
-                        .on_hover_text("Export included layers as separate PNGs in a .zip archive")
-                        .clicked()
-                    {
-                        actions.export_layers_zip_dialog = true;
-                    }
-                });
-            });
+            draw_layers_card_contents(ui, state, doc, actions, scroll_max_h, allow_dock_controls);
+        });
+}
 
-            // Active Blend Mode + Opacity row matching mockup header above layer rows.
-            if let Some(layer) = doc.find_layer_mut(doc.active_layer) {
-                let before = layer.blend_mode;
-                egui::ComboBox::from_id_salt("sloppaint_layer_blend")
-                    .width(ui.available_width())
-                    .selected_text(format!("{:?}", layer.blend_mode))
-                    .show_ui(ui, |ui| {
-                        for mode in all_blend_modes() {
-                            ui.selectable_value(&mut layer.blend_mode, mode, format!("{mode:?}"));
-                        }
-                    });
-                if layer.blend_mode != before {
-                    actions.recomposite_all = true;
-                }
-
-                let mut op = layer.opacity;
-                if ui
-                    .add(
-                        egui::Slider::new(&mut op, 0.0..=1.0)
-                            .text("Opacity")
-                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-                    )
-                    .changed()
-                {
-                    layer.opacity = op;
-                    actions.recomposite_all = true;
-                }
+fn draw_layers_card_contents(
+    ui: &mut egui::Ui,
+    state: &mut StudioState,
+    doc: &mut Document,
+    actions: &mut UiActions,
+    scroll_max_h: f32,
+    allow_dock_controls: bool,
+) {
+    let card_w = ui.available_width().clamp(186.0, 214.0);
+    ui.set_width(card_w);
+    ui.spacing_mut().item_spacing.y = 3.0;
+    ui.horizontal(|ui| {
+        ui.label(brand_rich("Layers", 14.0));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if allow_dock_controls {
+                draw_right_panel_mode_controls(ui, &mut state.layers_panel_mode, "Layers");
             }
-
-            ui.add_space(2.0);
-            let mut active = doc.active_layer;
-            let mut changed = false;
-            let ctx = ui.ctx().clone();
-            let doc_size = state.document_size;
-            let ptr_pos = ctx.input(|i| i.pointer.interact_pos());
-            let ptr_down = ctx.input(|i| i.pointer.any_down());
-            let sec_clicked = ctx.input(|i| i.pointer.secondary_clicked());
-            let compact_ui = state
-                .mobile_compact_ui
-                .unwrap_or_else(|| ctx.content_rect().width() < 900.0);
-            let mut drag_ui = LayerDragUiState {
-                drag_source: state.layer_drag_source,
-                pending_drop: None,
-                open_context: None,
-                compact_ui,
-                ptr_pos,
-                sec_clicked,
-            };
-            let export_excluded = &mut state.export_excluded;
-            egui::ScrollArea::vertical()
-                .max_height(scroll_max_h)
-                .id_salt("sloppaint_layers_scroll")
-                .scroll_source(egui::scroll_area::ScrollSource::ALL)
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-                .show(ui, |ui| {
-                    draw_layer_rows(
-                        &ctx,
-                        doc_size,
-                        ui,
-                        &mut doc.layers,
-                        0,
-                        &mut active,
-                        export_excluded,
-                        false,
-                        &mut changed,
-                        &mut drag_ui,
-                    );
-                });
-            doc.active_layer = active;
-            state.layer_drag_source = drag_ui.drag_source;
-            if let Some((ctx_id, ctx_pos)) = drag_ui.open_context {
-                let frame_nr = ctx.cumulative_frame_nr();
-                state.layer_context_menu = Some((ctx_id, ctx_pos, frame_nr));
-                state.layer_rename_target = None;
-                doc.active_layer = ctx_id;
-            }
-            if let Some(src_id) = state.layer_drag_source {
-                if let Some(pos) = ptr_pos
-                    && ptr_down
-                {
-                    let src_name = doc
-                        .find_layer(src_id)
-                        .map(|l| l.name.clone())
-                        .unwrap_or_else(|| "Layer".to_string());
-                    let badge = match drag_ui.pending_drop {
-                        Some(LayerDropZone::GroupOnto(tid)) => {
-                            let tname = doc
-                                .find_layer(tid)
-                                .map(|l| l.name.as_str())
-                                .unwrap_or("Layer");
-                            format!("+ Group '{src_name}' onto '{tname}'")
-                        }
-                        Some(LayerDropZone::Above(_)) | Some(LayerDropZone::Below(_)) => {
-                            format!("Reorder '{src_name}'")
-                        }
-                        None => format!("Dragging '{src_name}'"),
-                    };
-                    egui::Area::new(egui::Id::unique("sloppaint_layer_drag_pill"))
-                        .fixed_pos(egui::pos2(pos.x + 14.0, pos.y + 10.0))
-                        .order(egui::Order::Tooltip)
-                        .interactable(false)
-                        .show(&ctx, |ui| {
-                            egui::Frame::popup(ui.style())
-                                .fill(BG_CARD)
-                                .stroke(egui::Stroke::new(1.2, ACCENT_VIOLET))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        egui::RichText::new(badge).size(11.5).color(TEXT_PRIMARY),
-                                    );
-                                });
-                        });
-                } else {
-                    if let Some(zone) = drag_ui.pending_drop {
-                        let applied = match zone {
-                            LayerDropZone::Above(target_id) => {
-                                doc.move_layer_relative(src_id, target_id, true)
-                            }
-                            LayerDropZone::Below(target_id) => {
-                                doc.move_layer_relative(src_id, target_id, false)
-                            }
-                            LayerDropZone::GroupOnto(target_id) => {
-                                doc.group_layers(src_id, target_id)
-                            }
-                        };
-                        if applied {
-                            changed = true;
-                        }
-                    }
-                    state.layer_drag_source = None;
-                }
-            }
-            if changed {
+            if ui
+                .selectable_label(doc.value_check_overlay, "Gray")
+                .on_hover_text("Toggle grayscale value check")
+                .clicked()
+            {
+                doc.value_check_overlay = !doc.value_check_overlay;
                 actions.recomposite_all = true;
             }
-
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui
-                    .small_button("+L")
-                    .on_hover_text("Add raster layer")
-                    .clicked()
-                {
-                    let n = doc.layers.len() + 1;
-                    doc.add_raster_layer(format!("Layer {n}"));
-                    actions.recomposite_all = true;
-                }
-                if ui
-                    .small_button("+Grp")
-                    .on_hover_text("Add layer group")
-                    .clicked()
-                {
-                    let n = doc.layers.len() + 1;
-                    let child_id = doc.alloc_id();
-                    let child = Layer::new_raster(child_id, format!("Group Layer {n}"));
-                    doc.add_group(format!("Group {n}"), vec![child]);
-                    doc.active_layer = child_id;
-                    actions.recomposite_all = true;
-                }
-                if ui
-                    .small_button("+Adj")
-                    .on_hover_text("Add Brightness/Contrast layer")
-                    .clicked()
-                {
-                    doc.add_adjustment_layer(
-                        "B/C Adj",
-                        ValueCorrection::BrightnessContrast {
-                            brightness: 0.0,
-                            contrast: 0.15,
-                        },
-                    );
-                    actions.recomposite_all = true;
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .small_button("v")
-                        .on_hover_text("Move layer down")
-                        .clicked()
-                        && doc.move_layer_down(doc.active_layer)
-                    {
-                        actions.recomposite_all = true;
-                    }
-                    if ui
-                        .small_button("^")
-                        .on_hover_text("Move layer up")
-                        .clicked()
-                        && doc.move_layer_up(doc.active_layer)
-                    {
-                        actions.recomposite_all = true;
-                    }
-                });
-            });
+            if ui
+                .small_button("ZIP")
+                .on_hover_text("Export included layers as separate PNGs in a .zip archive")
+                .clicked()
+            {
+                actions.export_layers_zip_dialog = true;
+            }
         });
+    });
+
+    // Active Blend Mode + Opacity row matching mockup header above layer rows.
+    if let Some(layer) = doc.find_layer_mut(doc.active_layer) {
+        let before = layer.blend_mode;
+        egui::ComboBox::from_id_salt("sloppaint_layer_blend")
+            .width(ui.available_width())
+            .selected_text(format!("{:?}", layer.blend_mode))
+            .show_ui(ui, |ui| {
+                for mode in all_blend_modes() {
+                    ui.selectable_value(&mut layer.blend_mode, mode, format!("{mode:?}"));
+                }
+            });
+        if layer.blend_mode != before {
+            actions.recomposite_all = true;
+        }
+
+        let mut op = layer.opacity;
+        if ui
+            .add(
+                egui::Slider::new(&mut op, 0.0..=1.0)
+                    .text("Opacity")
+                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+            )
+            .changed()
+        {
+            layer.opacity = op;
+            actions.recomposite_all = true;
+        }
+    }
+
+    ui.add_space(2.0);
+    let mut active = doc.active_layer;
+    let mut changed = false;
+    let ctx = ui.ctx().clone();
+    let doc_size = state.document_size;
+    let ptr_pos = ctx.input(|i| i.pointer.interact_pos());
+    let ptr_down = ctx.input(|i| i.pointer.any_down());
+    let sec_clicked = ctx.input(|i| i.pointer.secondary_clicked());
+    let compact_ui = state
+        .mobile_compact_ui
+        .unwrap_or_else(|| ctx.content_rect().width() < 900.0);
+    let mut drag_ui = LayerDragUiState {
+        drag_source: state.layer_drag_source,
+        pending_drop: None,
+        open_context: None,
+        compact_ui,
+        ptr_pos,
+        sec_clicked,
+    };
+    let export_excluded = &mut state.export_excluded;
+    egui::ScrollArea::vertical()
+        .max_height(scroll_max_h)
+        .id_salt("sloppaint_layers_scroll")
+        .scroll_source(egui::scroll_area::ScrollSource::ALL)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+        .show(ui, |ui| {
+            draw_layer_rows(
+                &ctx,
+                doc_size,
+                ui,
+                &mut doc.layers,
+                0,
+                &mut active,
+                export_excluded,
+                false,
+                &mut changed,
+                &mut drag_ui,
+            );
+        });
+    doc.active_layer = active;
+    state.layer_drag_source = drag_ui.drag_source;
+    if let Some((ctx_id, ctx_pos)) = drag_ui.open_context {
+        let frame_nr = ctx.cumulative_frame_nr();
+        state.layer_context_menu = Some((ctx_id, ctx_pos, frame_nr));
+        state.layer_rename_target = None;
+        doc.active_layer = ctx_id;
+    }
+    if let Some(src_id) = state.layer_drag_source {
+        if let Some(pos) = ptr_pos
+            && ptr_down
+        {
+            let src_name = doc
+                .find_layer(src_id)
+                .map(|l| l.name.clone())
+                .unwrap_or_else(|| "Layer".to_string());
+            let badge = match drag_ui.pending_drop {
+                Some(LayerDropZone::GroupOnto(tid)) => {
+                    let tname = doc
+                        .find_layer(tid)
+                        .map(|l| l.name.as_str())
+                        .unwrap_or("Layer");
+                    format!("+ Group '{src_name}' onto '{tname}'")
+                }
+                Some(LayerDropZone::Above(_)) | Some(LayerDropZone::Below(_)) => {
+                    format!("Reorder '{src_name}'")
+                }
+                None => format!("Dragging '{src_name}'"),
+            };
+            egui::Area::new(egui::Id::unique("sloppaint_layer_drag_pill"))
+                .fixed_pos(egui::pos2(pos.x + 14.0, pos.y + 10.0))
+                .order(egui::Order::Tooltip)
+                .interactable(false)
+                .show(&ctx, |ui| {
+                    egui::Frame::popup(ui.style())
+                        .fill(BG_CARD)
+                        .stroke(egui::Stroke::new(1.2, ACCENT_VIOLET))
+                        .show(ui, |ui| {
+                            ui.label(egui::RichText::new(badge).size(11.5).color(TEXT_PRIMARY));
+                        });
+                });
+        } else {
+            if let Some(zone) = drag_ui.pending_drop {
+                let applied = match zone {
+                    LayerDropZone::Above(target_id) => {
+                        doc.move_layer_relative(src_id, target_id, true)
+                    }
+                    LayerDropZone::Below(target_id) => {
+                        doc.move_layer_relative(src_id, target_id, false)
+                    }
+                    LayerDropZone::GroupOnto(target_id) => doc.group_layers(src_id, target_id),
+                };
+                if applied {
+                    changed = true;
+                }
+            }
+            state.layer_drag_source = None;
+        }
+    }
+    if changed {
+        actions.recomposite_all = true;
+    }
+
+    ui.separator();
+    ui.horizontal(|ui| {
+        if ui
+            .small_button("+L")
+            .on_hover_text("Add raster layer")
+            .clicked()
+        {
+            let n = doc.layers.len() + 1;
+            doc.add_raster_layer(format!("Layer {n}"));
+            actions.recomposite_all = true;
+        }
+        if ui
+            .small_button("+Grp")
+            .on_hover_text("Add layer group")
+            .clicked()
+        {
+            let n = doc.layers.len() + 1;
+            let child_id = doc.alloc_id();
+            let child = Layer::new_raster(child_id, format!("Group Layer {n}"));
+            doc.add_group(format!("Group {n}"), vec![child]);
+            doc.active_layer = child_id;
+            actions.recomposite_all = true;
+        }
+        if ui
+            .small_button("+Adj")
+            .on_hover_text("Add Brightness/Contrast layer")
+            .clicked()
+        {
+            doc.add_adjustment_layer(
+                "B/C Adj",
+                ValueCorrection::BrightnessContrast {
+                    brightness: 0.0,
+                    contrast: 0.15,
+                },
+            );
+            actions.recomposite_all = true;
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .small_button("v")
+                .on_hover_text("Move layer down")
+                .clicked()
+                && doc.move_layer_down(doc.active_layer)
+            {
+                actions.recomposite_all = true;
+            }
+            if ui
+                .small_button("^")
+                .on_hover_text("Move layer up")
+                .clicked()
+                && doc.move_layer_up(doc.active_layer)
+            {
+                actions.recomposite_all = true;
+            }
+        });
+    });
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8922,6 +9308,8 @@ mod tests {
             autosave_enabled: false,
             autosave_interval_secs: 240,
             color_panel_tab: 1,
+            color_panel_mode: RightPanelMode::Floating,
+            layers_panel_mode: RightPanelMode::Collapsed,
             mobile_compact_ui: Some(false),
             ..Default::default()
         };
@@ -8937,11 +9325,18 @@ mod tests {
         assert!(!dst.autosave_enabled);
         assert_eq!(dst.autosave_interval_secs, 240);
         assert_eq!(dst.color_panel_tab, 1);
+        assert_eq!(dst.color_panel_mode, RightPanelMode::Floating);
+        assert_eq!(dst.layers_panel_mode, RightPanelMode::Collapsed);
         assert_eq!(dst.mobile_compact_ui, Some(false));
 
         // Corrupt values fall back cleanly without panicking.
-        apply_workspace_layout(&mut dst, "autosave_interval_secs=abc\nunknown_key=123\n");
+        apply_workspace_layout(
+            &mut dst,
+            "autosave_interval_secs=abc\ncolor_panel_mode=bogus\nlayers_panel_mode=nope\nunknown_key=123\n",
+        );
         assert_eq!(dst.autosave_interval_secs, 240);
+        assert_eq!(dst.color_panel_mode, RightPanelMode::Floating);
+        assert_eq!(dst.layers_panel_mode, RightPanelMode::Collapsed);
 
         assert!(toast_is_error_message(
             "PSD import error: malformed signature"
@@ -9079,5 +9474,57 @@ mod tests {
             DialogKind::OpenFontFile,
             Path::new("font.woff")
         ));
+    }
+
+    #[test]
+    fn non_compact_right_panels_render_across_all_dock_modes() {
+        let ctx = crate::sloppaint_egui_context();
+        let modes = [
+            RightPanelMode::Docked,
+            RightPanelMode::Floating,
+            RightPanelMode::Collapsed,
+        ];
+        for color_mode in modes {
+            for layers_mode in modes {
+                for color_tab in [0u8, 1u8] {
+                    let mut state = StudioState {
+                        show_home_screen: false,
+                        mobile_compact_ui: Some(false),
+                        color_panel_tab: color_tab,
+                        color_panel_mode: color_mode,
+                        layers_panel_mode: layers_mode,
+                        ..Default::default()
+                    };
+                    let mut doc = Document::new(64, 64).unwrap();
+                    let mut timeline = Timeline::new(2, 12.0).unwrap();
+                    let mut mesh_3d = rulers_3d::builtin_mannequin();
+                    let selection = SelectionMask::default();
+                    let overlay = CanvasOverlay::default();
+                    let raw = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1280.0, 800.0),
+                        )),
+                        ..Default::default()
+                    };
+                    let mut out = ctx.run_ui(raw, |ui| {
+                        let _ = draw_studio_ui(
+                            ui,
+                            &mut state,
+                            &mut doc,
+                            &mut timeline,
+                            &mut mesh_3d,
+                            &selection,
+                            &overlay,
+                        );
+                    });
+                    assert!(
+                        !out.shapes.is_empty(),
+                        "expected rendered shapes for ({color_mode:?}, {layers_mode:?}, tab={color_tab})"
+                    );
+                    out.textures_delta.clear();
+                }
+            }
+        }
     }
 }
