@@ -211,6 +211,39 @@ impl TileGrid {
         Self::default()
     }
 
+    /// Returns the union of all [`TileCoord`]s whose bounding square overlaps at least
+    /// one finite, positive-radius dab (`ceil` + Euclidean tile division).
+    #[must_use]
+    pub fn touched_tiles(dabs: &[wet_paint::BrushDabGpu]) -> Vec<TileCoord> {
+        let mut set = std::collections::HashSet::new();
+        let ts = TILE_SIZE as i32;
+        for dab in dabs {
+            if !dab.radius.is_finite()
+                || dab.radius <= 0.0
+                || !dab.pos[0].is_finite()
+                || !dab.pos[1].is_finite()
+            {
+                continue;
+            }
+            let min_x = (dab.pos[0] - dab.radius).floor() as i32;
+            let max_x = (dab.pos[0] + dab.radius).ceil() as i32;
+            let min_y = (dab.pos[1] - dab.radius).floor() as i32;
+            let max_y = (dab.pos[1] + dab.radius).ceil() as i32;
+
+            let tmin_x = min_x.div_euclid(ts);
+            let tmax_x = max_x.div_euclid(ts);
+            let tmin_y = min_y.div_euclid(ts);
+            let tmax_y = max_y.div_euclid(ts);
+
+            for ty in tmin_y..=tmax_y {
+                for tx in tmin_x..=tmax_x {
+                    set.insert(TileCoord { x: tx, y: ty });
+                }
+            }
+        }
+        set.into_iter().collect()
+    }
+
     /// Maps canvas pixel `(px, py)` to its tile plus the local pixel offset
     /// inside that tile.
     ///

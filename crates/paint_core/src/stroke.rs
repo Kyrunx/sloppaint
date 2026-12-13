@@ -1,17 +1,11 @@
 //! Stroke geometry: centripetal Catmull-Rom interpolation with arc-length
-//! even dab spacing, plus tile dispatch for the GPU pipeline.
-//!
-//! The engine turns a stream of [`StylusPoint`]s into evenly spaced
-//! [`BrushDabGpu`]s and records every [`TileCoord`] the dabs touch, so the
-//! renderer knows which tiles to synchronize with the GPU.
-
-use std::collections::HashSet;
+//! even dab spacing and pure CPU dab dynamics expansion.
 
 use glam::Vec2;
 
 use crate::{
-    TileCoord, TileGrid,
-    wet_paint::{BrushDabGpu, BrushPresetParams, StylusPoint},
+    TileGrid,
+    wet_paint::{BrushDabGpu, BrushPresetParams, BrushReservoir, StylusPoint, WetSurface},
 };
 
 /// Dense samples taken per Catmull-Rom segment before arc-length
@@ -29,9 +23,6 @@ const MAX_DABS_PER_STROKE: usize = 65_536;
 #[derive(Debug, Clone, Default)]
 pub struct StrokeEngine {
     points: Vec<StylusPoint>,
-    /// Every tile touched by dispatched dabs. Accumulates across strokes
-    /// until [`Self::clear`] is called.
-    pub affected_tiles: HashSet<TileCoord>,
 }
 
 impl StrokeEngine {
@@ -49,10 +40,9 @@ impl StrokeEngine {
         self.points.push(point);
     }
 
-    /// Drops all samples and tile records, ready for a new stroke.
+    /// Drops all samples, ready for a new stroke.
     pub fn clear(&mut self) {
         self.points.clear();
-        self.affected_tiles.clear();
     }
 
     /// The raw stylus samples of the current stroke.
@@ -101,30 +91,6 @@ impl StrokeEngine {
                 }
             })
             .collect()
-    }
-
-    /// Same as [`Self::dabs`], but also records every tile each dab covers
-    /// into [`Self::affected_tiles`].
-    pub fn dispatch(
-        &mut self,
-        params: &BrushPresetParams,
-        loaded_color: [f32; 4],
-    ) -> Vec<BrushDabGpu> {
-        let dabs = self.dabs(params, loaded_color);
-        for dab in &dabs {
-            let center = Vec2::new(dab.pos[0], dab.pos[1]);
-            let min_x = (center.x - dab.radius).floor() as i32;
-            let max_x = (center.x + dab.radius).floor() as i32;
-            let min_y = (center.y - dab.radius).floor() as i32;
-            let max_y = (center.y + dab.radius).floor() as i32;
-            for py in min_y..=max_y {
-                for px in min_x..=max_x {
-                    let (coord, _, _) = TileGrid::canvas_to_tile(px, py);
-                    self.affected_tiles.insert(coord);
-                }
-            }
-        }
-        dabs
     }
 
     /// Densely samples the centripetal Catmull-Rom spline through the
@@ -270,6 +236,380 @@ fn resample_evenly(samples: &[(Vec2, f32)], spacing: f32) -> Vec<(Vec2, f32)> {
     out
 }
 
+/// Pure brush-dynamics parameters controlling dab scatter, taper, color jitter,
+/// and shape orientation during [`expand_dabs`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DabDynamics {
+    pub stabilization: f32,
+    pub count: u32,
+    pub count_jitter: f32,
+    pub scatter: f32,
+    pub scatter_both_axes: bool,
+    pub size_jitter: f32,
+    pub opacity_jitter: f32,
+    pub flow_jitter: f32,
+    pub taper_start: f32,
+    pub taper_end: f32,
+    pub taper_size: f32,
+    pub taper_opacity: f32,
+    pub angle_deg: f32,
+    pub follow_direction: bool,
+    pub angle_jitter_deg: f32,
+    pub roundness: f32,
+    pub roundness_jitter: f32,
+    pub min_roundness: f32,
+    pub flip_x: bool,
+    pub flip_y: bool,
+    pub flip_x_jitter: bool,
+    pub flip_y_jitter: bool,
+    pub secondary_color_mix: f32,
+    pub hue_jitter: f32,
+    pub saturation_jitter: f32,
+    pub brightness_jitter: f32,
+}
+
+impl Default for DabDynamics {
+    fn default() -> Self {
+        Self {
+            stabilization: 0.0,
+            count: 1,
+            count_jitter: 0.0,
+            scatter: 0.0,
+            scatter_both_axes: false,
+            size_jitter: 0.0,
+            opacity_jitter: 0.0,
+            flow_jitter: 0.0,
+            taper_start: 0.0,
+            taper_end: 0.0,
+            taper_size: 1.0,
+            taper_opacity: 1.0,
+            angle_deg: 0.0,
+            follow_direction: false,
+            angle_jitter_deg: 0.0,
+            roundness: 1.0,
+            roundness_jitter: 0.0,
+            min_roundness: 0.02,
+            flip_x: false,
+            flip_y: false,
+            flip_x_jitter: false,
+            flip_y_jitter: false,
+            secondary_color_mix: 0.0,
+            hue_jitter: 0.0,
+            saturation_jitter: 0.0,
+            brightness_jitter: 0.0,
+        }
+    }
+}
+
+/// Output of [`expand_dabs`]: GPU dabs paired with per-dab shape vectors
+/// `[angle_rad, roundness, flip_bits, 0.0]`.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ExpandedDabs {
+    pub dabs: Vec<BrushDabGpu>,
+    pub shapes: Vec<[f32; 4]>,
+}
+
+/// Mutable progression state carried across incremental stroke flushes.
+#[derive(Debug, Clone)]
+pub struct DabExpansionState {
+    pub dispatched_count: usize,
+    pub last_dab_pos: Option<Vec2>,
+    pub stroke_seed: u32,
+    pub step_counter: u32,
+    pub tilt: [f32; 2],
+}
+
+/// Samples wet pigment from `grid` at integer canvas coordinates `(px, py)`.
+#[must_use]
+pub fn sample_wet_surface(grid: &TileGrid, px: i32, py: i32) -> Option<WetSurface> {
+    let (coord, lx, ly) = TileGrid::canvas_to_tile(px, py);
+    let tile = grid.get_tile(coord)?;
+    let medium = tile.get_medium(lx, ly).ok()?;
+    let pixel = tile.get_pixel(lx, ly).ok()?;
+    if medium.wetness <= 0.0 || pixel[3] <= 0.05 {
+        return None;
+    }
+    Some(WetSurface {
+        wetness: medium.wetness * pixel[3].clamp(0.0, 1.0),
+        pigment: pixel,
+    })
+}
+
+/// Blends stroke input smoothly toward `raw` according to `stabilization` (`0..=1`).
+#[must_use]
+pub fn stabilize_point(prev: Vec2, raw: Vec2, stabilization: f32) -> Vec2 {
+    let s = stabilization.clamp(0.0, 1.0);
+    if s <= 0.001 {
+        return raw;
+    }
+    let alpha = 1.0 - s * 0.88;
+    prev.lerp(raw, alpha)
+}
+
+/// Computes `(size_scale, opacity_scale)` for start/end stroke taper at normalized `progress`.
+#[must_use]
+pub fn stroke_taper_factors(
+    progress: f32,
+    taper_start: f32,
+    taper_end: f32,
+    min_size: f32,
+    min_opacity: f32,
+) -> (f32, f32) {
+    let mut t = 1.0f32;
+    if taper_start > 0.001 && progress < taper_start {
+        t = t.min((progress / taper_start).clamp(0.0, 1.0));
+    }
+    if taper_end > 0.001 && (1.0 - progress) < taper_end {
+        t = t.min(((1.0 - progress) / taper_end).clamp(0.0, 1.0));
+    }
+    let size_mul = min_size + (1.0 - min_size) * t;
+    let opac_mul = min_opacity + (1.0 - min_opacity) * t;
+    (size_mul.clamp(0.05, 1.0), opac_mul.clamp(0.0, 1.0))
+}
+
+/// Applies deterministic HSB jitter (`dh`, `ds`, `dv`) to linear-RGB `rgb`.
+#[must_use]
+pub fn apply_hsb_jitter(rgb: [f32; 3], dh: f32, ds: f32, dv: f32) -> [f32; 3] {
+    let r = rgb[0].clamp(0.0, 1.0);
+    let g = rgb[1].clamp(0.0, 1.0);
+    let b = rgb[2].clamp(0.0, 1.0);
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    let delta = max_c - min_c;
+
+    let mut h = if delta <= 1e-6 {
+        0.0
+    } else if (max_c - r).abs() <= 1e-6 {
+        ((g - b) / delta).rem_euclid(6.0) / 6.0
+    } else if (max_c - g).abs() <= 1e-6 {
+        ((b - r) / delta + 2.0) / 6.0
+    } else {
+        ((r - g) / delta + 4.0) / 6.0
+    };
+    let mut s = if max_c <= 1e-6 { 0.0 } else { delta / max_c };
+    let mut v = max_c;
+
+    h = (h + dh * 0.5).rem_euclid(1.0);
+    s = (s + ds).clamp(0.0, 1.0);
+    v = (v + dv * 0.5).clamp(0.0, 1.0);
+
+    let i = (h * 6.0).floor() as i32;
+    let f = h * 6.0 - i as f32;
+    let p = v * (1.0 - s);
+    let q = v * (1.0 - f * s);
+    let t = v * (1.0 - (1.0 - f) * s);
+    match i.rem_euclid(6) {
+        0 => [v, t, p],
+        1 => [q, v, p],
+        2 => [p, v, t],
+        3 => [p, q, v],
+        4 => [t, p, v],
+        _ => [v, p, q],
+    }
+}
+
+fn shape_pickup_curve(raw: f32) -> f32 {
+    let u = raw.clamp(0.0, 1.0);
+    u * u * 0.12 + u * 0.12
+}
+
+fn dab_hash_u32(seed: u32, step: u32, channel: u32) -> u32 {
+    let mut x = seed ^ step.wrapping_mul(0x9E37_79B9) ^ channel.wrapping_mul(0x85EB_CA6B);
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7FEB_352D);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846C_A68B);
+    x ^ (x >> 16)
+}
+
+fn dab_hash_unipolar(seed: u32, step: u32, channel: u32) -> f32 {
+    (dab_hash_u32(seed, step, channel) & 0x00FF_FFFF) as f32 / 16_777_215.0
+}
+
+fn dab_hash_bipolar(seed: u32, step: u32, channel: u32) -> f32 {
+    dab_hash_unipolar(seed, step, channel) * 2.0 - 1.0
+}
+
+/// Expands pending stroke dabs from `engine` with brush dynamics, wet-paint
+/// reservoir pickup/depletion, HSB/secondary mixing, and symmetry duplication.
+#[allow(clippy::too_many_arguments)]
+pub fn expand_dabs<S>(
+    engine: &StrokeEngine,
+    params: &BrushPresetParams,
+    dyn_cfg: &DabDynamics,
+    reservoir: &mut BrushReservoir,
+    secondary_rgb: [f32; 3],
+    grid: Option<&TileGrid>,
+    include_tail: bool,
+    state: &mut DabExpansionState,
+    mut symmetry_points: S,
+) -> ExpandedDabs
+where
+    S: FnMut(Vec2) -> Vec<Vec2>,
+{
+    let all_dabs = engine.dabs(params, reservoir.loaded_color);
+    let target_end = if include_tail {
+        all_dabs.len()
+    } else {
+        all_dabs.len().saturating_sub(1)
+    };
+    if target_end <= state.dispatched_count {
+        return ExpandedDabs::default();
+    }
+
+    let new_count = target_end - state.dispatched_count;
+    let dabs_per_step = dyn_cfg.count.clamp(1, 8) as usize;
+    let mut out = ExpandedDabs {
+        dabs: Vec::with_capacity(new_count * dabs_per_step),
+        shapes: Vec::with_capacity(new_count * dabs_per_step),
+    };
+
+    let total_len = all_dabs.len().max(1);
+    for (rel_idx, &base_dab) in all_dabs
+        .iter()
+        .enumerate()
+        .take(target_end)
+        .skip(state.dispatched_count)
+    {
+        let dab_pos = Vec2::new(base_dab.pos[0], base_dab.pos[1]);
+        let prev_pos = state.last_dab_pos.unwrap_or(dab_pos);
+        let dt_px = state
+            .last_dab_pos
+            .map_or(0.0, |prev| (dab_pos - prev).length());
+        let tangent = if rel_idx > 0 {
+            dab_pos - Vec2::new(all_dabs[rel_idx - 1].pos[0], all_dabs[rel_idx - 1].pos[1])
+        } else if rel_idx + 1 < all_dabs.len() {
+            Vec2::new(all_dabs[rel_idx + 1].pos[0], all_dabs[rel_idx + 1].pos[1]) - dab_pos
+        } else {
+            dab_pos - prev_pos
+        };
+        state.last_dab_pos = Some(dab_pos);
+
+        let tangent_angle = if tangent.length_squared() > 1e-4 {
+            tangent.y.atan2(tangent.x)
+        } else {
+            0.0
+        };
+        let perp = if tangent.length_squared() > 1e-4 {
+            let n = tangent.normalize();
+            Vec2::new(-n.y, n.x)
+        } else {
+            Vec2::Y
+        };
+        let fwd = Vec2::new(-perp.y, perp.x);
+
+        let surface = grid.and_then(|g| {
+            sample_wet_surface(g, dab_pos.x.round() as i32, dab_pos.y.round() as i32)
+        });
+        let mut reservoir_params = *params;
+        reservoir_params.pickup_rate = shape_pickup_curve(params.pickup_rate);
+        let remaining = reservoir.step_pickup_and_deplete(&reservoir_params, dt_px, surface);
+
+        let prog = rel_idx as f32 / (total_len.saturating_sub(1).max(1) as f32);
+        let (taper_r, taper_a) = stroke_taper_factors(
+            prog,
+            dyn_cfg.taper_start,
+            dyn_cfg.taper_end,
+            dyn_cfg.taper_size,
+            dyn_cfg.taper_opacity,
+        );
+
+        let c_rand = dab_hash_unipolar(state.stroke_seed, state.step_counter, 0);
+        let effective_count = if dyn_cfg.count_jitter > 0.0 {
+            let drop_f = 1.0 - dyn_cfg.count_jitter * c_rand;
+            ((dyn_cfg.count as f32 * drop_f).round() as usize).clamp(1, 8)
+        } else {
+            dabs_per_step
+        };
+
+        for sub in 0..effective_count {
+            let sub_salt = state.step_counter.wrapping_mul(17) ^ (sub as u32).wrapping_mul(97);
+            let r_scat1 = dab_hash_bipolar(state.stroke_seed, sub_salt, 1);
+            let r_scat2 = dab_hash_bipolar(state.stroke_seed, sub_salt, 2);
+            let r_size = dab_hash_unipolar(state.stroke_seed, sub_salt, 3);
+            let r_opac = dab_hash_unipolar(state.stroke_seed, sub_salt, 4);
+            let r_flow = dab_hash_unipolar(state.stroke_seed, sub_salt, 5);
+            let r_ang = dab_hash_bipolar(state.stroke_seed, sub_salt, 6);
+            let r_rnd = dab_hash_unipolar(state.stroke_seed, sub_salt, 7);
+            let r_fx = dab_hash_unipolar(state.stroke_seed, sub_salt, 8);
+            let r_fy = dab_hash_unipolar(state.stroke_seed, sub_salt, 9);
+            let r_sec = dab_hash_unipolar(state.stroke_seed, sub_salt, 10);
+            let r_h = dab_hash_bipolar(state.stroke_seed, sub_salt, 11);
+            let r_s = dab_hash_bipolar(state.stroke_seed, sub_salt, 12);
+            let r_v = dab_hash_bipolar(state.stroke_seed, sub_salt, 13);
+
+            let scatter_dist = dyn_cfg.scatter * base_dab.radius * 2.0;
+            let mut pos = dab_pos + perp * (r_scat1 * scatter_dist);
+            if dyn_cfg.scatter_both_axes {
+                pos += fwd * (r_scat2 * scatter_dist);
+            }
+
+            let size_scale = (1.0 - dyn_cfg.size_jitter * r_size).clamp(0.05, 1.0) * taper_r;
+            let opac_scale = (1.0 - dyn_cfg.opacity_jitter * r_opac).clamp(0.0, 1.0) * taper_a;
+            let flow_scale = (1.0 - dyn_cfg.flow_jitter * r_flow).clamp(0.0, 1.0);
+
+            let mut rgb = [
+                reservoir.loaded_color[0],
+                reservoir.loaded_color[1],
+                reservoir.loaded_color[2],
+            ];
+            if dyn_cfg.secondary_color_mix > 0.0 {
+                let t = (dyn_cfg.secondary_color_mix * r_sec).clamp(0.0, 1.0);
+                rgb = [
+                    rgb[0] + (secondary_rgb[0] - rgb[0]) * t,
+                    rgb[1] + (secondary_rgb[1] - rgb[1]) * t,
+                    rgb[2] + (secondary_rgb[2] - rgb[2]) * t,
+                ];
+            }
+            if dyn_cfg.hue_jitter > 0.0
+                || dyn_cfg.saturation_jitter > 0.0
+                || dyn_cfg.brightness_jitter > 0.0
+            {
+                rgb = apply_hsb_jitter(
+                    rgb,
+                    r_h * dyn_cfg.hue_jitter,
+                    r_s * dyn_cfg.saturation_jitter,
+                    r_v * dyn_cfg.brightness_jitter,
+                );
+            }
+
+            let mut dab = base_dab;
+            dab.pos = [pos.x, pos.y];
+            dab.radius = (base_dab.radius * size_scale).max(0.5);
+            dab.color = [rgb[0], rgb[1], rgb[2], opac_scale];
+            dab.flow = (base_dab.flow * (0.15 + 0.85 * remaining) * flow_scale).clamp(0.0, 1.0);
+
+            let base_angle = dyn_cfg.angle_deg.to_radians()
+                + state.tilt[0] * 0.35
+                + if dyn_cfg.follow_direction {
+                    tangent_angle
+                } else {
+                    0.0
+                }
+                + (r_ang * 0.5 * dyn_cfg.angle_jitter_deg.to_radians());
+
+            let rnd = (dyn_cfg.roundness * (1.0 - dyn_cfg.roundness_jitter * r_rnd))
+                .max(dyn_cfg.min_roundness.min(dyn_cfg.roundness))
+                .clamp(0.02, 1.0);
+
+            let fx = dyn_cfg.flip_x ^ (dyn_cfg.flip_x_jitter && r_fx > 0.5);
+            let fy = dyn_cfg.flip_y ^ (dyn_cfg.flip_y_jitter && r_fy > 0.5);
+            let flip_bits = (u32::from(fx) | (u32::from(fy) << 1)) as f32;
+
+            for sym_pos in symmetry_points(pos) {
+                let mut sym_dab = dab;
+                sym_dab.pos = [sym_pos.x, sym_pos.y];
+                out.dabs.push(sym_dab);
+                out.shapes.push([base_angle, rnd, flip_bits, 0.0]);
+            }
+        }
+        state.step_counter = state.step_counter.wrapping_add(1);
+    }
+
+    state.dispatched_count = target_end;
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,62 +717,162 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_covers_tiles_at_boundaries_and_negative_coords() {
-        let mut engine = StrokeEngine::new();
-        // Stroke centered on the origin: its dabs (radius 15) reach into
-        // all four tiles around (0, 0).
-        engine.push_point(point(-5.0, -5.0, 1.0));
-        engine.push_point(point(5.0, 5.0, 1.0));
-        let params = BrushPresetParams {
-            radius_px: 15.0,
-            spacing_ratio: 0.5,
-            ..Default::default()
-        };
-        let dabs = engine.dispatch(&params, BLUE);
-        assert!(!dabs.is_empty());
+    fn touched_tiles_covers_boundaries_negative_coords_and_skips_zero_radius() {
+        use crate::TileCoord;
 
-        let mut expected = vec![
-            TileCoord { x: -1, y: -1 },
-            TileCoord { x: 0, y: -1 },
-            TileCoord { x: -1, y: 0 },
-            TileCoord { x: 0, y: 0 },
-        ];
-        expected.sort_by_key(|c| (c.x, c.y));
-        let mut actual: Vec<TileCoord> = engine.affected_tiles.iter().copied().collect();
-        actual.sort_by_key(|c| (c.x, c.y));
-        assert_eq!(actual, expected);
+        let make_dab = |x: f32, y: f32, r: f32| BrushDabGpu {
+            pos: [x, y],
+            radius: r,
+            hardness: 0.8,
+            color: BLUE,
+            flow: 1.0,
+            wetness: 0.5,
+            impasto: 0.5,
+            pickup_mix: 0.5,
+        };
+
+        // Origin dab spans all 4 surrounding tiles.
+        let mut origin_tiles = TileGrid::touched_tiles(&[make_dab(0.0, 0.0, 10.0)]);
+        origin_tiles.sort_by_key(|c| (c.x, c.y));
+        assert_eq!(
+            origin_tiles,
+            vec![
+                TileCoord { x: -1, y: -1 },
+                TileCoord { x: -1, y: 0 },
+                TileCoord { x: 0, y: -1 },
+                TileCoord { x: 0, y: 0 },
+            ]
+        );
+
+        // Exact boundary dab with max_x in (256.0, 257.0] includes tile column 1 (`ceil()`).
+        let mut boundary = TileGrid::touched_tiles(&[make_dab(255.8, 10.0, 0.5)]);
+        boundary.sort_by_key(|c| (c.x, c.y));
+        assert_eq!(
+            boundary,
+            vec![TileCoord { x: 0, y: 0 }, TileCoord { x: 1, y: 0 }]
+        );
+
+        // Zero, negative, and non-finite radii/coords touch nothing.
+        assert!(
+            TileGrid::touched_tiles(&[
+                make_dab(10.0, 10.0, 0.0),
+                make_dab(10.0, 10.0, -3.0),
+                make_dab(f32::NAN, 10.0, 5.0),
+            ])
+            .is_empty()
+        );
+
+        // Single interior dab stays inside tile (1, 1).
+        assert_eq!(
+            TileGrid::touched_tiles(&[make_dab(300.0, 300.0, 3.0)]),
+            vec![TileCoord { x: 1, y: 1 }]
+        );
     }
 
     #[test]
-    fn dispatch_stays_in_single_interior_tile() {
-        let mut engine = StrokeEngine::new();
-        engine.push_point(point(300.0, 300.0, 1.0));
-        engine.push_point(point(310.0, 310.0, 1.0));
-        let params = BrushPresetParams {
-            radius_px: 3.0,
-            spacing_ratio: 0.5,
-            ..Default::default()
-        };
-        engine.dispatch(&params, BLUE);
-        assert_eq!(engine.affected_tiles.len(), 1);
-        assert!(engine.affected_tiles.contains(&TileCoord { x: 1, y: 1 }));
-    }
-
-    #[test]
-    fn clear_resets_points_and_tiles() {
+    fn clear_resets_points() {
         let mut engine = StrokeEngine::new();
         engine.push_point(point(300.0, 300.0, 1.0));
         engine.push_point(point(310.0, 310.0, 1.0));
         let params = test_params();
-        engine.dispatch(&params, BLUE);
+        assert!(!engine.dabs(&params, BLUE).is_empty());
         assert!(!engine.is_empty());
-        assert!(!engine.affected_tiles.is_empty());
 
         engine.clear();
         assert!(engine.is_empty());
         assert!(engine.points().is_empty());
-        assert!(engine.affected_tiles.is_empty());
         assert!(engine.dabs(&params, BLUE).is_empty());
+    }
+
+    #[test]
+    fn sample_wet_surface_taper_and_hsb_jitter_work() {
+        let mut grid = TileGrid::new();
+        assert!(sample_wet_surface(&grid, 10, 10).is_none());
+
+        grid.set_pixel(10, 10, [0.9, 0.8, 0.1, 1.0]);
+        let (coord, lx, ly) = TileGrid::canvas_to_tile(10, 10);
+        let tile = grid.get_or_create_tile(coord);
+        let mut m = tile.get_medium(lx, ly).unwrap();
+        m.wetness = 0.75;
+        tile.set_medium(lx, ly, m).unwrap();
+
+        let wet = sample_wet_surface(&grid, 10, 10).unwrap();
+        assert!((wet.wetness - 0.75).abs() < 1e-6);
+        assert_eq!(wet.pigment, [0.9, 0.8, 0.1, 1.0]);
+
+        let p = stabilize_point(Vec2::ZERO, Vec2::new(100.0, 0.0), 0.5);
+        assert!(p.x > 50.0 && p.x < 100.0);
+
+        let (sz, op) = stroke_taper_factors(0.0, 0.4, 0.4, 0.1, 0.25);
+        assert!((sz - 0.1).abs() < 1e-5 && (op - 0.25).abs() < 1e-5);
+        let (sz_mid, op_mid) = stroke_taper_factors(0.5, 0.4, 0.4, 0.1, 0.25);
+        assert!((sz_mid - 1.0).abs() < 1e-5 && (op_mid - 1.0).abs() < 1e-5);
+
+        let shifted = apply_hsb_jitter([1.0, 0.0, 0.0], 0.6667, 0.0, 0.0);
+        assert!(shifted[1] > 0.5 && shifted[0] < 0.2);
+    }
+
+    #[test]
+    fn expand_dabs_is_deterministic_applies_taper_scatter_and_symmetry() {
+        let mut engine = StrokeEngine::new();
+        engine.push_point(point(100.0, 100.0, 1.0));
+        engine.push_point(point(200.0, 100.0, 1.0));
+        let params = test_params();
+        let dyn_cfg = DabDynamics {
+            scatter: 0.8,
+            scatter_both_axes: true,
+            taper_start: 0.25,
+            taper_end: 0.25,
+            taper_size: 0.2,
+            taper_opacity: 0.3,
+            ..Default::default()
+        };
+
+        let run = |seed: u32, mirror: bool| {
+            let mut res = BrushReservoir::new();
+            res.load(BLUE, 1.0);
+            let mut st = DabExpansionState {
+                dispatched_count: 0,
+                last_dab_pos: None,
+                stroke_seed: seed,
+                step_counter: 0,
+                tilt: [0.0, 0.0],
+            };
+            expand_dabs(
+                &engine,
+                &params,
+                &dyn_cfg,
+                &mut res,
+                [1.0, 0.0, 0.0],
+                None,
+                true,
+                &mut st,
+                |p| {
+                    if mirror {
+                        vec![p, Vec2::new(500.0 - p.x, p.y)]
+                    } else {
+                        vec![p]
+                    }
+                },
+            )
+        };
+
+        let a1 = run(42, false);
+        let a2 = run(42, false);
+        let b = run(99, false);
+        let sym = run(42, true);
+
+        // Seed determinism: identical inputs yield bit-identical dabs and shapes.
+        assert_eq!(a1, a2);
+        assert_ne!(a1.dabs[1].pos, b.dabs[1].pos);
+        // Start & end taper reduces edge opacity/radius relative to the stroke midpoint.
+        let mid = a1.dabs.len() / 2;
+        assert!(a1.dabs[0].radius < a1.dabs[mid].radius);
+        assert!(a1.dabs[0].color[3] < a1.dabs[mid].color[3]);
+        // Symmetry duplicates every dab and mirrors X coordinate cleanly.
+        assert_eq!(sym.dabs.len(), a1.dabs.len() * 2);
+        assert_eq!(sym.shapes.len(), sym.dabs.len());
+        assert!((sym.dabs[1].pos[0] - (500.0 - a1.dabs[0].pos[0])).abs() < 1e-4);
     }
 
     #[test]

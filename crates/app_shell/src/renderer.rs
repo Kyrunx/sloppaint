@@ -18,8 +18,10 @@ use layer_psd::{
     CanvasBackground, Document, Layer, LayerId, LayerKind, apply_correction_to_grid, export_psd,
     import_psd,
 };
-use paint_core::stroke::StrokeEngine;
-use paint_core::wet_paint::{BrushDabGpu, BrushReservoir, StylusPoint, WetSurface};
+use paint_core::stroke::{
+    DabDynamics, DabExpansionState, StrokeEngine, expand_dabs, stabilize_point,
+};
+use paint_core::wet_paint::{BrushReservoir, StylusPoint};
 use paint_core::{TileCoord, TileGrid};
 use rulers_3d::{
     Mesh3D, SnapStrokeLock, builtin_mannequin, load_mesh_file, render_mesh_to_rgba,
@@ -35,7 +37,7 @@ use winit::window::Window;
 use crate::AppError;
 use crate::native_dialog::{DialogKind, PendingDialog};
 use crate::paint_gpu::{
-    Camera2D, CanvasBgParams, DabRenderOptions, DabShapeGpu, PaintGpuPipeline, ReadbackError,
+    Camera2D, CanvasBgParams, DabRenderOptions, PaintGpuPipeline, ReadbackError,
 };
 use crate::profiling::FrameProfiler;
 use crate::ref_3d_gpu::Ref3dGpuPipeline;
@@ -357,12 +359,8 @@ struct ActiveBrushStroke {
     alpha_lock: bool,
     engine: StrokeEngine,
     reservoir: BrushReservoir,
-    dispatched_count: usize,
-    last_dab_pos: Option<Vec2>,
     stabilized_pos: Vec2,
-    stroke_seed: u32,
-    step_counter: u32,
-    tilt: [f32; 2],
+    expansion: DabExpansionState,
     tx: EditTransaction,
 }
 
@@ -1385,13 +1383,15 @@ impl Renderer {
                 alpha_lock,
                 engine,
                 reservoir,
-                dispatched_count: 0,
-                last_dab_pos: None,
                 stabilized_pos: canvas_pos,
-                stroke_seed: (timestamp_ms as u32)
-                    ^ (self.studio.total_strokes as u32).wrapping_mul(2_654_435_761),
-                step_counter: 0,
-                tilt,
+                expansion: DabExpansionState {
+                    dispatched_count: 0,
+                    last_dab_pos: None,
+                    stroke_seed: (timestamp_ms as u32)
+                        ^ (self.studio.total_strokes as u32).wrapping_mul(2_654_435_761),
+                    step_counter: 0,
+                    tilt,
+                },
                 tx: EditTransaction::new("Brush", active_id),
             });
             self.flush_stroke_dabs(true);
@@ -1502,7 +1502,7 @@ impl Renderer {
                     .snap_stroke_point(anchor, canvas_pos, &mut self.snap_lock);
             let pos = stabilize_point(stroke.stabilized_pos, snapped, stab);
             stroke.stabilized_pos = pos;
-            stroke.tilt = tilt;
+            stroke.expansion.tilt = tilt;
             stroke.engine.push_point(StylusPoint {
                 pos,
                 pressure: pressure.clamp(0.05, 1.0),
@@ -1668,203 +1668,57 @@ impl Renderer {
             return;
         };
         let params = &self.studio.brush;
-        let dyn_cfg = self.studio.brush_dynamics.clone();
+        let dyn_cfg = dab_dynamics_from_brush(&self.studio.brush_dynamics);
+        let dyn_render = &self.studio.brush_dynamics;
         let secondary = self.studio.picker.secondary;
-        let all_dabs = stroke.engine.dabs(params, stroke.reservoir.loaded_color);
-
-        let target_end = if include_tail {
-            all_dabs.len()
-        } else {
-            all_dabs.len().saturating_sub(1)
-        };
-        if target_end <= stroke.dispatched_count {
-            return;
-        }
-
-        let new_count = target_end - stroke.dispatched_count;
-        let dabs_per_step = dyn_cfg.count.clamp(1, 8) as usize;
-        let mut prepared: Vec<BrushDabGpu> = Vec::with_capacity(new_count * dabs_per_step);
-        let mut prepared_shapes: Vec<DabShapeGpu> = Vec::with_capacity(new_count * dabs_per_step);
         let layer_id = stroke.tx.layer_id;
         let alpha_lock = stroke.alpha_lock;
 
-        let grid_ref = self.doc.find_layer(layer_id).and_then(|l| match &l.kind {
-            LayerKind::Raster(g) => Some(g),
-            LayerKind::Group { .. } | LayerKind::Adjustment(_) => None,
-        });
-
-        let total_len = all_dabs.len().max(1);
-        for rel_idx in stroke.dispatched_count..target_end {
-            let base_dab = all_dabs[rel_idx];
-            let dab_pos = Vec2::new(base_dab.pos[0], base_dab.pos[1]);
-            let prev_pos = stroke.last_dab_pos.unwrap_or(dab_pos);
-            let dt_px = stroke
-                .last_dab_pos
-                .map_or(0.0, |prev| (dab_pos - prev).length());
-            let tangent = if rel_idx > 0 {
-                dab_pos - Vec2::new(all_dabs[rel_idx - 1].pos[0], all_dabs[rel_idx - 1].pos[1])
-            } else if rel_idx + 1 < all_dabs.len() {
-                Vec2::new(all_dabs[rel_idx + 1].pos[0], all_dabs[rel_idx + 1].pos[1]) - dab_pos
-            } else {
-                dab_pos - prev_pos
-            };
-            stroke.last_dab_pos = Some(dab_pos);
-
-            let tangent_angle = if tangent.length_squared() > 1e-4 {
-                tangent.y.atan2(tangent.x)
-            } else {
-                0.0
-            };
-            let perp = if tangent.length_squared() > 1e-4 {
-                let n = tangent.normalize();
-                Vec2::new(-n.y, n.x)
-            } else {
-                Vec2::Y
-            };
-            let fwd = Vec2::new(-perp.y, perp.x);
-
-            let surface = grid_ref.and_then(|g| {
-                sample_wet_surface(g, dab_pos.x.round() as i32, dab_pos.y.round() as i32)
+        let expanded = {
+            let grid_ref = self.doc.find_layer(layer_id).and_then(|l| match &l.kind {
+                LayerKind::Raster(g) => Some(g),
+                LayerKind::Group { .. } | LayerKind::Adjustment(_) => None,
             });
-            let mut reservoir_params = *params;
-            reservoir_params.pickup_rate = shape_pickup_curve(params.pickup_rate);
-            let remaining =
-                stroke
-                    .reservoir
-                    .step_pickup_and_deplete(&reservoir_params, dt_px, surface);
-
-            // Compute start/end taper envelope across current known stroke arc.
-            let prog = rel_idx as f32 / (total_len.saturating_sub(1).max(1) as f32);
-            let (taper_r, taper_a) = stroke_taper_factors(
-                prog,
-                dyn_cfg.taper_start,
-                dyn_cfg.taper_end,
-                dyn_cfg.taper_size,
-                dyn_cfg.taper_opacity,
-            );
-
-            // Determine randomized count per step.
-            let c_rand = dab_hash_unipolar(stroke.stroke_seed, stroke.step_counter, 0);
-            let effective_count = if dyn_cfg.count_jitter > 0.0 {
-                let drop_f = 1.0 - dyn_cfg.count_jitter * c_rand;
-                ((dyn_cfg.count as f32 * drop_f).round() as usize).clamp(1, 8)
-            } else {
-                dabs_per_step
-            };
-
-            for sub in 0..effective_count {
-                let sub_salt = stroke.step_counter.wrapping_mul(17) ^ (sub as u32).wrapping_mul(97);
-                let r_scat1 = dab_hash_bipolar(stroke.stroke_seed, sub_salt, 1);
-                let r_scat2 = dab_hash_bipolar(stroke.stroke_seed, sub_salt, 2);
-                let r_size = dab_hash_unipolar(stroke.stroke_seed, sub_salt, 3);
-                let r_opac = dab_hash_unipolar(stroke.stroke_seed, sub_salt, 4);
-                let r_flow = dab_hash_unipolar(stroke.stroke_seed, sub_salt, 5);
-                let r_ang = dab_hash_bipolar(stroke.stroke_seed, sub_salt, 6);
-                let r_rnd = dab_hash_unipolar(stroke.stroke_seed, sub_salt, 7);
-                let r_fx = dab_hash_unipolar(stroke.stroke_seed, sub_salt, 8);
-                let r_fy = dab_hash_unipolar(stroke.stroke_seed, sub_salt, 9);
-                let r_sec = dab_hash_unipolar(stroke.stroke_seed, sub_salt, 10);
-                let r_h = dab_hash_bipolar(stroke.stroke_seed, sub_salt, 11);
-                let r_s = dab_hash_bipolar(stroke.stroke_seed, sub_salt, 12);
-                let r_v = dab_hash_bipolar(stroke.stroke_seed, sub_salt, 13);
-
-                let scatter_dist = dyn_cfg.scatter * base_dab.radius * 2.0;
-                let mut pos = dab_pos + perp * (r_scat1 * scatter_dist);
-                if dyn_cfg.scatter_both_axes {
-                    pos += fwd * (r_scat2 * scatter_dist);
-                }
-
-                let size_scale = (1.0 - dyn_cfg.size_jitter * r_size).clamp(0.05, 1.0) * taper_r;
-                let opac_scale = (1.0 - dyn_cfg.opacity_jitter * r_opac).clamp(0.0, 1.0) * taper_a;
-                let flow_scale = (1.0 - dyn_cfg.flow_jitter * r_flow).clamp(0.0, 1.0);
-
-                let mut rgb = [
-                    stroke.reservoir.loaded_color[0],
-                    stroke.reservoir.loaded_color[1],
-                    stroke.reservoir.loaded_color[2],
-                ];
-                if dyn_cfg.secondary_color_mix > 0.0 {
-                    let t = (dyn_cfg.secondary_color_mix * r_sec).clamp(0.0, 1.0);
-                    rgb = [
-                        rgb[0] + (secondary.r - rgb[0]) * t,
-                        rgb[1] + (secondary.g - rgb[1]) * t,
-                        rgb[2] + (secondary.b - rgb[2]) * t,
-                    ];
-                }
-                if dyn_cfg.hue_jitter > 0.0
-                    || dyn_cfg.saturation_jitter > 0.0
-                    || dyn_cfg.brightness_jitter > 0.0
-                {
-                    rgb = apply_hsb_jitter(
-                        rgb,
-                        r_h * dyn_cfg.hue_jitter,
-                        r_s * dyn_cfg.saturation_jitter,
-                        r_v * dyn_cfg.brightness_jitter,
-                    );
-                }
-
-                let mut dab = base_dab;
-                dab.pos = [pos.x, pos.y];
-                dab.radius = (base_dab.radius * size_scale).max(0.5);
-                dab.color = [rgb[0], rgb[1], rgb[2], opac_scale];
-                dab.flow = (base_dab.flow * (0.15 + 0.85 * remaining) * flow_scale).clamp(0.0, 1.0);
-
-                let base_angle = dyn_cfg.angle_deg.to_radians()
-                    + stroke.tilt[0] * 0.35
-                    + if dyn_cfg.follow_direction {
-                        tangent_angle
-                    } else {
-                        0.0
-                    }
-                    + (r_ang * 0.5 * dyn_cfg.angle_jitter_deg.to_radians());
-
-                let rnd = (dyn_cfg.roundness * (1.0 - dyn_cfg.roundness_jitter * r_rnd))
-                    .max(dyn_cfg.min_roundness.min(dyn_cfg.roundness))
-                    .clamp(0.02, 1.0);
-
-                let fx = dyn_cfg.flip_x ^ (dyn_cfg.flip_x_jitter && r_fx > 0.5);
-                let fy = dyn_cfg.flip_y ^ (dyn_cfg.flip_y_jitter && r_fy > 0.5);
-                let flip_bits = (u32::from(fx) | (u32::from(fy) << 1)) as f32;
-
-                for sym_pos in self.studio.ruler.transform_symmetry_points(pos) {
-                    let mut sym_dab = dab;
-                    sym_dab.pos = [sym_pos.x, sym_pos.y];
-                    prepared.push(sym_dab);
-                    prepared_shapes.push([base_angle, rnd, flip_bits, 0.0]);
-                }
-            }
-            stroke.step_counter = stroke.step_counter.wrapping_add(1);
+            expand_dabs(
+                &stroke.engine,
+                params,
+                &dyn_cfg,
+                &mut stroke.reservoir,
+                [secondary.r, secondary.g, secondary.b],
+                grid_ref,
+                include_tail,
+                &mut stroke.expansion,
+                |pos| self.studio.ruler.transform_symmetry_points(pos),
+            )
+        };
+        if expanded.dabs.is_empty() {
+            return;
         }
-
-        stroke.dispatched_count = target_end;
 
         // Snapshot pre-stroke tiles in HistoryBuilder before GPU writes/readback.
-        let candidate_tiles = crate::paint_gpu::tiles_touched_by_dabs(&prepared);
-        if let Some(g) = grid_ref {
-            stroke.tx.snapshot(g, &candidate_tiles);
-        }
-
+        let candidate_tiles = TileGrid::touched_tiles(&expanded.dabs);
         let render_opts = DabRenderOptions {
             alpha_lock,
-            anti_alias: dyn_cfg.anti_alias,
-            grain_moving: dyn_cfg.grain_moving,
-            grain_invert: dyn_cfg.grain_invert,
-            grain_scale: dyn_cfg.grain_scale,
-            grain_depth: dyn_cfg.grain_depth,
-            grain_contrast: dyn_cfg.grain_contrast,
-            wet_edges: dyn_cfg.wet_edges,
+            anti_alias: dyn_render.anti_alias,
+            grain_moving: dyn_render.grain_moving,
+            grain_invert: dyn_render.grain_invert,
+            grain_scale: dyn_render.grain_scale,
+            grain_depth: dyn_render.grain_depth,
+            grain_contrast: dyn_render.grain_contrast,
+            wet_edges: dyn_render.wet_edges,
         };
         let touched = if let Some(layer) = self.doc.find_layer_mut(layer_id)
             && let LayerKind::Raster(grid) = &mut layer.kind
         {
+            stroke.tx.snapshot(grid, &candidate_tiles);
             self.paint_gpu.dispatch_dabs_on_layer_full(
                 &self.device,
                 &self.queue,
                 grid,
                 layer_id,
                 render_opts,
-                &prepared_shapes,
-                &prepared,
+                &expanded.shapes,
+                &expanded.dabs,
             )
         } else {
             Vec::new()
@@ -4999,106 +4853,34 @@ impl Renderer {
     }
 }
 
-fn sample_wet_surface(grid: &TileGrid, px: i32, py: i32) -> Option<WetSurface> {
-    let (coord, lx, ly) = TileGrid::canvas_to_tile(px, py);
-    let tile = grid.get_tile(coord)?;
-    let medium = tile.get_medium(lx, ly).ok()?;
-    let pixel = tile.get_pixel(lx, ly).ok()?;
-    if medium.wetness <= 0.0 || pixel[3] <= 0.05 {
-        return None;
-    }
-    Some(WetSurface {
-        wetness: medium.wetness * pixel[3].clamp(0.0, 1.0),
-        pigment: pixel,
-    })
-}
-
-fn shape_pickup_curve(raw: f32) -> f32 {
-    let u = raw.clamp(0.0, 1.0);
-    u * u * 0.12 + u * 0.12
-}
-
-fn stabilize_point(prev: Vec2, raw: Vec2, stabilization: f32) -> Vec2 {
-    let s = stabilization.clamp(0.0, 1.0);
-    if s <= 0.001 {
-        return raw;
-    }
-    let alpha = 1.0 - s * 0.88;
-    prev.lerp(raw, alpha)
-}
-
-fn dab_hash_u32(seed: u32, step: u32, channel: u32) -> u32 {
-    let mut x = seed ^ step.wrapping_mul(0x9E37_79B9) ^ channel.wrapping_mul(0x85EB_CA6B);
-    x ^= x >> 16;
-    x = x.wrapping_mul(0x7FEB_352D);
-    x ^= x >> 15;
-    x = x.wrapping_mul(0x846C_A68B);
-    x ^ (x >> 16)
-}
-
-fn dab_hash_unipolar(seed: u32, step: u32, channel: u32) -> f32 {
-    (dab_hash_u32(seed, step, channel) & 0x00FF_FFFF) as f32 / 16_777_215.0
-}
-
-fn dab_hash_bipolar(seed: u32, step: u32, channel: u32) -> f32 {
-    dab_hash_unipolar(seed, step, channel) * 2.0 - 1.0
-}
-
-fn stroke_taper_factors(
-    progress: f32,
-    taper_start: f32,
-    taper_end: f32,
-    min_size: f32,
-    min_opacity: f32,
-) -> (f32, f32) {
-    let mut t = 1.0f32;
-    if taper_start > 0.001 && progress < taper_start {
-        t = t.min((progress / taper_start).clamp(0.0, 1.0));
-    }
-    if taper_end > 0.001 && (1.0 - progress) < taper_end {
-        t = t.min(((1.0 - progress) / taper_end).clamp(0.0, 1.0));
-    }
-    let size_mul = min_size + (1.0 - min_size) * t;
-    let opac_mul = min_opacity + (1.0 - min_opacity) * t;
-    (size_mul.clamp(0.05, 1.0), opac_mul.clamp(0.0, 1.0))
-}
-
-fn apply_hsb_jitter(rgb: [f32; 3], dh: f32, ds: f32, dv: f32) -> [f32; 3] {
-    let r = rgb[0].clamp(0.0, 1.0);
-    let g = rgb[1].clamp(0.0, 1.0);
-    let b = rgb[2].clamp(0.0, 1.0);
-    let max_c = r.max(g).max(b);
-    let min_c = r.min(g).min(b);
-    let delta = max_c - min_c;
-
-    let mut h = if delta <= 1e-6 {
-        0.0
-    } else if (max_c - r).abs() <= 1e-6 {
-        ((g - b) / delta).rem_euclid(6.0) / 6.0
-    } else if (max_c - g).abs() <= 1e-6 {
-        ((b - r) / delta + 2.0) / 6.0
-    } else {
-        ((r - g) / delta + 4.0) / 6.0
-    };
-    let mut s = if max_c <= 1e-6 { 0.0 } else { delta / max_c };
-    let mut v = max_c;
-
-    h = (h + dh * 0.5).rem_euclid(1.0);
-    s = (s + ds).clamp(0.0, 1.0);
-    v = (v + dv * 0.5).clamp(0.0, 1.0);
-
-    let i = (h * 6.0).floor() as i32;
-    let f = h * 6.0 - i as f32;
-    let p = v * (1.0 - s);
-    let q = v * (1.0 - f * s);
-    let t = v * (1.0 - (1.0 - f) * s);
-    match i.rem_euclid(6) {
-        0 => [v, t, p],
-        1 => [q, v, p],
-        2 => [p, v, t],
-        3 => [p, q, v],
-        4 => [t, p, v],
-        _ => [v, p, q],
+fn dab_dynamics_from_brush(d: &brush_io::BrushDynamics) -> DabDynamics {
+    DabDynamics {
+        stabilization: d.stabilization,
+        count: d.count,
+        count_jitter: d.count_jitter,
+        scatter: d.scatter,
+        scatter_both_axes: d.scatter_both_axes,
+        size_jitter: d.size_jitter,
+        opacity_jitter: d.opacity_jitter,
+        flow_jitter: d.flow_jitter,
+        taper_start: d.taper_start,
+        taper_end: d.taper_end,
+        taper_size: d.taper_size,
+        taper_opacity: d.taper_opacity,
+        angle_deg: d.angle_deg,
+        follow_direction: d.follow_direction,
+        angle_jitter_deg: d.angle_jitter_deg,
+        roundness: d.roundness,
+        roundness_jitter: d.roundness_jitter,
+        min_roundness: d.min_roundness,
+        flip_x: d.flip_x,
+        flip_y: d.flip_y,
+        flip_x_jitter: d.flip_x_jitter,
+        flip_y_jitter: d.flip_y_jitter,
+        secondary_color_mix: d.secondary_color_mix,
+        hue_jitter: d.hue_jitter,
+        saturation_jitter: d.saturation_jitter,
+        brightness_jitter: d.brightness_jitter,
     }
 }
 
@@ -5335,40 +5117,6 @@ mod tests {
         assert_eq!(clamp_size(0, 0), (1, 1));
         assert_eq!(clamp_size(800, 600), (800, 600));
         assert_eq!(clamp_size(0, 600), (1, 600));
-    }
-
-    #[test]
-    fn sample_wet_surface_detects_wet_pigment() {
-        let mut grid = TileGrid::new();
-        assert!(sample_wet_surface(&grid, 10, 10).is_none());
-
-        grid.set_pixel(10, 10, [0.9, 0.8, 0.1, 1.0]);
-        let (coord, lx, ly) = TileGrid::canvas_to_tile(10, 10);
-        let tile = grid.get_or_create_tile(coord);
-        let mut m = tile.get_medium(lx, ly).unwrap();
-        m.wetness = 0.75;
-        tile.set_medium(lx, ly, m).unwrap();
-
-        let wet = sample_wet_surface(&grid, 10, 10).unwrap();
-        assert!((wet.wetness - 0.75).abs() < 1e-6);
-        assert_eq!(wet.pigment, [0.9, 0.8, 0.1, 1.0]);
-    }
-
-    #[test]
-    fn stabilizer_taper_and_hsb_jitter_behave_accurately() {
-        let p = stabilize_point(Vec2::ZERO, Vec2::new(100.0, 0.0), 0.5);
-        assert!(p.x > 50.0 && p.x < 100.0);
-
-        let (sz, op) = stroke_taper_factors(0.0, 0.4, 0.4, 0.1, 0.25);
-        assert!((sz - 0.1).abs() < 1e-5 && (op - 0.25).abs() < 1e-5);
-        let (sz_mid, op_mid) = stroke_taper_factors(0.5, 0.4, 0.4, 0.1, 0.25);
-        assert!((sz_mid - 1.0).abs() < 1e-5 && (op_mid - 1.0).abs() < 1e-5);
-
-        let shifted = apply_hsb_jitter([1.0, 0.0, 0.0], 0.6667, 0.0, 0.0);
-        assert!(
-            shifted[1] > 0.5 && shifted[0] < 0.2,
-            "shifted red hue: {shifted:?}"
-        );
     }
 
     #[test]

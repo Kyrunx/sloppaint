@@ -1174,7 +1174,7 @@ impl PaintGpuPipeline {
         if dabs.is_empty() {
             return Vec::new();
         }
-        let touched = tiles_touched_by_dabs(dabs);
+        let touched = TileGrid::touched_tiles(dabs);
         if touched.is_empty() {
             return Vec::new();
         }
@@ -2046,34 +2046,6 @@ fn adjustment_to_params(corr: &ValueCorrection, opacity: f32) -> Option<Composit
     }
 }
 
-/// Computes the unique [`TileCoord`]s overlapped by `dabs`.
-#[must_use]
-pub fn tiles_touched_by_dabs(dabs: &[BrushDabGpu]) -> Vec<TileCoord> {
-    let mut set = HashSet::new();
-    let ts = TILE_SIZE as i32;
-    for dab in dabs {
-        if dab.radius <= 0.0 {
-            continue;
-        }
-        let min_x = (dab.pos[0] - dab.radius).floor() as i32;
-        let max_x = (dab.pos[0] + dab.radius).ceil() as i32;
-        let min_y = (dab.pos[1] - dab.radius).floor() as i32;
-        let max_y = (dab.pos[1] + dab.radius).ceil() as i32;
-
-        let tmin_x = min_x.div_euclid(ts);
-        let tmax_x = max_x.div_euclid(ts);
-        let tmin_y = min_y.div_euclid(ts);
-        let tmax_y = max_y.div_euclid(ts);
-
-        for ty in tmin_y..=tmax_y {
-            for tx in tmin_x..=tmax_x {
-                set.insert(TileCoord { x: tx, y: ty });
-            }
-        }
-    }
-    set.into_iter().collect()
-}
-
 /// Creates the tiled-background texture. `None` (or a zero-length slice)
 /// yields a 1x1 opaque-white fallback so non-textured background modes always
 /// have a valid, neutral binding. Pixels are 8-bit sRGB RGBA; the `Rgba8UnormSrgb`
@@ -2226,7 +2198,7 @@ pub(crate) mod tests {
             impasto: 0.5,
             pickup_mix: 0.5,
         };
-        let mut coords = tiles_touched_by_dabs(&[dab]);
+        let mut coords = TileGrid::touched_tiles(&[dab]);
         coords.sort_by_key(|c| (c.x, c.y));
         assert_eq!(
             coords,
@@ -3430,7 +3402,7 @@ pub(crate) mod tests {
             });
         }
         let coords: Vec<TileCoord> = if let Some(grid) = doc.active_raster_mut() {
-            let touched = tiles_touched_by_dabs(&dabs);
+            let touched = TileGrid::touched_tiles(&dabs);
             pipe.dispatch_dabs_on_layer(&device, &queue, grid, active_id, false, &dabs);
             touched
         } else {
