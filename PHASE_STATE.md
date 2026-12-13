@@ -1,8 +1,8 @@
 # PHASE_STATE.md
 
 - **Current Phase:** Audit Remediation & Architecture Hardening (2026-12-12 Review, Batches 1–13)
-- **Current Batch:** Pending Batch 1 (`audit/batch-1`)
-- **Last Clean Commit:** `0233f0f` (`main`, v0.93 pre-release; `cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace`: 230 passed / 1 ignored)
+- **Current Batch:** Pending Batch 2 (`audit/batch-2`)
+- **Last Clean Commit:** `86df6cd` (`audit/batch-1`, Batch 1 complete; `cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace`: 233 passed / 1 ignored)
 
 ## Completed Foundation (Phases 0–7)
 - [x] **Phases 0–7:** Workspace crates (`paint_core`, `paint_pigment`, `brush_io`, `tools_engine`, `layer_psd`, `anim_timeline`, `rulers_3d`, `app_shell`), Kubelka-Munk 8-band mixer, core tools + undo, `.abr`/`.sut`/`.psd`, timeline, perspective rulers + `.obj`/`.fbx` bone posing, and 5-platform shell.
@@ -27,7 +27,7 @@
 ## Active Roadmap (Audit Remediation — Batches 1–13, from `.afk/2026-12-12.md`)
 *Do not reorder batches without checking `deps`. Work on `audit/batch-N`; gate each batch with `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`.*
 
-- [ ] **Batch 1 — User-visible bug quick fixes** (`app_shell`, `android/`, `ios/`; deps: none): route tool-session `end_stroke` through `recomposite_tiles` (keeps onion ghosts + sets `tex_3d_paint_dirty`), guard 2/3-finger touch undo/redo on `text_session_active`, fix Android `KIND_OPEN_FONT_FILE = 21` guard + extensions, add `#[cfg(target_os = "ios")] #[unsafe(no_mangle)] pub extern "C" fn sloppaint_ios_main() -> i32` + rebuild xcframework (`llvm-nm` verify + decide `.a` tracking), update `pointer_pos` from primary touch for text placement.
+- [x] **Batch 1 — User-visible bug quick fixes** (`app_shell`, `android/`, `ios/`; deps: none): route tool-session `end_stroke` through `recomposite_tiles` (keeps onion ghosts + sets `tex_3d_paint_dirty`), guard 2/3-finger touch undo/redo on `text_session_active`, fix Android `KIND_OPEN_FONT_FILE = 21` guard + extensions, add `#[cfg(target_os = "ios")] #[unsafe(no_mangle)] pub extern "C" fn sloppaint_ios_main() -> i32` + rebuild xcframework (`llvm-nm` verify + `.a` kept committed with regen note), update `pointer_pos` from primary touch for text placement. *(Gate: `cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace` **233 passed / 0 failed / 1 ignored**; `javac` + `llvm-nm` verified, mobile device runtime unverified on Linux.)*
 - [ ] **Batch 2 — `TileGrid` owns tile lifecycle & dirty protocol** (`paint_core`, `tools_engine`, `layer_psd`, `app_shell`; deps: none, before Batches 3–5): add `CanvasTile::mark_dirty()` and `TileGrid::{remove_tile, insert_tile, get_tile_mut, mark_coords_dirty}`; demote/remove `tiles_mut()`; keep single clean protocol; rewrite 8 consumer sites (fixes ghost text preview bug in `text_session::restore_tiles`); add headless `paint_core` lifecycle tests.
 - [ ] **Batch 3 — Single-owner undo/commit orchestration** (`tools_engine`, `app_shell`; deps: Batch 2): batch `readback_layer_tiles` into one encoder/staging buffer returning `Result<(), ReadbackError>` (abort history push on failure); give `HistoryStack` a grid-resolver trait to own full dispatch (retire dead `undo_on`/shallow primitives); introduce one shell orchestrator owning `HistoryBuilder` + touched tiles + recomposite hook (structural `commit_brush_stroke()` readback-before-finish; fold text `originals` restore).
 - [ ] **Batch 4 — Stroke math in pure crate** (`paint_core`, `app_shell`; deps: Batch 2): promote single `ceil`/`div_euclid` `TileGrid::touched_tiles` (delete dead `StrokeEngine::dispatch`/`affected_tiles`), extract pure `expand_dabs` dynamics/symmetry with unit tests.
@@ -57,7 +57,7 @@
 
 ## Active Blockers & Next Action
 - **Blockers:** None.
-- **Next command / batch:** Start `audit/batch-1` (Batch 1 — User-visible bug quick fixes); baseline `0233f0f` verified (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`: 230 passed / 1 ignored).
+- **Next command / batch:** Start `audit/batch-2` (Batch 2 — `TileGrid` owns tile lifecycle & dirty protocol); Batch 1 gate on `audit/batch-1` (`86df6cd`) passed (`cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace`: 233 passed / 0 failed / 1 ignored).
 - **Note:** Phase D locked contracts: `tools_engine::{TextRasterizer, TextBoxSpec, TextAlign, TextCommit, TextLayout (incl. `caret_positions`), ToolsError}`; `Layer::text_data`; `.slop` v2 flag `V2_HEADER_HAS_TEXT` (0x02) + font-table section (hash-verified, deflate); `anim_timeline::slop_font_asset_id`; `app_shell::text_session::ActiveTextSession`; bundled fallback font `app_shell/src/fonts/DejaVuSans.ttf` (`DEFAULT_TEXT_FONT_BYTES`); `T` = Text, `Ctrl+T` = Transform.
 - **Note:** Phase B v2 asset table (`anim_timeline/src/project_v2.rs`: `AssetTable`, FNV-1a-64, planar f16/RGBA8 helpers) is reusable infrastructure for embedded texture blobs (used by C.2 tiled background).
 - **Note:** C.2 background contract locked: `CanvasBackground` in `paint_core` (modes 0=checkerboard/1=solid/2=tiled), `Document.background` is the source of truth propagated to all `frame_docs`; GPU bg texture at `canvas_compose` group-1 bindings 2/3; `.slop` v2 flag `V2_HEADER_HAS_BACKGROUND` (0x01) gates persistence.
