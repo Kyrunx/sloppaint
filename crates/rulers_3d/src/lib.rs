@@ -8,14 +8,14 @@ pub mod skeleton;
 
 use thiserror::Error;
 
-pub use mesh_io::{load_mesh_file, parse_fbx_bytes, parse_mtl_str, parse_obj_str};
+pub use mesh_io::load_mesh_file;
 pub use perspective::{
     GuideKind, GuideSegment, PerspectiveMode, PerspectiveRuler, SnapStrokeLock, SymmetryMode,
 };
 pub use skeleton::{
-    BlendShape3D, Camera3D, GpuVertex3D, Joint3D, Mesh3D, MeshHit3D, MeshPart3D, Skeleton3D,
-    SkinWeight, Transform3D, builtin_mannequin, raycast_vertices_to_uv, render_mesh_to_rgba,
-    render_turntable_frames,
+    BlendShape3D, Camera3D, DEFAULT_MATERIAL_COLOR, DEFAULT_NORMAL, GpuVertex3D, Joint3D, Mesh3D,
+    MeshHit3D, MeshPart3D, RotationOrder, Skeleton3D, SkinWeight, Transform3D, builtin_mannequin,
+    raycast_vertices_to_uv, render_mesh_to_rgba, render_turntable_frames,
 };
 
 /// Typed errors returned by `rulers_3d` mesh parsers and rigging solvers.
@@ -32,6 +32,10 @@ pub enum Ruler3dError {
     /// Malformed, truncated, or unsupported `.fbx` payload.
     #[error("malformed FBX data: {0}")]
     MalformedFbx(String),
+
+    /// Unsupported 3D model file extension.
+    #[error("unsupported 3D format: {0}")]
+    UnsupportedFormat(String),
 
     /// Invalid joint index or degenerate bone chain passed to FK/IK solver.
     #[error("invalid skeleton rig operation: {0}")]

@@ -7,6 +7,75 @@ use glam::{EulerRot, Mat4, Quat, Vec3};
 
 use crate::Ruler3dError;
 
+/// Default material albedo (`sRGB/linear neutral warm gray`) used when an OBJ/FBX omits material diffuse color.
+pub const DEFAULT_MATERIAL_COLOR: [f32; 4] = [0.80, 0.80, 0.82, 1.0];
+
+/// Default upward surface normal used when smooth normal fallback initializes vertices.
+pub const DEFAULT_NORMAL: [f32; 3] = [0.0, 1.0, 0.0];
+
+/// Euler rotation composition convention for [`Transform3D`].
+///
+/// FBX declares the axis applied *first* (`Xyz` applies X, then Y, then Z -> matrix
+/// product `Rz * Ry * Rx`), whereas [`RotationOrder::Zxy`] matches `glam`'s
+/// intrinsic `EulerRot::YXZ` `(y, x, z)` convention used by interactive mannequin rigs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RotationOrder {
+    /// Intrinsic `YXZ` (`glam` `(y, x, z)` == extrinsic `ZXY` / FBX `eEulerZXY`).
+    #[default]
+    Zxy,
+    Xyz,
+    Xzy,
+    Yzx,
+    Yxz,
+    Zyx,
+    /// FBX `eSphericXYZ` — not a true Euler composition; treated as `Xyz`.
+    Spherical,
+}
+
+impl RotationOrder {
+    /// Maps an FBX `eEulerRotationOrder` integer code (`0..=6`) into [`RotationOrder`].
+    #[must_use]
+    pub fn from_fbx_code(code: i64) -> Self {
+        match code {
+            1 => Self::Xzy,
+            2 => Self::Yzx,
+            3 => Self::Yxz,
+            4 => Self::Zxy,
+            5 => Self::Zyx,
+            6 => Self::Spherical,
+            _ => Self::Xyz,
+        }
+    }
+
+    /// Evaluates Euler angles `(x, y, z)` in degrees into a column-major rotation matrix.
+    #[must_use]
+    pub fn to_matrix(self, deg: Vec3) -> Mat4 {
+        let (x, y, z) = (deg.x.to_radians(), deg.y.to_radians(), deg.z.to_radians());
+        match self {
+            Self::Xyz | Self::Spherical => Mat4::from_euler(EulerRot::ZYX, z, y, x),
+            Self::Xzy => Mat4::from_euler(EulerRot::YZX, y, z, x),
+            Self::Yzx => Mat4::from_euler(EulerRot::XZY, x, z, y),
+            Self::Yxz => Mat4::from_euler(EulerRot::ZXY, z, x, y),
+            Self::Zxy => Mat4::from_euler(EulerRot::YXZ, y, x, z),
+            Self::Zyx => Mat4::from_euler(EulerRot::XYZ, x, y, z),
+        }
+    }
+
+    /// Evaluates Euler angles `(x, y, z)` in degrees into a unit quaternion.
+    #[must_use]
+    pub fn to_quat(self, deg: Vec3) -> Quat {
+        let (x, y, z) = (deg.x.to_radians(), deg.y.to_radians(), deg.z.to_radians());
+        match self {
+            Self::Xyz | Self::Spherical => Quat::from_euler(EulerRot::ZYX, z, y, x),
+            Self::Xzy => Quat::from_euler(EulerRot::YZX, y, z, x),
+            Self::Yzx => Quat::from_euler(EulerRot::XZY, x, z, y),
+            Self::Yxz => Quat::from_euler(EulerRot::ZXY, z, x, y),
+            Self::Zxy => Quat::from_euler(EulerRot::YXZ, y, x, z),
+            Self::Zyx => Quat::from_euler(EulerRot::XYZ, x, y, z),
+        }
+    }
+}
+
 /// Interleaved 3D vertex uploaded directly to the `reference_3d.wgsl` vertex buffer (`36` bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
@@ -33,11 +102,14 @@ impl Default for SkinWeight {
     }
 }
 
-/// Local TRS bone/model transform.
+/// Local TRS bone/model transform preserving FBX Euler order and Pre/Post rotations.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Transform3D {
     pub translation: Vec3,
     pub rotation_euler_deg: Vec3,
+    pub pre_rotation_deg: Vec3,
+    pub post_rotation_deg: Vec3,
+    pub rotation_order: RotationOrder,
     pub scale: Vec3,
 }
 
@@ -46,22 +118,28 @@ impl Default for Transform3D {
         Self {
             translation: Vec3::ZERO,
             rotation_euler_deg: Vec3::ZERO,
+            pre_rotation_deg: Vec3::ZERO,
+            post_rotation_deg: Vec3::ZERO,
+            rotation_order: RotationOrder::default(),
             scale: Vec3::ONE,
         }
     }
 }
 
 impl Transform3D {
-    /// Converts TRS components into a column-major 4x4 affine matrix (`YXZ` Euler).
+    /// Computes the combined bind rotation quaternion (`R_pre * R_lcl(order) * R_post.inverse()`).
+    #[must_use]
+    pub fn rotation_quat(self) -> Quat {
+        let q_pre = RotationOrder::Xyz.to_quat(self.pre_rotation_deg);
+        let q_lcl = self.rotation_order.to_quat(self.rotation_euler_deg);
+        let q_pst_inv = RotationOrder::Xyz.to_quat(self.post_rotation_deg).inverse();
+        (q_pre * q_lcl * q_pst_inv).normalize()
+    }
+
+    /// Converts TRS components into a column-major 4x4 affine matrix (`T * R_bind * S`).
     #[must_use]
     pub fn to_matrix(self) -> Mat4 {
-        let q = Quat::from_euler(
-            EulerRot::YXZ,
-            self.rotation_euler_deg.y.to_radians(),
-            self.rotation_euler_deg.x.to_radians(),
-            self.rotation_euler_deg.z.to_radians(),
-        );
-        Mat4::from_scale_rotation_translation(self.scale, q, self.translation)
+        Mat4::from_scale_rotation_translation(self.scale, self.rotation_quat(), self.translation)
     }
 }
 
@@ -104,18 +182,8 @@ impl Skeleton3D {
     pub fn compute_world_matrices(&self) -> Vec<Mat4> {
         let mut world = Vec::with_capacity(self.joints.len());
         for (i, j) in self.joints.iter().enumerate() {
-            let bind_q = Quat::from_euler(
-                EulerRot::YXZ,
-                j.local_bind.rotation_euler_deg.y.to_radians(),
-                j.local_bind.rotation_euler_deg.x.to_radians(),
-                j.local_bind.rotation_euler_deg.z.to_radians(),
-            );
-            let pose_q = Quat::from_euler(
-                EulerRot::YXZ,
-                j.pose_euler_deg.y.to_radians(),
-                j.pose_euler_deg.x.to_radians(),
-                j.pose_euler_deg.z.to_radians(),
-            );
+            let bind_q = j.local_bind.rotation_quat();
+            let pose_q = RotationOrder::Zxy.to_quat(j.pose_euler_deg);
             let local = Mat4::from_scale_rotation_translation(
                 j.local_bind.scale,
                 bind_q * pose_q,
@@ -135,26 +203,6 @@ impl Skeleton3D {
         for j in &mut self.joints {
             j.pose_euler_deg = Vec3::ZERO;
         }
-    }
-
-    /// Returns `(start_world, end_world, joint_idx)` line segments for bone gizmo overlays.
-    #[must_use]
-    pub fn bone_segments_world(&self) -> Vec<([f32; 3], [f32; 3], usize)> {
-        let world = self.compute_world_matrices();
-        let mut segs = Vec::with_capacity(self.joints.len());
-        for (idx, j) in self.joints.iter().enumerate() {
-            let start = world[idx].transform_point3(Vec3::ZERO);
-            if let Some(p) = j.parent
-                && p < world.len()
-            {
-                let parent_pos = world[p].transform_point3(Vec3::ZERO);
-                segs.push((parent_pos.to_array(), start.to_array(), idx));
-            } else {
-                let tip = world[idx].transform_point3(Vec3::new(0.0, j.bone_length.max(0.1), 0.0));
-                segs.push((start.to_array(), tip.to_array(), idx));
-            }
-        }
-        segs
     }
 
     /// Applies analytic law-of-cosines 2-bone IK updating `root_idx` and `mid_idx` so `end_idx`
@@ -219,24 +267,7 @@ impl Skeleton3D {
         let rest_upper_dir = (self.joints[mid_idx].local_bind.translation).normalize_or_zero();
         let desired_upper_local = (parent_rot.inverse() * upper_dir).normalize_or_zero();
         if rest_upper_dir.length_squared() > 1e-6 && desired_upper_local.length_squared() > 1e-6 {
-            let bind_q = Quat::from_euler(
-                EulerRot::YXZ,
-                self.joints[root_idx]
-                    .local_bind
-                    .rotation_euler_deg
-                    .y
-                    .to_radians(),
-                self.joints[root_idx]
-                    .local_bind
-                    .rotation_euler_deg
-                    .x
-                    .to_radians(),
-                self.joints[root_idx]
-                    .local_bind
-                    .rotation_euler_deg
-                    .z
-                    .to_radians(),
-            );
+            let bind_q = self.joints[root_idx].local_bind.rotation_quat();
             let q_root =
                 Quat::from_rotation_arc(rest_upper_dir, desired_upper_local) * bind_q.inverse();
             let (y, x, z) = q_root.to_euler(EulerRot::YXZ);
@@ -295,6 +326,31 @@ pub struct Mesh3D {
 }
 
 impl Mesh3D {
+    /// Builds an unskinned [`Mesh3D`] with default material color and empty skeleton/blendshapes/AO.
+    #[must_use]
+    pub fn unskinned(
+        name: impl Into<String>,
+        bind_positions: Vec<[f32; 3]>,
+        bind_normals: Vec<[f32; 3]>,
+        uvs: Vec<[f32; 2]>,
+        indices: Vec<u32>,
+        parts: Vec<MeshPart3D>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            bind_positions,
+            bind_normals,
+            uvs,
+            indices,
+            skin_weights: Vec::new(),
+            material_color: DEFAULT_MATERIAL_COLOR,
+            skeleton: Skeleton3D::default(),
+            parts,
+            blendshapes: Vec::new(),
+            vertex_ao: Vec::new(),
+        }
+    }
+
     /// Returns active triangle indices respecting per-part visibility toggles.
     #[must_use]
     pub fn active_indices(&self) -> Vec<u32> {
@@ -1481,24 +1537,19 @@ mod tests {
 
     #[test]
     fn raycast_screen_to_uv_hits_centered_quad_and_auto_uvs_work() {
-        let mut mesh = Mesh3D {
-            name: "Quad".to_string(),
-            bind_positions: vec![
+        let mut mesh = Mesh3D::unskinned(
+            "Quad",
+            vec![
                 [-1.0, -1.0, 0.0],
                 [1.0, -1.0, 0.0],
                 [1.0, 1.0, 0.0],
                 [-1.0, 1.0, 0.0],
             ],
-            bind_normals: vec![[0.0, 0.0, 1.0]; 4],
-            uvs: Vec::new(),
-            indices: vec![0, 1, 2, 0, 2, 3],
-            skin_weights: Vec::new(),
-            material_color: [0.8, 0.8, 0.8, 1.0],
-            skeleton: Skeleton3D::default(),
-            parts: Vec::new(),
-            blendshapes: Vec::new(),
-            vertex_ao: Vec::new(),
-        };
+            vec![[0.0, 0.0, 1.0]; 4],
+            Vec::new(),
+            vec![0, 1, 2, 0, 2, 3],
+            Vec::new(),
+        );
         mesh.ensure_valid_uvs();
         assert_eq!(mesh.uvs.len(), 4);
         assert!(mesh.uvs.iter().any(|uv| uv[0] > 0.05 || uv[1] > 0.05));
@@ -1571,24 +1622,19 @@ mod tests {
         // and one is non-finite: the authored UVs must survive, and the
         // degenerate ones must be box-projected instead of staying pinned to
         // the atlas origin.
-        let mut mesh = Mesh3D {
-            name: "Mixed".to_string(),
-            bind_positions: vec![
+        let mut mesh = Mesh3D::unskinned(
+            "Mixed",
+            vec![
                 [-1.0, -1.0, 0.0],
                 [1.0, -1.0, 0.0],
                 [1.0, 1.0, 0.0],
                 [-1.0, 1.0, 0.0],
             ],
-            bind_normals: vec![[0.0, 0.0, 1.0]; 4],
-            uvs: vec![[0.0, 0.0], [0.0, 0.0], [0.5, 0.5], [f32::NAN, 0.25]],
-            indices: vec![0, 1, 2, 0, 2, 3],
-            skin_weights: Vec::new(),
-            material_color: [0.8, 0.8, 0.8, 1.0],
-            skeleton: Skeleton3D::default(),
-            parts: Vec::new(),
-            blendshapes: Vec::new(),
-            vertex_ao: Vec::new(),
-        };
+            vec![[0.0, 0.0, 1.0]; 4],
+            vec![[0.0, 0.0], [0.0, 0.0], [0.5, 0.5], [f32::NAN, 0.25]],
+            vec![0, 1, 2, 0, 2, 3],
+            Vec::new(),
+        );
         mesh.ensure_valid_uvs();
         assert_eq!(mesh.uvs.len(), 4);
         // Authored UV untouched.
@@ -1613,5 +1659,83 @@ mod tests {
         // The two zero-UV vertices share a normal, so they land on distinct
         // panel cells based on position — they must not both sit at [0,0].
         assert_ne!(mesh.uvs[0], mesh.uvs[1]);
+    }
+
+    #[test]
+    fn degenerate_rig_cases_behave_safely() {
+        // 1. Zero-bone skeleton with non-empty skin_weights falls back cleanly to rest pose.
+        let mut zero_bone = Mesh3D::unskinned(
+            "ZeroBone",
+            vec![[1.0, 2.0, 3.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            vec![DEFAULT_NORMAL; 3],
+            vec![[0.0, 0.0]; 3],
+            vec![0, 1, 2],
+            Vec::new(),
+        );
+        zero_bone.skin_weights = vec![SkinWeight::default(); 3];
+        let verts = zero_bone.posed_vertices();
+        assert_eq!(verts[0].position, [1.0, 2.0, 3.0]);
+
+        // 2. Rigged mesh with all-zero vertex weight preserves rest vertex position.
+        let mut rigged = zero_bone.clone();
+        rigged.skeleton = Skeleton3D {
+            joints: vec![
+                Joint3D {
+                    name: "Root".to_string(),
+                    parent: None,
+                    local_bind: Transform3D::default(),
+                    pose_euler_deg: Vec3::new(0.0, 0.0, 45.0),
+                    bone_length: 1.0,
+                },
+                Joint3D {
+                    name: "Mid".to_string(),
+                    parent: Some(0),
+                    local_bind: Transform3D {
+                        translation: Vec3::new(0.0, 1.0, 0.0),
+                        ..Transform3D::default()
+                    },
+                    pose_euler_deg: Vec3::ZERO,
+                    bone_length: 1.0,
+                },
+                Joint3D {
+                    name: "End".to_string(),
+                    parent: Some(1),
+                    local_bind: Transform3D {
+                        translation: Vec3::new(0.0, 1.0, 0.0),
+                        ..Transform3D::default()
+                    },
+                    pose_euler_deg: Vec3::ZERO,
+                    bone_length: 0.5,
+                },
+            ],
+        };
+        rigged.skin_weights = vec![
+            SkinWeight {
+                joints: [0; 4],
+                weights: [0.0; 4],
+            };
+            3
+        ];
+        assert_eq!(rigged.posed_vertices()[0].position, [1.0, 2.0, 3.0]);
+
+        // 3. Coincident IK root/target returns Ok without NaNs; bad chain returns InvalidRig.
+        let root_world = rigged.skeleton.compute_world_matrices()[0].transform_point3(Vec3::ZERO);
+        rigged
+            .skeleton
+            .solve_two_bone_ik(0, 1, 2, root_world, Vec3::Z)
+            .unwrap();
+        for j in &rigged.skeleton.joints {
+            assert!(j.pose_euler_deg.is_finite());
+        }
+        assert!(matches!(
+            rigged.skeleton.solve_two_bone_ik(0, 2, 1, Vec3::Y, Vec3::Z),
+            Err(Ruler3dError::InvalidRig(_))
+        ));
+        assert!(matches!(
+            rigged
+                .skeleton
+                .solve_two_bone_ik(0, 1, 99, Vec3::Y, Vec3::Z),
+            Err(Ruler3dError::InvalidRig(_))
+        ));
     }
 }

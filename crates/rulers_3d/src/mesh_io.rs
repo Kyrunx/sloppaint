@@ -6,16 +6,33 @@ use std::io::Read;
 use std::path::Path;
 
 use flate2::read::{DeflateDecoder, ZlibDecoder};
-use glam::{EulerRot, Mat4, Vec3};
+use glam::{Mat4, Vec3};
 
 use crate::Ruler3dError;
 use crate::skeleton::{
-    BlendShape3D, Joint3D, Mesh3D, MeshPart3D, Skeleton3D, SkinWeight, Transform3D,
+    BlendShape3D, DEFAULT_MATERIAL_COLOR, DEFAULT_NORMAL, Joint3D, Mesh3D, MeshPart3D,
+    RotationOrder, Skeleton3D, SkinWeight, Transform3D,
 };
 
 const FBX_BINARY_MAGIC: &[u8; 21] = b"Kaydara FBX Binary  \0";
 
+/// Maximum node nesting depth accepted by the binary FBX parser to avoid stack exhaustion on crafted inputs.
+const MAX_FBX_NODE_DEPTH: usize = 64;
+
+/// Ancestor walk caps reflecting FBX connection hierarchy shapes:
+/// - shape chain (`Shape -> BlendShapeChannel -> BlendShape -> Geometry`) maxes at 5 hops
+/// - cluster chain (`Cluster -> Skin -> Geometry`) maxes at 8 hops
+/// - material binding chain (`Geometry -> ancestor Model -> Material`) maxes at 16 hops
+/// - world-transform walk stops at 64 ancestors (guarded against cycles via `HashSet`)
+const MAX_SHAPE_ANCESTOR_HOPS: usize = 5;
+const MAX_CLUSTER_ANCESTOR_HOPS: usize = 8;
+const MAX_MATERIAL_ANCESTOR_HOPS: usize = 16;
+const MAX_MODEL_WORLD_DEPTH: usize = 64;
+
 /// Loads an `.obj` or `.fbx` file from disk, reading sidecar `.mtl` files automatically for `.obj`.
+///
+/// For ASCII `.fbx` payloads, semantic support is geometry-focused (UP axis assumes `+Y`,
+/// default material color is applied, and skeletons/transforms are omitted).
 pub fn load_mesh_file(path: impl AsRef<Path>) -> Result<Mesh3D, Ruler3dError> {
     let path = path.as_ref();
     let bytes = std::fs::read(path)?;
@@ -67,7 +84,7 @@ pub fn load_mesh_file(path: impl AsRef<Path>) -> Result<Mesh3D, Ruler3dError> {
             Ok(mesh)
         }
         Some("fbx") => parse_fbx_bytes(fallback_name, &bytes),
-        _ => Err(Ruler3dError::MalformedObj(format!(
+        _ => Err(Ruler3dError::UnsupportedFormat(format!(
             "unsupported 3D format: {}",
             path.display()
         ))),
@@ -222,7 +239,7 @@ pub fn parse_obj_str(name: impl Into<String>, src: &str) -> Result<Mesh3D, Ruler
                         let n = if v_idx.2 > 0 {
                             raw_norm[v_idx.2 - 1]
                         } else {
-                            [0.0, 1.0, 0.0]
+                            DEFAULT_NORMAL
                         };
                         let idx = u32::try_from(positions.len()).map_err(|_| {
                             Ruler3dError::MalformedObj("vertex count exceeded u32".to_string())
@@ -264,29 +281,25 @@ pub fn parse_obj_str(name: impl Into<String>, src: &str) -> Result<Mesh3D, Ruler
         });
     }
 
-    Ok(Mesh3D {
-        name: name.into(),
-        bind_positions: positions,
-        bind_normals: normals,
-        uvs,
-        indices,
-        skin_weights: Vec::new(),
-        material_color: [0.80, 0.80, 0.82, 1.0],
-        skeleton: Skeleton3D::default(),
-        parts,
-        blendshapes: Vec::new(),
-        vertex_ao: Vec::new(),
-    })
+    Ok(Mesh3D::unskinned(
+        name, positions, normals, uvs, indices, parts,
+    ))
 }
 
 /// Parses binary (v6100–v7700+) or ASCII (6.x / 7.x) `.fbx` bytes into a [`Mesh3D`] with optional skeleton.
+///
+/// Binary `.fbx` preserves `UpAxis`, node hierarchy transforms, rotation order + `Pre`/`PostRotation`,
+/// skin weights, blendshapes, and linked materials. ASCII `.fbx` parses multi-mesh vertices, polygons,
+/// UV layers, and normal layers with identity transforms and [`DEFAULT_MATERIAL_COLOR`].
 pub fn parse_fbx_bytes(name: impl Into<String>, bytes: &[u8]) -> Result<Mesh3D, Ruler3dError> {
     if bytes.len() >= 27 && &bytes[..21] == FBX_BINARY_MAGIC {
-        parse_fbx_binary(name.into(), bytes)
+        let doc = parse_fbx_binary_document(bytes)?;
+        assemble_fbx_document(name.into(), doc)
     } else if let Ok(text) = std::str::from_utf8(bytes) {
         let clean = text.trim_start_matches('\u{feff}');
         if clean.contains("Vertices:") {
-            parse_fbx_ascii(name.into(), clean)
+            let doc = parse_fbx_ascii_document(clean)?;
+            assemble_fbx_document(name.into(), doc)
         } else {
             Err(Ruler3dError::MalformedFbx(
                 "unrecognized FBX header or missing Vertices geometry".to_string(),
@@ -299,7 +312,7 @@ pub fn parse_fbx_bytes(name: impl Into<String>, bytes: &[u8]) -> Result<Mesh3D, 
     }
 }
 
-// ── Shared FBX Mesh Construction Types ───────────────────────────────────────────────────────────
+// ── Shared FBX Document Model & Assembly ─────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FbxMappingMode {
@@ -316,18 +329,10 @@ enum FbxRefMode {
 }
 
 #[derive(Debug, Clone)]
-struct FbxLayerUv {
+struct FbxLayerData {
     mapping: FbxMappingMode,
     ref_mode: FbxRefMode,
-    coords: Vec<f64>,
-    indices: Vec<i64>,
-}
-
-#[derive(Debug, Clone)]
-struct FbxLayerNormals {
-    mapping: FbxMappingMode,
-    ref_mode: FbxRefMode,
-    vecs: Vec<f64>,
+    values: Vec<f64>,
     indices: Vec<i64>,
 }
 
@@ -336,8 +341,8 @@ struct FbxRawMesh {
     part_name: String,
     positions: Vec<[f32; 3]>,
     poly_indices: Vec<i64>,
-    uv_layer: Option<FbxLayerUv>,
-    normal_layer: Option<FbxLayerNormals>,
+    uv_layer: Option<FbxLayerData>,
+    normal_layer: Option<FbxLayerData>,
 }
 
 struct FbxRawShape {
@@ -354,7 +359,7 @@ struct FbxModelTransform {
     lcl_scaling: Vec3,
     pre_rotation_deg: Vec3,
     post_rotation_deg: Vec3,
-    rotation_order: FbxRotationOrder,
+    rotation_order: RotationOrder,
     geom_translation: Vec3,
     geom_rotation_deg: Vec3,
     geom_scaling: Vec3,
@@ -368,7 +373,7 @@ impl Default for FbxModelTransform {
             lcl_scaling: Vec3::ONE,
             pre_rotation_deg: Vec3::ZERO,
             post_rotation_deg: Vec3::ZERO,
-            rotation_order: FbxRotationOrder::default(),
+            rotation_order: RotationOrder::Xyz,
             geom_translation: Vec3::ZERO,
             geom_rotation_deg: Vec3::ZERO,
             geom_scaling: Vec3::ONE,
@@ -378,12 +383,14 @@ impl Default for FbxModelTransform {
 
 impl FbxModelTransform {
     fn node_matrix(self) -> Mat4 {
-        let r_pre = fbx_euler_xyz_matrix(self.pre_rotation_deg);
-        let r_lcl = fbx_euler_matrix(self.rotation_order, self.lcl_rotation_deg);
+        let r_pre = RotationOrder::Xyz.to_matrix(self.pre_rotation_deg);
+        let r_lcl = self.rotation_order.to_matrix(self.lcl_rotation_deg);
         // Pre/Post rotations always compose in XYZ order regardless of the
         // node's RotationOrder (Blender import_fbx.py, assimp FBXConverter),
         // and PostRotation applies inverted (`pst_rot.inverted_safe()`).
-        let r_pst = fbx_euler_xyz_matrix(self.post_rotation_deg).inverse();
+        let r_pst = RotationOrder::Xyz
+            .to_matrix(self.post_rotation_deg)
+            .inverse();
         let t = Mat4::from_translation(self.lcl_translation);
         let s = Mat4::from_scale(safe_non_zero_scale(self.lcl_scaling));
         t * r_pre * r_lcl * r_pst * s
@@ -391,9 +398,20 @@ impl FbxModelTransform {
 
     fn geometric_matrix(self) -> Mat4 {
         let t = Mat4::from_translation(self.geom_translation);
-        let r = fbx_euler_xyz_matrix(self.geom_rotation_deg);
+        let r = RotationOrder::Xyz.to_matrix(self.geom_rotation_deg);
         let s = Mat4::from_scale(safe_non_zero_scale(self.geom_scaling));
         t * r * s
+    }
+
+    fn to_joint_transform(self) -> Transform3D {
+        Transform3D {
+            translation: self.lcl_translation,
+            rotation_euler_deg: self.lcl_rotation_deg,
+            pre_rotation_deg: self.pre_rotation_deg,
+            post_rotation_deg: self.post_rotation_deg,
+            rotation_order: self.rotation_order,
+            scale: safe_non_zero_scale(self.lcl_scaling),
+        }
     }
 }
 
@@ -405,62 +423,18 @@ fn safe_non_zero_scale(s: Vec3) -> Vec3 {
     )
 }
 
-fn fbx_euler_xyz_matrix(deg: Vec3) -> Mat4 {
-    Mat4::from_euler(
-        EulerRot::ZYX,
-        deg.z.to_radians(),
-        deg.y.to_radians(),
-        deg.x.to_radians(),
-    )
-}
-
-/// FBX `eEulerRotationOrder` codes (0-5 Euler, 6 spherical).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum FbxRotationOrder {
-    #[default]
-    Xyz,
-    Xzy,
-    Yzx,
-    Yxz,
-    Zxy,
-    Zyx,
-    /// FBX `eSphericXYZ` — not a real Euler composition; Blender treats it as XYZ.
-    Spherical,
-}
-
-impl FbxRotationOrder {
-    fn from_code(v: i64) -> Self {
-        match v {
-            1 => Self::Xzy,
-            2 => Self::Yzx,
-            3 => Self::Yxz,
-            4 => Self::Zxy,
-            5 => Self::Zyx,
-            6 => Self::Spherical,
-            _ => Self::Xyz,
-        }
-    }
-}
-
-/// Column-convention Euler composition for one FBX rotation order. FBX declares
-/// the axis applied *first* (`eulXYZ` applies X, then Y, then Z — matrix product
-/// Rz·Ry·Rx); glam's `from_euler` takes its arguments positionally per the order
-/// string, so each FBX order maps to the reversed glam order. Verified against
-/// assimp `GetRotationMatrix` (its `order` array is the declared order reversed
-/// for left-multiplication) and Blender's identity code→mode map with intrinsic
-/// Euler modes (`'ABC'` ≡ extrinsic `'CBA'` ≡ column product R_C·R_B·R_A).
-fn fbx_euler_matrix(order: FbxRotationOrder, deg: Vec3) -> Mat4 {
-    let (x, y, z) = (deg.x.to_radians(), deg.y.to_radians(), deg.z.to_radians());
-    match order {
-        FbxRotationOrder::Xyz | FbxRotationOrder::Spherical => {
-            Mat4::from_euler(EulerRot::ZYX, z, y, x)
-        }
-        FbxRotationOrder::Xzy => Mat4::from_euler(EulerRot::YZX, y, z, x),
-        FbxRotationOrder::Yzx => Mat4::from_euler(EulerRot::XZY, x, z, y),
-        FbxRotationOrder::Yxz => Mat4::from_euler(EulerRot::ZXY, z, x, y),
-        FbxRotationOrder::Zxy => Mat4::from_euler(EulerRot::YXZ, y, x, z),
-        FbxRotationOrder::Zyx => Mat4::from_euler(EulerRot::XYZ, x, y, z),
-    }
+/// Intermediate document extracted from binary or ASCII FBX prior to mesh/rig assembly.
+#[derive(Default)]
+struct FbxDocument {
+    up_axis: i32,
+    raw_meshes: Vec<FbxRawMesh>,
+    raw_shapes: Vec<FbxRawShape>,
+    model_names: HashMap<i64, String>,
+    model_transforms: HashMap<i64, FbxModelTransform>,
+    limb_models: HashMap<i64, (String, FbxModelTransform)>,
+    subdeformers: HashMap<i64, (Vec<i64>, Vec<f64>)>,
+    oo_links: Vec<(i64, i64)>,
+    material_nodes: Vec<(i64, Option<[f32; 4]>)>,
 }
 
 // ── Binary FBX Parser ────────────────────────────────────────────────────────────────────────────
@@ -482,36 +456,27 @@ enum FbxProp {
     Other,
 }
 
-fn parse_fbx_binary(name: String, bytes: &[u8]) -> Result<Mesh3D, Ruler3dError> {
+fn parse_fbx_binary_document(bytes: &[u8]) -> Result<FbxDocument, Ruler3dError> {
     let version = u32::from_le_bytes([bytes[23], bytes[24], bytes[25], bytes[26]]);
     let is_64 = version >= 7500;
     let mut pos = 27usize;
     let mut top_nodes = Vec::new();
     while pos < bytes.len() {
-        let Some(node) = read_fbx_node(bytes, &mut pos, is_64)? else {
+        let Some(node) = read_fbx_node(bytes, &mut pos, is_64, 0)? else {
             break;
         };
         top_nodes.push(node);
     }
 
-    let mut up_axis: i32 = 1;
-    let mut raw_meshes: Vec<FbxRawMesh> = Vec::new();
-    let mut raw_shapes: Vec<FbxRawShape> = Vec::new();
-    let mut model_names: HashMap<i64, String> = HashMap::new();
-    let mut model_transforms: HashMap<i64, FbxModelTransform> = HashMap::new();
-    let mut limb_models: HashMap<i64, (String, Vec3, Vec3)> = HashMap::new();
-    let mut subdeformers: HashMap<i64, (Vec<i64>, Vec<f64>)> = HashMap::new();
-    let mut oo_links: Vec<(i64, i64)> = Vec::new();
-    let mut material_color: Option<[f32; 4]> = None;
-    // All Material nodes in document order: (id, diffuse). The global color is
-    // resolved after Connections are parsed, preferring the material OO-linked
-    // to the first mesh instead of whichever node happens to come first.
-    let mut material_nodes: Vec<(i64, Option<[f32; 4]>)> = Vec::new();
+    let mut doc = FbxDocument {
+        up_axis: 1,
+        ..FbxDocument::default()
+    };
 
     for top in &top_nodes {
         match top.name.as_str() {
             "GlobalSettings" => {
-                up_axis = extract_fbx_up_axis(top);
+                doc.up_axis = extract_fbx_up_axis(top);
             }
             "Objects" => {
                 for obj in &top.children {
@@ -523,12 +488,12 @@ fn parse_fbx_binary(name: String, bytes: &[u8]) -> Result<Mesh3D, Ruler3dError> 
                             let subtype = obj.props.get(2).and_then(as_str).unwrap_or("");
                             if subtype.eq_ignore_ascii_case("Shape") {
                                 if let Some(sh) = extract_fbx_raw_shape(obj, id, clean_name) {
-                                    raw_shapes.push(sh);
+                                    doc.raw_shapes.push(sh);
                                 }
                                 continue;
                             }
                             if let Some(m) = extract_fbx_raw_mesh(obj, id, clean_name)? {
-                                raw_meshes.push(m);
+                                doc.raw_meshes.push(m);
                             }
                         }
                         "Model" => {
@@ -537,27 +502,25 @@ fn parse_fbx_binary(name: String, bytes: &[u8]) -> Result<Mesh3D, Ruler3dError> 
                             let clean = clean_fbx_object_name(mname, "Bone");
                             let mtype = obj.props.get(2).and_then(as_str).unwrap_or("");
                             let trs = extract_fbx_model_transform(obj);
-                            model_names.insert(id, clean.clone());
-                            model_transforms.insert(id, trs);
+                            doc.model_names.insert(id, clean.clone());
+                            doc.model_transforms.insert(id, trs);
                             if mtype == "LimbNode" {
-                                limb_models.insert(
-                                    id,
-                                    (clean.clone(), trs.lcl_translation, trs.lcl_rotation_deg),
-                                );
+                                doc.limb_models.insert(id, (clean.clone(), trs));
                             }
                             // FBX 6.x binary stores Vertices/PolygonVertexIndex directly on Model nodes.
                             if let Some(m) = extract_fbx_raw_mesh(obj, id, clean)? {
-                                raw_meshes.push(m);
+                                doc.raw_meshes.push(m);
                             }
                         }
                         "Material" => {
                             let mid = obj.props.first().and_then(as_i64).unwrap_or(0);
-                            material_nodes.push((mid, extract_fbx_material_diffuse(obj)));
+                            doc.material_nodes
+                                .push((mid, extract_fbx_material_diffuse(obj)));
                         }
                         "Deformer" => {
                             // Clusters may be nested (e.g. under a `Skin` deformer
                             // node in FBX 7.x files), so scan the whole subtree.
-                            collect_fbx_subdeformers(obj, &mut subdeformers, 0);
+                            collect_fbx_subdeformers(obj, &mut doc.subdeformers, 0);
                         }
                         _ => {}
                     }
@@ -573,7 +536,7 @@ fn parse_fbx_binary(name: String, bytes: &[u8]) -> Result<Mesh3D, Ruler3dError> 
                         )
                         && (kind == "OO" || kind == "OP")
                     {
-                        oo_links.push((child, parent));
+                        doc.oo_links.push((child, parent));
                     }
                 }
             }
@@ -581,75 +544,75 @@ fn parse_fbx_binary(name: String, bytes: &[u8]) -> Result<Mesh3D, Ruler3dError> 
         }
     }
 
-    if raw_meshes.is_empty() {
+    if doc.raw_meshes.is_empty() {
         return Err(Ruler3dError::MalformedFbx(
             "FBX binary contains no Geometry mesh triangles".to_string(),
         ));
     }
+    Ok(doc)
+}
 
-    let z_up_to_y_up = if up_axis == 2 {
+fn resolve_first_mesh_material_color(
+    doc: &FbxDocument,
+    parent_of: &HashMap<i64, i64>,
+) -> Option<[f32; 4]> {
+    if doc.material_nodes.is_empty() {
+        return None;
+    }
+    let mut candidates: Vec<i64> = Vec::new();
+    if let Some(first_geom) = doc.raw_meshes.first().map(|m| m.geom_id) {
+        candidates.push(first_geom);
+        let mut cur = first_geom;
+        for _ in 0..MAX_MATERIAL_ANCESTOR_HOPS {
+            match parent_of.get(&cur) {
+                Some(&p) if p != 0 && !candidates.contains(&p) => {
+                    candidates.push(p);
+                    cur = p;
+                }
+                _ => break,
+            }
+        }
+    }
+    let is_material = |id: i64| doc.material_nodes.iter().any(|&(mid, _)| mid == id);
+    for &(child, parent) in &doc.oo_links {
+        let mat_id = if candidates.contains(&child) && is_material(parent) {
+            Some(parent)
+        } else if candidates.contains(&parent) && is_material(child) {
+            Some(child)
+        } else {
+            None
+        };
+        if let Some((_, Some(c))) =
+            mat_id.and_then(|mid| doc.material_nodes.iter().find(|&&(id, _)| id == mid))
+        {
+            return Some(*c);
+        }
+    }
+    doc.material_nodes.iter().find_map(|&(_, c)| c)
+}
+
+fn assemble_fbx_document(name: String, doc: FbxDocument) -> Result<Mesh3D, Ruler3dError> {
+    let z_up_to_y_up = if doc.up_axis == 2 {
         Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2)
     } else {
         Mat4::IDENTITY
     };
 
-    let parent_of: HashMap<i64, i64> = build_parent_map(&oo_links);
-
-    // Resolve the global material color deterministically: prefer the material
-    // OO-linked to the first mesh (or one of its ancestor models — exporters
-    // vary on which side of the connection the material sits); fall back to
-    // the first Material node with a diffuse in document order.
-    if material_color.is_none() && !material_nodes.is_empty() {
-        let mut candidates: Vec<i64> = Vec::new();
-        if let Some(first_geom) = raw_meshes.first().map(|m| m.geom_id) {
-            candidates.push(first_geom);
-            let mut cur = first_geom;
-            for _ in 0..16 {
-                match parent_of.get(&cur) {
-                    Some(&p) if p != 0 && !candidates.contains(&p) => {
-                        candidates.push(p);
-                        cur = p;
-                    }
-                    _ => break,
-                }
-            }
-        }
-        let mut pick: Option<[f32; 4]> = None;
-        let is_material = |id: i64| material_nodes.iter().any(|&(mid, _)| mid == id);
-        for &(child, parent) in &oo_links {
-            // Material sits on either side of the connection depending on the
-            // exporting tool, so accept both orientations.
-            let mat_id = if candidates.contains(&child) && is_material(parent) {
-                Some(parent)
-            } else if candidates.contains(&parent) && is_material(child) {
-                Some(child)
-            } else {
-                None
-            };
-            if let Some((_, Some(c))) =
-                mat_id.and_then(|mid| material_nodes.iter().find(|&&(id, _)| id == mid))
-            {
-                pick = Some(*c);
-                break;
-            }
-        }
-        if pick.is_none() {
-            pick = material_nodes.iter().find_map(|&(_, c)| c);
-        }
-        material_color = pick;
-    }
+    let parent_of = build_parent_map(&doc.oo_links);
+    let material_color = resolve_first_mesh_material_color(&doc, &parent_of);
 
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut normals: Vec<[f32; 3]> = Vec::new();
     let mut uvs: Vec<[f32; 2]> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
     let mut parts: Vec<MeshPart3D> = Vec::new();
-    let mut per_mesh_links: Vec<Vec<(usize, usize)>> = Vec::with_capacity(raw_meshes.len());
-    let mut per_mesh_xform: Vec<Mat4> = Vec::with_capacity(raw_meshes.len());
+    let mut per_mesh_links: Vec<Vec<(usize, usize)>> = Vec::with_capacity(doc.raw_meshes.len());
+    let mut per_mesh_xform: Vec<Mat4> = Vec::with_capacity(doc.raw_meshes.len());
     let mut geom_to_mesh_idx: HashMap<i64, usize> = HashMap::new();
 
-    let total_raw_verts: usize = raw_meshes.iter().map(|m| m.positions.len()).sum();
-    let mesh_raw_offsets: Vec<usize> = raw_meshes
+    let total_raw_verts: usize = doc.raw_meshes.iter().map(|m| m.positions.len()).sum();
+    let mesh_raw_offsets: Vec<usize> = doc
+        .raw_meshes
         .iter()
         .scan(0, |acc, m| {
             let off = *acc;
@@ -658,14 +621,10 @@ fn parse_fbx_binary(name: String, bytes: &[u8]) -> Result<Mesh3D, Ruler3dError> 
         })
         .collect();
 
-    for (mesh_idx, raw_mesh) in raw_meshes.iter().enumerate() {
+    for (mesh_idx, raw_mesh) in doc.raw_meshes.iter().enumerate() {
         geom_to_mesh_idx.insert(raw_mesh.geom_id, mesh_idx);
-        // Always bake the node's world transform. Rest-pose skin matrices are
-        // identity, so the baked placement is the only thing positioning the
-        // mesh, and pose deltas stay space-invariant. The old heuristic skipped
-        // baking for single-mesh skinned files, dropping authored transforms.
         let mut model_xform =
-            compute_fbx_world_matrix(raw_mesh.geom_id, &parent_of, &model_transforms);
+            compute_fbx_world_matrix(raw_mesh.geom_id, &parent_of, &doc.model_transforms);
         model_xform = z_up_to_y_up * model_xform;
         let part_start = indices.len() as u32;
         let mut links = Vec::new();
@@ -682,7 +641,7 @@ fn parse_fbx_binary(name: String, bytes: &[u8]) -> Result<Mesh3D, Ruler3dError> 
         if part_count > 0 {
             let label = parent_of
                 .get(&raw_mesh.geom_id)
-                .and_then(|pid| model_names.get(pid))
+                .and_then(|pid| doc.model_names.get(pid))
                 .filter(|s| !s.is_empty())
                 .cloned()
                 .unwrap_or_else(|| {
@@ -705,7 +664,7 @@ fn parse_fbx_binary(name: String, bytes: &[u8]) -> Result<Mesh3D, Ruler3dError> 
 
     if positions.is_empty() || indices.is_empty() {
         return Err(Ruler3dError::MalformedFbx(
-            "FBX binary contains no renderable triangles".to_string(),
+            "FBX contains no renderable triangles".to_string(),
         ));
     }
     if normals.len() != positions.len()
@@ -713,14 +672,13 @@ fn parse_fbx_binary(name: String, bytes: &[u8]) -> Result<Mesh3D, Ruler3dError> 
             .iter()
             .all(|n| Vec3::from_array(*n).length_squared() < 1e-6)
     {
-        normals = vec![[0.0, 1.0, 0.0]; positions.len()];
+        normals = vec![DEFAULT_NORMAL; positions.len()];
         recompute_smooth_normals(&positions, &indices, &mut normals);
     }
 
-    // Resolve which mesh each cluster deforms so cluster-local `Indexes` land on
-    // the right slice of the concatenated raw-vertex weight array.
-    let children_of = build_children_map(&oo_links);
-    let cluster_mesh: HashMap<i64, usize> = subdeformers
+    let children_of = build_children_map(&doc.oo_links);
+    let cluster_mesh: HashMap<i64, usize> = doc
+        .subdeformers
         .keys()
         .filter_map(|&cid| {
             resolve_cluster_mesh(cid, &parent_of, &children_of, &geom_to_mesh_idx)
@@ -729,42 +687,84 @@ fn parse_fbx_binary(name: String, bytes: &[u8]) -> Result<Mesh3D, Ruler3dError> 
         .collect();
 
     let (skeleton, raw_weights) = assemble_fbx_rig(
-        &limb_models,
-        &subdeformers,
-        &oo_links,
+        &doc.limb_models,
+        &doc.subdeformers,
+        &doc.oo_links,
         &cluster_mesh,
         &mesh_raw_offsets,
         total_raw_verts,
     );
-    let mut skin_weights = Vec::new();
-    if !raw_weights.is_empty() {
-        skin_weights = vec![
-            SkinWeight {
-                joints: [0; 4],
-                weights: [0.0; 4],
-            };
-            positions.len()
-        ];
-        // Map every mesh's final vertices back through its own raw slice.
-        for (mesh_idx, links) in per_mesh_links.iter().enumerate() {
-            let base = mesh_raw_offsets.get(mesh_idx).copied().unwrap_or(0);
-            for &(dst_v, src_v) in links {
-                if dst_v >= skin_weights.len() {
-                    continue;
-                }
-                if let Some(&w) = raw_weights.get(base + src_v) {
-                    skin_weights[dst_v] = w;
-                }
+    let skin_weights = remap_skin_weights(
+        positions.len(),
+        &raw_weights,
+        &per_mesh_links,
+        &mesh_raw_offsets,
+    );
+    let blendshapes = resolve_fbx_blendshapes(
+        doc.raw_shapes,
+        &parent_of,
+        &geom_to_mesh_idx,
+        &per_mesh_links,
+        &per_mesh_xform,
+    );
+
+    Ok(Mesh3D {
+        name,
+        bind_positions: positions,
+        bind_normals: normals,
+        uvs,
+        indices,
+        skin_weights,
+        material_color: material_color.unwrap_or(DEFAULT_MATERIAL_COLOR),
+        skeleton,
+        parts,
+        blendshapes,
+        vertex_ao: Vec::new(),
+    })
+}
+
+fn remap_skin_weights(
+    vert_count: usize,
+    raw_weights: &[SkinWeight],
+    per_mesh_links: &[Vec<(usize, usize)>],
+    mesh_raw_offsets: &[usize],
+) -> Vec<SkinWeight> {
+    if raw_weights.is_empty() {
+        return Vec::new();
+    }
+    let mut skin_weights = vec![
+        SkinWeight {
+            joints: [0; 4],
+            weights: [0.0; 4],
+        };
+        vert_count
+    ];
+    for (mesh_idx, links) in per_mesh_links.iter().enumerate() {
+        let base = mesh_raw_offsets.get(mesh_idx).copied().unwrap_or(0);
+        for &(dst_v, src_v) in links {
+            if dst_v >= skin_weights.len() {
+                continue;
+            }
+            if let Some(&w) = raw_weights.get(base + src_v) {
+                skin_weights[dst_v] = w;
             }
         }
     }
+    skin_weights
+}
 
-    // Resolve blendshape targets linked from Shape -> BlendShapeChannel -> BlendShape -> Geometry.
-    let mut blendshapes: Vec<BlendShape3D> = Vec::new();
+fn resolve_fbx_blendshapes(
+    raw_shapes: Vec<FbxRawShape>,
+    parent_of: &HashMap<i64, i64>,
+    geom_to_mesh_idx: &HashMap<i64, usize>,
+    per_mesh_links: &[Vec<(usize, usize)>],
+    per_mesh_xform: &[Mat4],
+) -> Vec<BlendShape3D> {
+    let mut blendshapes = Vec::new();
     for sh in raw_shapes {
         let mut target_mesh_idx = 0usize;
         let mut cur = sh.shape_id;
-        for _ in 0..5 {
+        for _ in 0..MAX_SHAPE_ANCESTOR_HOPS {
             let Some(&p) = parent_of.get(&cur) else {
                 break;
             };
@@ -802,27 +802,20 @@ fn parse_fbx_binary(name: String, bytes: &[u8]) -> Result<Mesh3D, Ruler3dError> 
             });
         }
     }
-
-    Ok(Mesh3D {
-        name,
-        bind_positions: positions,
-        bind_normals: normals,
-        uvs,
-        indices,
-        skin_weights,
-        material_color: material_color.unwrap_or([0.80, 0.80, 0.82, 1.0]),
-        skeleton,
-        parts,
-        blendshapes,
-        vertex_ao: Vec::new(),
-    })
+    blendshapes
 }
 
 fn read_fbx_node(
     bytes: &[u8],
     pos: &mut usize,
     is_64: bool,
+    depth: usize,
 ) -> Result<Option<FbxNode>, Ruler3dError> {
+    if depth > MAX_FBX_NODE_DEPTH {
+        return Err(Ruler3dError::MalformedFbx(
+            "FBX node nesting exceeds maximum depth".to_string(),
+        ));
+    }
     let hdr_len = if is_64 { 25 } else { 13 };
     if *pos + hdr_len > bytes.len() {
         return Ok(None);
@@ -867,7 +860,7 @@ fn read_fbx_node(
 
     let mut children = Vec::new();
     while *pos < end_offset {
-        let Some(child) = read_fbx_node(bytes, pos, is_64)? else {
+        let Some(child) = read_fbx_node(bytes, pos, is_64, depth + 1)? else {
             *pos = end_offset;
             break;
         };
@@ -1089,8 +1082,8 @@ fn extract_fbx_raw_mesh(
 ) -> Result<Option<FbxRawMesh>, Ruler3dError> {
     let mut raw_verts: Option<&[f64]> = None;
     let mut poly_idx: Option<&[i64]> = None;
-    let mut uv_layer: Option<FbxLayerUv> = None;
-    let mut normal_layer: Option<FbxLayerNormals> = None;
+    let mut uv_layer: Option<FbxLayerData> = None;
+    let mut normal_layer: Option<FbxLayerData> = None;
 
     for child in &node.children {
         match child.name.as_str() {
@@ -1105,10 +1098,10 @@ fn extract_fbx_raw_mesh(
                 }
             }
             "LayerElementUV" if uv_layer.is_none() => {
-                uv_layer = extract_fbx_layer_uv(child);
+                uv_layer = extract_fbx_layer_data(child, "UV", "UVIndex", 2);
             }
             "LayerElementNormal" if normal_layer.is_none() => {
-                normal_layer = extract_fbx_layer_normals(child);
+                normal_layer = extract_fbx_layer_data(child, "Normals", "NormalsIndex", 3);
             }
             _ => {}
         }
@@ -1150,94 +1143,57 @@ fn parse_ref_mode(s: &str) -> FbxRefMode {
     }
 }
 
-fn extract_fbx_layer_uv(node: &FbxNode) -> Option<FbxLayerUv> {
-    let mut mapping = FbxMappingMode::ByPolygonVertex;
-    let mut ref_mode = FbxRefMode::Direct;
-    let mut coords: Option<Vec<f64>> = None;
-    let mut indices: Vec<i64> = Vec::new();
-    for c in &node.children {
-        match c.name.as_str() {
-            "MappingInformationType" => {
-                if let Some(s) = c.props.first().and_then(as_str) {
-                    mapping = parse_mapping_mode(s);
-                }
-            }
-            "ReferenceInformationType" => {
-                if let Some(s) = c.props.first().and_then(as_str) {
-                    ref_mode = parse_ref_mode(s);
-                }
-            }
-            "UV" => {
-                if let Some(FbxProp::FloatArray(arr)) = c.props.first() {
-                    coords = Some(arr.clone());
-                }
-            }
-            "UVIndex" => {
-                if let Some(FbxProp::IntArray(arr)) = c.props.first() {
-                    indices = arr.clone();
-                }
-            }
-            _ => {}
-        }
-    }
-    let coords = coords?;
-    if coords.len() < 2 {
+fn normalize_fbx_layer(
+    mapping: FbxMappingMode,
+    mut ref_mode: FbxRefMode,
+    values: Vec<f64>,
+    indices: Vec<i64>,
+    min_len: usize,
+) -> Option<FbxLayerData> {
+    if values.len() < min_len {
         return None;
     }
     if indices.is_empty() && ref_mode == FbxRefMode::IndexToDirect {
         ref_mode = FbxRefMode::Direct;
     }
-    Some(FbxLayerUv {
+    Some(FbxLayerData {
         mapping,
         ref_mode,
-        coords,
+        values,
         indices,
     })
 }
 
-fn extract_fbx_layer_normals(node: &FbxNode) -> Option<FbxLayerNormals> {
+fn extract_fbx_layer_data(
+    node: &FbxNode,
+    data_key: &str,
+    index_key: &str,
+    min_len: usize,
+) -> Option<FbxLayerData> {
     let mut mapping = FbxMappingMode::ByPolygonVertex;
     let mut ref_mode = FbxRefMode::Direct;
-    let mut vecs: Option<Vec<f64>> = None;
+    let mut values: Option<Vec<f64>> = None;
     let mut indices: Vec<i64> = Vec::new();
     for c in &node.children {
-        match c.name.as_str() {
-            "MappingInformationType" => {
-                if let Some(s) = c.props.first().and_then(as_str) {
-                    mapping = parse_mapping_mode(s);
-                }
+        if c.name == "MappingInformationType" {
+            if let Some(s) = c.props.first().and_then(as_str) {
+                mapping = parse_mapping_mode(s);
             }
-            "ReferenceInformationType" => {
-                if let Some(s) = c.props.first().and_then(as_str) {
-                    ref_mode = parse_ref_mode(s);
-                }
+        } else if c.name == "ReferenceInformationType" {
+            if let Some(s) = c.props.first().and_then(as_str) {
+                ref_mode = parse_ref_mode(s);
             }
-            "Normals" => {
-                if let Some(FbxProp::FloatArray(arr)) = c.props.first() {
-                    vecs = Some(arr.clone());
-                }
+        } else if c.name == data_key {
+            if let Some(FbxProp::FloatArray(arr)) = c.props.first() {
+                values = Some(arr.clone());
             }
-            "NormalsIndex" => {
-                if let Some(FbxProp::IntArray(arr)) = c.props.first() {
-                    indices = arr.clone();
-                }
-            }
-            _ => {}
+        } else if c.name == index_key
+            && let Some(FbxProp::IntArray(arr)) = c.props.first()
+        {
+            indices = arr.clone();
         }
     }
-    let vecs = vecs?;
-    if vecs.len() < 3 {
-        return None;
-    }
-    if indices.is_empty() && ref_mode == FbxRefMode::IndexToDirect {
-        ref_mode = FbxRefMode::Direct;
-    }
-    Some(FbxLayerNormals {
-        mapping,
-        ref_mode,
-        vecs,
-        indices,
-    })
+    normalize_fbx_layer(mapping, ref_mode, values?, indices, min_len)
 }
 
 fn build_parent_map(links: &[(i64, i64)]) -> HashMap<i64, i64> {
@@ -1268,7 +1224,7 @@ fn resolve_cluster_mesh(
 ) -> Option<usize> {
     let mut cur = cluster_id;
     let mut seen = HashSet::new();
-    for _ in 0..8 {
+    for _ in 0..MAX_CLUSTER_ANCESTOR_HOPS {
         let Some(&p) = parent_of.get(&cur) else {
             break;
         };
@@ -1342,7 +1298,7 @@ fn compute_fbx_world_matrix(
     let mut chain = Vec::new();
     let mut cur = model_id;
     let mut seen = HashSet::new();
-    for _ in 0..64 {
+    for _ in 0..MAX_MODEL_WORLD_DEPTH {
         if !seen.insert(cur) {
             break;
         }
@@ -1381,7 +1337,7 @@ fn extract_fbx_model_transform(model: &FbxNode) -> FbxModelTransform {
                     // Integer property: the value is the last numeric prop
                     // (flag fields may add string/int entries before it).
                     if let Some(v) = p.props.iter().rev().find_map(|q| q.as_f64()) {
-                        tr.rotation_order = FbxRotationOrder::from_code(v as i64);
+                        tr.rotation_order = RotationOrder::from_fbx_code(v as i64);
                     }
                     continue;
                 }
@@ -1414,14 +1370,14 @@ fn extract_fbx_model_transform(model: &FbxNode) -> FbxModelTransform {
     tr
 }
 
-fn sample_layer_uv(
-    layer: Option<&FbxLayerUv>,
+fn sample_fbx_layer<const N: usize>(
+    layer: Option<&FbxLayerData>,
     vert_idx: usize,
     poly_vert_idx: usize,
     poly_idx: usize,
-) -> [f32; 2] {
+) -> [f32; N] {
     let Some(l) = layer else {
-        return [0.0, 0.0];
+        return [0.0; N];
     };
     let elem = match l.mapping {
         FbxMappingMode::ByPolygonVertex => poly_vert_idx,
@@ -1429,7 +1385,7 @@ fn sample_layer_uv(
         FbxMappingMode::ByPolygon => poly_idx,
         FbxMappingMode::AllSame => 0,
     };
-    let coord_idx = match l.ref_mode {
+    let idx = match l.ref_mode {
         FbxRefMode::Direct => elem,
         FbxRefMode::IndexToDirect => l
             .indices
@@ -1437,46 +1393,15 @@ fn sample_layer_uv(
             .and_then(|&v| usize::try_from(v).ok())
             .unwrap_or(0),
     };
-    let base = coord_idx * 2;
-    if base + 1 < l.coords.len() {
-        [l.coords[base] as f32, l.coords[base + 1] as f32]
+    let base = idx * N;
+    if base + N <= l.values.len() {
+        let mut out = [0.0; N];
+        for (dst, src) in out.iter_mut().zip(&l.values[base..base + N]) {
+            *dst = *src as f32;
+        }
+        out
     } else {
-        [0.0, 0.0]
-    }
-}
-
-fn sample_layer_normal(
-    layer: Option<&FbxLayerNormals>,
-    vert_idx: usize,
-    poly_vert_idx: usize,
-    poly_idx: usize,
-) -> [f32; 3] {
-    let Some(l) = layer else {
-        return [0.0, 0.0, 0.0];
-    };
-    let elem = match l.mapping {
-        FbxMappingMode::ByPolygonVertex => poly_vert_idx,
-        FbxMappingMode::ByVertex => vert_idx,
-        FbxMappingMode::ByPolygon => poly_idx,
-        FbxMappingMode::AllSame => 0,
-    };
-    let vec_idx = match l.ref_mode {
-        FbxRefMode::Direct => elem,
-        FbxRefMode::IndexToDirect => l
-            .indices
-            .get(elem)
-            .and_then(|&v| usize::try_from(v).ok())
-            .unwrap_or(0),
-    };
-    let base = vec_idx * 3;
-    if base + 2 < l.vecs.len() {
-        [
-            l.vecs[base] as f32,
-            l.vecs[base + 1] as f32,
-            l.vecs[base + 2] as f32,
-        ]
-    } else {
-        [0.0, 0.0, 0.0]
+        [0.0; N]
     }
 }
 
@@ -1513,8 +1438,8 @@ fn build_fbx_submesh(
             ));
         }
 
-        let uv = sample_layer_uv(raw.uv_layer.as_ref(), v_idx, pv_idx, poly_idx);
-        let raw_n = sample_layer_normal(raw.normal_layer.as_ref(), v_idx, pv_idx, poly_idx);
+        let uv = sample_fbx_layer::<2>(raw.uv_layer.as_ref(), v_idx, pv_idx, poly_idx);
+        let raw_n = sample_fbx_layer::<3>(raw.normal_layer.as_ref(), v_idx, pv_idx, poly_idx);
         let n = if Vec3::from_array(raw_n).length_squared() > 1e-6 {
             normal_mat
                 .transform_vector3(Vec3::from_array(raw_n))
@@ -1576,7 +1501,7 @@ fn build_fbx_submesh(
 }
 
 fn assemble_fbx_rig(
-    limb_models: &HashMap<i64, (String, Vec3, Vec3)>,
+    limb_models: &HashMap<i64, (String, FbxModelTransform)>,
     subdeformers: &HashMap<i64, (Vec<i64>, Vec<f64>)>,
     links: &[(i64, i64)],
     cluster_mesh: &HashMap<i64, usize>,
@@ -1627,18 +1552,14 @@ fn assemble_fbx_rig(
 
     let mut joints = Vec::with_capacity(ordered_ids.len());
     for id in &ordered_ids {
-        if let Some((jname, tr, rot)) = limb_models.get(id) {
+        if let Some((jname, trs)) = limb_models.get(id) {
             let parent = parent_map.get(id).and_then(|p| id_to_joint.get(p).copied());
             joints.push(Joint3D {
                 name: jname.clone(),
                 parent,
-                local_bind: Transform3D {
-                    translation: *tr,
-                    rotation_euler_deg: *rot,
-                    scale: Vec3::ONE,
-                },
+                local_bind: trs.to_joint_transform(),
                 pose_euler_deg: Vec3::ZERO,
-                bone_length: tr.length().max(0.1),
+                bone_length: trs.lcl_translation.length().max(0.1),
             });
         }
     }
@@ -1717,11 +1638,38 @@ fn assemble_fbx_rig(
 
 // ── ASCII FBX Parser (6.1 & 7.x) ─────────────────────────────────────────────────────────────────
 
-fn parse_fbx_ascii(name: String, text: &str) -> Result<Mesh3D, Ruler3dError> {
-    let mut positions: Vec<[f32; 3]> = Vec::new();
-    let mut normals: Vec<[f32; 3]> = Vec::new();
-    let mut uvs: Vec<[f32; 2]> = Vec::new();
-    let mut indices: Vec<u32> = Vec::new();
+fn extract_ascii_layer_data(
+    local_section: &str,
+    section_key: &str,
+    data_key: &str,
+    index_key: &str,
+    min_len: usize,
+) -> Option<FbxLayerData> {
+    let section = find_ascii_key(local_section, section_key)
+        .map(|i| &local_section[i..])
+        .unwrap_or(local_section);
+    let values = extract_ascii_fbx_numbers(section, data_key).ok()?;
+    let indices = extract_ascii_fbx_ints(section, index_key)
+        .ok()
+        .unwrap_or_default();
+    let mapping = extract_ascii_quoted_prop(section, "MappingInformationType:")
+        .map(|s| parse_mapping_mode(&s))
+        .unwrap_or(FbxMappingMode::ByPolygonVertex);
+    let ref_mode = extract_ascii_quoted_prop(section, "ReferenceInformationType:")
+        .map(|s| parse_ref_mode(&s))
+        .unwrap_or(if indices.is_empty() {
+            FbxRefMode::Direct
+        } else {
+            FbxRefMode::IndexToDirect
+        });
+    normalize_fbx_layer(mapping, ref_mode, values, indices, min_len)
+}
+
+fn parse_fbx_ascii_document(text: &str) -> Result<FbxDocument, Ruler3dError> {
+    let mut doc = FbxDocument {
+        up_axis: 1,
+        ..FbxDocument::default()
+    };
 
     // Scan each Vertices: section that has a companion PolygonVertexIndex: within the enclosing object block.
     let mut search_pos = 0usize;
@@ -1741,84 +1689,29 @@ fn parse_fbx_ascii(name: String, text: &str) -> Result<Mesh3D, Ruler3dError> {
             .unwrap_or(section_tail.len());
         let local_section = &section_tail[..next_vert_rel];
 
-        let Ok(pidx) = extract_ascii_fbx_ints(local_section, "PolygonVertexIndex:") else {
-            continue;
+        let pidx = match extract_ascii_fbx_ints(local_section, "PolygonVertexIndex:") {
+            Ok(p) if !p.is_empty() => p,
+            Err(err) => {
+                // Propagate explicit syntax errors (e.g. unclosed block) while allowing
+                // isolated non-mesh Vertices arrays to skip cleanly.
+                if matches!(err, Ruler3dError::MalformedFbx(ref msg) if msg.starts_with("unclosed block"))
+                {
+                    return Err(err);
+                }
+                continue;
+            }
+            _ => continue,
         };
-        if pidx.is_empty() {
-            continue;
-        }
 
-        let uv_section = find_ascii_key(local_section, "LayerElementUV:")
-            .map(|i| &local_section[i..])
-            .unwrap_or(local_section);
-        let uv_coords = extract_ascii_fbx_numbers(uv_section, "UV:").ok();
-        let uv_indices = extract_ascii_fbx_ints(uv_section, "UVIndex:").ok();
-        let uv_mapping = extract_ascii_quoted_prop(uv_section, "MappingInformationType:")
-            .map(|s| parse_mapping_mode(&s))
-            .unwrap_or(FbxMappingMode::ByPolygonVertex);
-        let uv_ref = extract_ascii_quoted_prop(uv_section, "ReferenceInformationType:")
-            .map(|s| parse_ref_mode(&s))
-            .unwrap_or(if uv_indices.as_ref().is_some_and(|v| !v.is_empty()) {
-                FbxRefMode::IndexToDirect
-            } else {
-                FbxRefMode::Direct
-            });
-
-        let uv_layer = uv_coords.and_then(|coords| {
-            if coords.len() < 2 {
-                None
-            } else {
-                let indices_vec = uv_indices.unwrap_or_default();
-                let final_ref = if indices_vec.is_empty() && uv_ref == FbxRefMode::IndexToDirect {
-                    FbxRefMode::Direct
-                } else {
-                    uv_ref
-                };
-                Some(FbxLayerUv {
-                    mapping: uv_mapping,
-                    ref_mode: final_ref,
-                    coords,
-                    indices: indices_vec,
-                })
-            }
-        });
-
-        // Mirror the UV layer extraction for LayerElementNormal so ASCII
-        // files with per-face (hard) normals keep them instead of collapsing
-        // to smooth-shaded vertices.
-        let n_section = find_ascii_key(local_section, "LayerElementNormal:")
-            .map(|i| &local_section[i..])
-            .unwrap_or(local_section);
-        let n_coords = extract_ascii_fbx_numbers(n_section, "Normals:").ok();
-        let n_indices = extract_ascii_fbx_ints(n_section, "NormalsIndex:").ok();
-        let n_mapping = extract_ascii_quoted_prop(n_section, "MappingInformationType:")
-            .map(|s| parse_mapping_mode(&s))
-            .unwrap_or(FbxMappingMode::ByPolygonVertex);
-        let n_ref = extract_ascii_quoted_prop(n_section, "ReferenceInformationType:")
-            .map(|s| parse_ref_mode(&s))
-            .unwrap_or(if n_indices.as_ref().is_some_and(|v| !v.is_empty()) {
-                FbxRefMode::IndexToDirect
-            } else {
-                FbxRefMode::Direct
-            });
-        let normal_layer = n_coords.and_then(|vecs| {
-            if vecs.len() < 3 {
-                None
-            } else {
-                let indices_vec = n_indices.unwrap_or_default();
-                let final_ref = if indices_vec.is_empty() && n_ref == FbxRefMode::IndexToDirect {
-                    FbxRefMode::Direct
-                } else {
-                    n_ref
-                };
-                Some(FbxLayerNormals {
-                    mapping: n_mapping,
-                    ref_mode: final_ref,
-                    vecs,
-                    indices: indices_vec,
-                })
-            }
-        });
+        let uv_layer =
+            extract_ascii_layer_data(local_section, "LayerElementUV:", "UV:", "UVIndex:", 2);
+        let normal_layer = extract_ascii_layer_data(
+            local_section,
+            "LayerElementNormal:",
+            "Normals:",
+            "NormalsIndex:",
+            3,
+        );
 
         let raw_positions: Vec<[f32; 3]> = v_vals
             .as_chunks::<3>()
@@ -1826,59 +1719,23 @@ fn parse_fbx_ascii(name: String, text: &str) -> Result<Mesh3D, Ruler3dError> {
             .iter()
             .map(|tri| [tri[0] as f32, tri[1] as f32, tri[2] as f32])
             .collect();
-        let raw = FbxRawMesh {
-            geom_id: 0,
-            part_name: String::new(),
+        let mesh_id = doc.raw_meshes.len() as i64 + 1;
+        doc.raw_meshes.push(FbxRawMesh {
+            geom_id: mesh_id,
+            part_name: format!("Part {mesh_id}"),
             positions: raw_positions,
             poly_indices: pidx,
             uv_layer,
             normal_layer,
-        };
-        build_fbx_submesh(
-            &raw,
-            Mat4::IDENTITY,
-            &mut positions,
-            &mut normals,
-            &mut uvs,
-            &mut indices,
-            None,
-        )?;
+        });
     }
 
-    if positions.is_empty() || indices.is_empty() {
+    if doc.raw_meshes.is_empty() {
         return Err(Ruler3dError::MalformedFbx(
             "ASCII FBX contains no triangles".to_string(),
         ));
     }
-    // Keep authored per-face normals when the file provided any; only fall
-    // back to smooth recomputation when none exist (mirrors the binary parser).
-    if normals
-        .iter()
-        .all(|n| Vec3::from_array(*n).length_squared() < 1e-6)
-    {
-        normals = vec![[0.0, 1.0, 0.0]; positions.len()];
-        recompute_smooth_normals(&positions, &indices, &mut normals);
-    }
-    let idx_len = indices.len() as u32;
-
-    Ok(Mesh3D {
-        name: name.clone(),
-        bind_positions: positions,
-        bind_normals: normals,
-        uvs,
-        indices,
-        skin_weights: Vec::new(),
-        material_color: [0.80, 0.80, 0.82, 1.0],
-        skeleton: Skeleton3D::default(),
-        parts: vec![MeshPart3D {
-            name,
-            first_index: 0,
-            index_count: idx_len,
-            visible: true,
-        }],
-        blendshapes: Vec::new(),
-        vertex_ao: Vec::new(),
-    })
+    Ok(doc)
 }
 
 fn find_ascii_key(text: &str, marker: &str) -> Option<usize> {
@@ -2832,15 +2689,15 @@ Objects:  {
         // GetRotationMatrix (its `order` array reverses for left-multiplication)
         // and Blender's intrinsic Euler modes ('ABC' == extrinsic 'CBA').
         let cases = [
-            (FbxRotationOrder::Xyz, rz * ry * rx),
-            (FbxRotationOrder::Xzy, ry * rz * rx),
-            (FbxRotationOrder::Yzx, rx * rz * ry),
-            (FbxRotationOrder::Yxz, rz * rx * ry),
-            (FbxRotationOrder::Zxy, ry * rx * rz),
-            (FbxRotationOrder::Zyx, rx * ry * rz),
+            (RotationOrder::Xyz, rz * ry * rx),
+            (RotationOrder::Xzy, ry * rz * rx),
+            (RotationOrder::Yzx, rx * rz * ry),
+            (RotationOrder::Yxz, rz * rx * ry),
+            (RotationOrder::Zxy, ry * rx * rz),
+            (RotationOrder::Zyx, rx * ry * rz),
         ];
         for (order, expected) in cases {
-            let got = fbx_euler_matrix(order, deg);
+            let got = order.to_matrix(deg);
             for col in 0..4 {
                 for row in 0..4 {
                     assert!(
@@ -2854,8 +2711,8 @@ Objects:  {
         }
         // Spherical is not a real Euler composition; treat it as XYZ.
         assert_eq!(
-            fbx_euler_matrix(FbxRotationOrder::Spherical, deg),
-            fbx_euler_matrix(FbxRotationOrder::Xyz, deg)
+            RotationOrder::Spherical.to_matrix(deg),
+            RotationOrder::Xyz.to_matrix(deg)
         );
     }
 
@@ -2995,5 +2852,227 @@ Objects:  {
             mesh.material_color
         );
         assert!(mesh.material_color[0] < 1e-5 && mesh.material_color[1] < 1e-5);
+    }
+
+    #[test]
+    fn binary_fbx_limb_joint_preserves_rotation_order_and_pre_post_rest_pose() {
+        let mut cur = 27 + 13 + "Objects".len();
+        let mut objects = Vec::new();
+        let g = fbx_geometry_node(
+            cur,
+            9101,
+            "Geometry::Arm",
+            &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            &[0, 1, -3],
+            None,
+        );
+        cur += g.len();
+        objects.extend_from_slice(&g);
+        let m = fbx_model_node(cur, 9102, "Model::Arm", "Mesh", &[]);
+        cur += m.len();
+        objects.extend_from_slice(&m);
+        let c = fbx_cluster_node(cur, 9103, "LimbRoot::SubDeformer", &[0, 1], &[1.0, 1.0]);
+        cur += c.len();
+        objects.extend_from_slice(&c);
+
+        // LimbNode carrying non-YXZ RotationOrder (1 = Xzy), PreRotation, PostRotation, Lcl Rotation.
+        let limb_vecs = [
+            ("Lcl Translation", [1.5, 2.0, -0.5]),
+            ("Lcl Rotation", [35.0, -50.0, 75.0]),
+            ("PreRotation", [15.0, 25.0, -10.0]),
+            ("PostRotation", [20.0, 45.0, -30.0]),
+        ];
+        let b = fbx_model_node_mixed(
+            cur,
+            9104,
+            "Model::LimbRoot",
+            "LimbNode",
+            &limb_vecs,
+            &[("RotationOrder", 1)],
+        );
+        objects.extend_from_slice(&b);
+
+        let fbx = fbx_file(objects, |cs| {
+            build_conn_nodes(cs, &[(9101, 9102), (9103, 9101), (9104, 9103), (9102, 0)])
+        });
+        let mesh = parse_fbx_bytes("LimbOrder", &fbx).unwrap();
+        assert_eq!(mesh.skeleton.joints.len(), 1);
+        let joint = &mesh.skeleton.joints[0];
+        assert_eq!(joint.local_bind.rotation_order, RotationOrder::Xzy);
+
+        let expected_trs = FbxModelTransform {
+            lcl_translation: Vec3::new(1.5, 2.0, -0.5),
+            lcl_rotation_deg: Vec3::new(35.0, -50.0, 75.0),
+            pre_rotation_deg: Vec3::new(15.0, 25.0, -10.0),
+            post_rotation_deg: Vec3::new(20.0, 45.0, -30.0),
+            rotation_order: RotationOrder::Xzy,
+            ..FbxModelTransform::default()
+        };
+        let expected_mat = expected_trs.node_matrix();
+        let bind_mats = mesh.skeleton.compute_bind_world_matrices();
+        let world_mats = mesh.skeleton.compute_world_matrices();
+        for col in 0..4 {
+            for row in 0..4 {
+                assert!(
+                    (bind_mats[0].col(col)[row] - expected_mat.col(col)[row]).abs() < 1e-4,
+                    "bind_mats[0] ({col},{row}) drifted: {} vs {}",
+                    bind_mats[0].col(col)[row],
+                    expected_mat.col(col)[row]
+                );
+                assert!(
+                    (world_mats[0].col(col)[row] - bind_mats[0].col(col)[row]).abs() < 1e-4,
+                    "rest world_mats[0] ({col},{row}) drifted from bind"
+                );
+            }
+        }
+        assert_rest_pose_identity(&mesh);
+    }
+
+    #[test]
+    fn malformed_inputs_and_depth_caps_return_typed_errors() {
+        // 1. Truncated FBX node bounds
+        let mut trunc_fbx = Vec::from(&b"Kaydara FBX Binary  \x00\x1a\x00"[..]);
+        trunc_fbx.extend_from_slice(&7400u32.to_le_bytes());
+        trunc_fbx.extend_from_slice(&9999u32.to_le_bytes());
+        trunc_fbx.extend_from_slice(&0u32.to_le_bytes());
+        trunc_fbx.extend_from_slice(&0u32.to_le_bytes());
+        trunc_fbx.push(4);
+        trunc_fbx.extend_from_slice(b"Node");
+        assert!(matches!(
+            parse_fbx_bytes("TruncNode", &trunc_fbx),
+            Err(Ruler3dError::MalformedFbx(_))
+        ));
+
+        // 2. Unsupported FBX property type byte
+        let mut bad_prop_fbx = Vec::from(&b"Kaydara FBX Binary  \x00\x1a\x00"[..]);
+        bad_prop_fbx.extend_from_slice(&7400u32.to_le_bytes());
+        let end = 27 + 13 + 1 + 1;
+        bad_prop_fbx.extend_from_slice(&(end as u32).to_le_bytes());
+        bad_prop_fbx.extend_from_slice(&1u32.to_le_bytes());
+        bad_prop_fbx.extend_from_slice(&1u32.to_le_bytes());
+        bad_prop_fbx.push(1);
+        bad_prop_fbx.push(b'X');
+        bad_prop_fbx.push(b'?');
+        assert!(matches!(
+            parse_fbx_bytes("BadProp", &bad_prop_fbx),
+            Err(Ruler3dError::MalformedFbx(_))
+        ));
+
+        // 3. Corrupted zlib payload
+        let mut bad_zlib = Vec::from(&b"Kaydara FBX Binary  \x00\x1a\x00"[..]);
+        bad_zlib.extend_from_slice(&7400u32.to_le_bytes());
+        let mut node = Vec::new();
+        let mut props = Vec::new();
+        props.push(b'd');
+        props.extend_from_slice(&3u32.to_le_bytes());
+        props.extend_from_slice(&1u32.to_le_bytes()); // zlib encoded
+        props.extend_from_slice(&4u32.to_le_bytes());
+        props.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        write_fbx_node_32(&mut node, 27, "Vertices", &props, 1, &[]);
+        bad_zlib.extend_from_slice(&node);
+        assert!(matches!(
+            parse_fbx_bytes("BadZlib", &bad_zlib),
+            Err(Ruler3dError::MalformedFbx(_))
+        ));
+
+        // 4. Polygon vertex index out of bounds in binary FBX
+        let cur = 27 + 13 + "Objects".len();
+        let g = fbx_geometry_node(
+            cur,
+            9201,
+            "Geometry::Oob",
+            &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            &[0, 1, -10],
+            None,
+        );
+        let oob_fbx = fbx_file(g, |cs| build_conn_nodes(cs, &[]));
+        assert!(matches!(
+            parse_fbx_bytes("PolyOob", &oob_fbx),
+            Err(Ruler3dError::MalformedFbx(_))
+        ));
+
+        // 5. Unclosed ASCII FBX blocks (*count and `a:`)
+        let unclosed_star =
+            "Vertices: *9 { a: 0,0,0, 1,0,0, 0,1,0 }\nPolygonVertexIndex: *3 { a: 0,1,-3";
+        assert!(matches!(
+            parse_fbx_bytes("UnclosedStar", unclosed_star.as_bytes()),
+            Err(Ruler3dError::MalformedFbx(_))
+        ));
+        let unclosed_a =
+            "Vertices: *9 { a: 0,0,0, 1,0,0, 0,1,0 }\nPolygonVertexIndex: \n a: 0,1,-3";
+        assert!(matches!(
+            parse_fbx_bytes("UnclosedA", unclosed_a.as_bytes()),
+            Err(Ruler3dError::MalformedFbx(_))
+        ));
+
+        // 6. Malformed OBJ face (< 3 vertices) & UnsupportedFormat
+        assert!(matches!(
+            parse_obj_str("BadObj", "v 0 0 0\nv 1 0 0\nf 1 2\n"),
+            Err(Ruler3dError::MalformedObj(_))
+        ));
+        let tmp_bad_ext = std::env::temp_dir().join("sloppaint_unsupported_fmt_test.gltf");
+        std::fs::write(&tmp_bad_ext, b"{}").unwrap();
+        let err = load_mesh_file(&tmp_bad_ext).unwrap_err();
+        let _ = std::fs::remove_file(&tmp_bad_ext);
+        assert!(matches!(err, Ruler3dError::UnsupportedFormat(_)));
+
+        // 7. Crafted deep nesting exceeding MAX_FBX_NODE_DEPTH rejects cleanly
+        let depth_count = MAX_FBX_NODE_DEPTH + 4;
+        let leaf_start = 27 + depth_count * 14;
+        let mut nodes_tail = fbx_leaf(leaf_start, "L", &[], 0);
+        for d in (0..depth_count).rev() {
+            let start = 27 + d * 14;
+            let mut wrapped = Vec::new();
+            write_fbx_node_32(&mut wrapped, start, "N", &[], 0, &nodes_tail);
+            nodes_tail = wrapped;
+        }
+        let mut deep_fbx = Vec::from(&b"Kaydara FBX Binary  \x00\x1a\x00"[..]);
+        deep_fbx.extend_from_slice(&7400u32.to_le_bytes());
+        deep_fbx.extend_from_slice(&nodes_tail);
+        assert!(matches!(
+            parse_fbx_bytes("TooDeep", &deep_fbx),
+            Err(Ruler3dError::MalformedFbx(_))
+        ));
+    }
+
+    #[test]
+    fn multi_mesh_unresolvable_cluster_skips_without_corrupting_other_mesh() {
+        let mut cur = 27 + 13 + "Objects".len();
+        let mut objects = Vec::new();
+        let g1 = fbx_geometry_node(
+            cur,
+            9301,
+            "Geometry::MeshA",
+            &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            &[0, 1, -3],
+            None,
+        );
+        cur += g1.len();
+        objects.extend_from_slice(&g1);
+        let g2 = fbx_geometry_node(
+            cur,
+            9302,
+            "Geometry::MeshB",
+            &[2.0, 0.0, 0.0, 3.0, 0.0, 0.0, 2.0, 1.0, 0.0],
+            &[0, 1, -3],
+            None,
+        );
+        cur += g2.len();
+        objects.extend_from_slice(&g2);
+        let c_orphan = fbx_cluster_node(cur, 9303, "Orphan::Cluster", &[0, 1, 2], &[1.0, 1.0, 1.0]);
+        cur += c_orphan.len();
+        objects.extend_from_slice(&c_orphan);
+        let bone = fbx_model_node(cur, 9304, "Model::Bone", "LimbNode", &[]);
+        objects.extend_from_slice(&bone);
+
+        // Link bone -> orphan cluster only; no cluster -> mesh OO link exists.
+        let fbx = fbx_file(objects, |cs| build_conn_nodes(cs, &[(9304, 9303)]));
+        let mesh = parse_fbx_bytes("UnresolvedCluster", &fbx).unwrap();
+        assert_eq!(mesh.parts.len(), 2);
+        // Orphan cluster was skipped cleanly, so every vertex retains zero skin weight.
+        assert!(
+            mesh.skin_weights.iter().all(|sw| sw.weights == [0.0; 4]),
+            "expected all-zero weights after skipping orphan cluster"
+        );
     }
 }
