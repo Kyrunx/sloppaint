@@ -695,6 +695,12 @@ impl EditorState {
                 presets.push(preset);
                 sources.push(src);
             }
+            for starter in crate::studio_state::builtin_starter_presets() {
+                if !presets.iter().any(|p| p.name == starter.name) {
+                    presets.push(starter);
+                    sources.push(None);
+                }
+            }
             self.studio.brush = presets[0].params;
             self.studio.brush_dynamics = presets[0].dynamics.clone();
             self.studio.presets = presets;

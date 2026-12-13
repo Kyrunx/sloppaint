@@ -9030,4 +9030,34 @@ mod tests {
             out.textures_delta.clear();
         }
     }
+
+    #[test]
+    fn starter_brushes_have_unique_names_and_valid_procedural_masks() {
+        let state = StudioState::default();
+        assert_eq!(state.presets.len(), 12);
+        let mut names = std::collections::HashSet::new();
+        let mut textured_tips = 0usize;
+        let mut textured_grains = 0usize;
+        for preset in &state.presets {
+            assert!(
+                names.insert(preset.name.clone()),
+                "duplicate preset {}",
+                preset.name
+            );
+            assert!(preset.params.radius_px > 0.0 && preset.params.radius_px.is_finite());
+            if let Some(tip) = &preset.tip {
+                assert!(tip.width >= 32 && tip.height >= 32);
+                assert!(tip.alpha.iter().any(|&a| a > 0.5));
+                assert!(tip.alpha.iter().any(|&a| a < 0.2));
+                textured_tips += 1;
+            }
+            if let Some(grain) = &preset.texture {
+                assert!(grain.width >= 64 && grain.height >= 64);
+                assert!(grain.alpha.iter().all(|a| a.is_finite()));
+                textured_grains += 1;
+            }
+        }
+        assert!(textured_tips >= 8);
+        assert!(textured_grains >= 5);
+    }
 }

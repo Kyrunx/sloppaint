@@ -512,21 +512,32 @@ pub fn two_finger_transform_delta(
     (pan, curr_mid, scale, rot_rad)
 }
 
+#[cfg(any(target_os = "android", test))]
+fn parse_android_device_id_str(s: &str) -> Option<i32> {
+    let mut last: Option<i32> = None;
+    let mut digits = String::new();
+    for ch in s.chars() {
+        if ch.is_ascii_digit() || (ch == '-' && digits.is_empty()) {
+            digits.push(ch);
+        } else if !digits.is_empty() {
+            if let Ok(v) = digits.parse::<i32>() {
+                last = Some(v);
+            }
+            digits.clear();
+        }
+    }
+    if !digits.is_empty()
+        && let Ok(v) = digits.parse::<i32>()
+    {
+        last = Some(v);
+    }
+    last
+}
+
 #[cfg(target_os = "android")]
 fn parse_winit_android_device_id(device_id: &DeviceId) -> Option<i32> {
     let s = format!("{device_id:?}");
-    let mut digits = String::new();
-    let mut in_num = false;
-    for ch in s.chars() {
-        if ch.is_ascii_digit() || (ch == '-' && !in_num) {
-            digits.push(ch);
-            in_num = true;
-        } else if in_num {
-            digits.clear();
-            in_num = false;
-        }
-    }
-    digits.parse::<i32>().ok()
+    parse_android_device_id_str(&s)
 }
 
 #[cfg(target_os = "android")]
@@ -668,6 +679,7 @@ impl TouchGestureRecognizer {
                 return cached;
             }
             if let Some(is_sty) = query_android_input_device_is_stylus(dev_id) {
+                log::debug!("Android input device {dev_id} supports SOURCE_STYLUS={is_sty}");
                 self.stylus_device_cache.insert(dev_id, is_sty);
                 return is_sty;
             }
@@ -1447,5 +1459,22 @@ mod tests {
             GestureOutput::ThreeFingerTapRedo
         );
         assert!(rec.palm_rejection);
+    }
+
+    #[test]
+    fn android_device_id_debug_parser_handles_nested_parentheses() {
+        assert_eq!(
+            parse_android_device_id_str("DeviceId(DeviceId(5))"),
+            Some(5)
+        );
+        assert_eq!(
+            parse_android_device_id_str("DeviceId(DeviceId(7))"),
+            Some(7)
+        );
+        assert_eq!(
+            parse_android_device_id_str("DeviceId(DeviceId(-1))"),
+            Some(-1)
+        );
+        assert_eq!(parse_android_device_id_str("DeviceId(Dummy)"), None);
     }
 }

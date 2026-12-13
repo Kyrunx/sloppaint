@@ -9,6 +9,7 @@
 use anim_timeline::SpriteSheetConfig;
 use brush_io::{BrushDynamics, BrushSourceFormat, ImportedBrush, TipBitmap};
 use layer_psd::{BlendMode, LayerId, ValueCorrection};
+use paint_core::SmoothingMode;
 use paint_core::wet_paint::BrushPresetParams;
 use paint_pigment::{BetweenColorPicker, DefaultColorMixer, LinearRgba};
 use rulers_3d::{Camera3D, GuideKind, PerspectiveRuler};
@@ -1411,27 +1412,264 @@ pub fn toast_is_error_message(msg: &str) -> bool {
         || lower.contains("exceeds")
 }
 
-fn builtin_starter_presets() -> Vec<ImportedBrush> {
+fn hash2(ix: i32, iy: i32, seed: u32) -> f32 {
+    let mut h = (ix as u32).wrapping_mul(0x9E37_79B9)
+        ^ (iy as u32).wrapping_mul(0x85EB_CA6B)
+        ^ seed.wrapping_mul(0xC2B2_AE35);
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x7FEB_352D);
+    h ^= h >> 15;
+    (h & 0xFFFF) as f32 / 65535.0
+}
+
+fn value_noise_periodic(u: f32, v: f32, period: i32, seed: u32) -> f32 {
+    let x = u.rem_euclid(1.0) * period as f32;
+    let y = v.rem_euclid(1.0) * period as f32;
+    let x0 = x.floor() as i32;
+    let y0 = y.floor() as i32;
+    let tx = x - x0 as f32;
+    let ty = y - y0 as f32;
+    let sx = tx * tx * (3.0 - 2.0 * tx);
+    let sy = ty * ty * (3.0 - 2.0 * ty);
+    let ix0 = x0.rem_euclid(period);
+    let iy0 = y0.rem_euclid(period);
+    let ix1 = (ix0 + 1) % period;
+    let iy1 = (iy0 + 1) % period;
+    let a = hash2(ix0, iy0, seed);
+    let b = hash2(ix1, iy0, seed);
+    let c = hash2(ix0, iy1, seed);
+    let d = hash2(ix1, iy1, seed);
+    let top = a + (b - a) * sx;
+    let bot = c + (d - c) * sx;
+    top + (bot - top) * sy
+}
+
+fn make_tip_bitmap(size: u32, f: impl Fn(f32, f32) -> f32) -> Option<TipBitmap> {
+    let mut alpha = Vec::with_capacity((size * size) as usize);
+    let inv = 2.0 / (size as f32 - 1.0).max(1.0);
+    for py in 0..size {
+        let y = py as f32 * inv - 1.0;
+        for px in 0..size {
+            let x = px as f32 * inv - 1.0;
+            alpha.push(f(x, y).clamp(0.0, 1.0));
+        }
+    }
+    TipBitmap::new(size, size, alpha).ok()
+}
+
+fn make_grain_bitmap(size: u32, f: impl Fn(f32, f32) -> f32) -> Option<TipBitmap> {
+    let mut alpha = Vec::with_capacity((size * size) as usize);
+    let inv = 1.0 / size as f32;
+    for py in 0..size {
+        let v = py as f32 * inv;
+        for px in 0..size {
+            let u = px as f32 * inv;
+            alpha.push(f(u, v).clamp(0.0, 1.0));
+        }
+    }
+    TipBitmap::new(size, size, alpha).ok()
+}
+
+fn cold_press_paper_grain() -> Option<TipBitmap> {
+    make_grain_bitmap(64, |u, v| {
+        let n1 = value_noise_periodic(u, v, 8, 11);
+        let n2 = value_noise_periodic(u, v, 16, 29);
+        let n3 = value_noise_periodic(u, v, 32, 71);
+        (n1 * 0.45 + n2 * 0.35 + n3 * 0.20).clamp(0.05, 1.0)
+    })
+}
+
+fn linen_canvas_grain() -> Option<TipBitmap> {
+    make_grain_bitmap(64, |u, v| {
+        let tau = std::f32::consts::TAU;
+        let warp = (u * 12.0 * tau).cos() * 0.5 + 0.5;
+        let weft = (v * 12.0 * tau).cos() * 0.5 + 0.5;
+        let weave = (warp * 0.52 + weft * 0.48).powf(0.85);
+        let fiber = value_noise_periodic(u, v, 24, 97);
+        (weave * 0.72 + fiber * 0.28).clamp(0.1, 1.0)
+    })
+}
+
+fn laid_charcoal_grain() -> Option<TipBitmap> {
+    make_grain_bitmap(64, |u, v| {
+        let tau = std::f32::consts::TAU;
+        let rib = (v * 14.0 * tau).sin() * 0.5 + 0.5;
+        let grit = value_noise_periodic(u, v, 24, 131);
+        let fine = value_noise_periodic(u, v, 32, 211);
+        (rib * 0.35 + grit * 0.40 + fine * 0.25).clamp(0.0, 1.0)
+    })
+}
+
+fn gpen_nib_tip() -> Option<TipBitmap> {
+    make_tip_bitmap(48, |x, y| {
+        let r = (x * x + y * y).sqrt();
+        if r >= 0.96 {
+            return 0.0;
+        }
+        // Crisp tapered ink nib edge with very narrow AA rim.
+        ((0.96 - r) / 0.10).clamp(0.0, 1.0)
+    })
+}
+
+fn splayed_bristle_tip() -> Option<TipBitmap> {
+    make_tip_bitmap(48, |x, y| {
+        let r = (x * x * 1.1 + y * y * 1.35).sqrt();
+        if r >= 0.98 {
+            return 0.0;
+        }
+        let env = ((0.98 - r) / 0.22).clamp(0.0, 1.0);
+        // 16 deterministic splayed bristle filaments across Y.
+        let mut best = 0.0f32;
+        for i in 0..16 {
+            let cy = -0.78 + (i as f32 / 15.0) * 1.56;
+            let cx = (hash2(i, 3, 55) - 0.5) * 0.32;
+            let rx = 0.55 + hash2(i, 7, 55) * 0.35;
+            let ry = 0.045 + hash2(i, 11, 55) * 0.035;
+            let d = (((x - cx) / rx).powi(2) + ((y - cy) / ry).powi(2)).sqrt();
+            let bristle = ((1.0 - d) * 2.2).clamp(0.0, 1.0) * (0.65 + 0.35 * hash2(i, 19, 55));
+            best = best.max(bristle);
+        }
+        (best * env).clamp(0.0, 1.0)
+    })
+}
+
+fn palette_knife_tip() -> Option<TipBitmap> {
+    make_tip_bitmap(48, |x, y| {
+        // Tapered diamond/chisel paint blade with crisp edge ridge.
+        let ax = x.abs();
+        let ay = y.abs();
+        let blade = (ax * 0.9 + ay * 1.45).max(ax * 1.05);
+        if blade >= 0.95 {
+            return 0.0;
+        }
+        let ridge = (1.0 - ((x + 0.15).abs() * 0.4)).clamp(0.65, 1.0);
+        (((0.95 - blade) / 0.14).clamp(0.0, 1.0) * ridge).clamp(0.0, 1.0)
+    })
+}
+
+fn watercolor_blotch_tip() -> Option<TipBitmap> {
+    make_tip_bitmap(48, |x, y| {
+        let ang = y.atan2(x);
+        let wobble = 0.10 * (ang * 3.0 + 0.7).sin() + 0.07 * (ang * 5.0 - 1.1).cos();
+        let r = (x * x + y * y).sqrt() + wobble;
+        if r >= 0.95 {
+            return 0.0;
+        }
+        let edge = ((0.95 - r) / 0.18).clamp(0.0, 1.0);
+        let rim_boost = 0.72 + 0.28 * (r / 0.85).clamp(0.0, 1.0).powi(2);
+        (edge * rim_boost).clamp(0.0, 1.0)
+    })
+}
+
+fn charcoal_chunk_tip() -> Option<TipBitmap> {
+    make_tip_bitmap(48, |x, y| {
+        let ang = y.atan2(x);
+        let facets = 0.14 * (ang * 4.0 + 0.4).cos() + 0.08 * (ang * 7.0).sin();
+        let r = (x * x + y * y).sqrt() + facets;
+        if r >= 0.92 {
+            return 0.0;
+        }
+        let n = value_noise_periodic(x * 0.5 + 0.5, y * 0.5 + 0.5, 12, 313);
+        let core = ((0.92 - r) / 0.22).clamp(0.0, 1.0);
+        (core * (0.45 + 0.75 * n)).clamp(0.0, 1.0)
+    })
+}
+
+fn pastel_chalk_tip() -> Option<TipBitmap> {
+    make_tip_bitmap(48, |x, y| {
+        let box_d = (x.abs() / 0.86).max(y.abs() / 0.70);
+        if box_d >= 1.0 {
+            return 0.0;
+        }
+        let dust = value_noise_periodic(x * 0.5 + 0.5, y * 0.5 + 0.5, 16, 409);
+        let soft = ((1.0 - box_d) / 0.25).clamp(0.0, 1.0);
+        (soft * (0.55 + 0.55 * dust)).clamp(0.0, 1.0)
+    })
+}
+
+fn pencil_lead_tip() -> Option<TipBitmap> {
+    make_tip_bitmap(32, |x, y| {
+        let r = (x * x * 1.15 + y * y * 1.45).sqrt();
+        if r >= 0.94 {
+            return 0.0;
+        }
+        let grain = value_noise_periodic(x * 0.5 + 0.5, y * 0.5 + 0.5, 10, 503);
+        (((0.94 - r) / 0.26).clamp(0.0, 1.0) * (0.55 + 0.5 * grain)).clamp(0.0, 1.0)
+    })
+}
+
+fn leaf_cluster_tip() -> Option<TipBitmap> {
+    make_tip_bitmap(48, |x, y| {
+        let mut best = 0.0f32;
+        for (ox, oy, ang, sx, sy) in [
+            (-0.22f32, 0.16f32, -0.45f32, 0.42f32, 0.24f32),
+            (0.24, 0.14, 0.50, 0.42, 0.24),
+            (0.0, -0.22, 1.57, 0.48, 0.26),
+        ] {
+            let dx = x - ox;
+            let dy = y - oy;
+            let (s, c) = ang.sin_cos();
+            let lx = (dx * c + dy * s) / sx;
+            let ly = (-dx * s + dy * c) / sy;
+            // Pointed almond leaf silhouette.
+            let pinch = (1.0 - lx.abs() * 0.72).max(0.25);
+            let d = ((lx * lx) + (ly / pinch).powi(2)).sqrt();
+            best = best.max(((1.0 - d) * 3.0).clamp(0.0, 1.0));
+        }
+        best
+    })
+}
+
+fn starlight_sparkle_tip() -> Option<TipBitmap> {
+    make_tip_bitmap(48, |x, y| {
+        let ax = x.abs().max(1e-4);
+        let ay = y.abs().max(1e-4);
+        let star = (ax.powf(0.52) + ay.powf(0.52)).powf(1.85);
+        let flare = (1.0 - star * 1.15).clamp(0.0, 1.0);
+        let core = (1.0 - (x * x + y * y).sqrt() * 2.1).clamp(0.0, 1.0);
+        (flare * 0.85 + core * 0.65).clamp(0.0, 1.0)
+    })
+}
+
+pub(crate) fn builtin_starter_presets() -> Vec<ImportedBrush> {
+    let cold_press = cold_press_paper_grain();
+    let linen = linen_canvas_grain();
+    let laid = laid_charcoal_grain();
+
+    // 1. Wet Pigment — signature creamy Kubelka-Munk round mixer (kept clean as index 0 default).
     let wet_round = BrushPresetParams {
         radius_px: 18.0,
         flow: 0.85,
         opacity: 0.95,
-        pickup_rate: 0.35,
+        wetness: 0.72,
+        pickup_rate: 0.40,
         depletion_rate: 0.001,
         ..BrushPresetParams::default()
     };
+    let mut round_dyn = BrushDynamics::for_format(BrushSourceFormat::Abr);
+    round_dyn.stabilization = 0.22;
 
-    let soft_airbrush = BrushPresetParams {
-        radius_px: 34.0,
-        hardness: 0.25,
-        flow: 0.45,
-        opacity: 0.80,
-        wetness: 0.25,
-        pickup_rate: 0.15,
+    // 2. G-Pen Inker — razor-crisp tapered manga/lineart ink pen with Pulled String smoothing.
+    let gpen_params = BrushPresetParams {
+        radius_px: 11.0,
+        hardness: 0.98,
+        flow: 1.0,
+        opacity: 1.0,
+        spacing_ratio: 0.06,
+        wetness: 0.0,
+        pickup_rate: 0.0,
         depletion_rate: 0.0,
-        ..BrushPresetParams::default()
+        pressure_size_curve: 1.55,
+        pressure_flow_curve: 0.2,
     };
+    let mut gpen_dyn = BrushDynamics::for_format(BrushSourceFormat::Sut);
+    gpen_dyn.stabilization = 0.42;
+    gpen_dyn.smoothing_mode = SmoothingMode::PulledString;
+    gpen_dyn.taper_start = 0.22;
+    gpen_dyn.taper_end = 0.35;
+    gpen_dyn.taper_size = 0.08;
 
+    // 3. Calligraphy — italic ribbon nib following stroke trajectory.
     let chisel = BrushPresetParams {
         radius_px: 20.0,
         hardness: 0.96,
@@ -1443,50 +1681,204 @@ fn builtin_starter_presets() -> Vec<ImportedBrush> {
         depletion_rate: 0.0,
         ..BrushPresetParams::default()
     };
-
-    // 7x5 horizontal bristle rake tip for textured oil strokes.
-    let rake_tip = TipBitmap::new(
-        7,
-        5,
-        vec![
-            0.9, 0.2, 0.9, 0.2, 0.9, 0.2, 0.9, 1.0, 0.3, 1.0, 0.3, 1.0, 0.3, 1.0, 1.0, 0.4, 1.0,
-            0.4, 1.0, 0.4, 1.0, 1.0, 0.3, 1.0, 0.3, 1.0, 0.3, 1.0, 0.9, 0.2, 0.9, 0.2, 0.9, 0.2,
-            0.9,
-        ],
-    )
-    .ok();
-
-    let dry_bristle = BrushPresetParams {
-        radius_px: 22.0,
-        hardness: 0.88,
-        flow: 0.9,
-        opacity: 0.92,
-        spacing_ratio: 0.12,
-        wetness: 0.5,
-        pickup_rate: 0.45,
-        depletion_rate: 0.004,
-        ..BrushPresetParams::default()
-    };
-
-    let mut round_dyn = BrushDynamics::for_format(BrushSourceFormat::Abr);
-    round_dyn.stabilization = 0.22;
-
-    let mut airbrush_dyn = BrushDynamics::for_format(BrushSourceFormat::Procreate);
-    airbrush_dyn.grain_depth = 0.12;
-    airbrush_dyn.stabilization = 0.35;
-
     let mut chisel_dyn = BrushDynamics::for_format(BrushSourceFormat::Sut);
-    chisel_dyn.roundness = 0.38;
-    chisel_dyn.angle_deg = -25.0;
+    chisel_dyn.roundness = 0.34;
+    chisel_dyn.angle_deg = -32.0;
     chisel_dyn.follow_direction = true;
     chisel_dyn.taper_end = 0.25;
-    chisel_dyn.stabilization = 0.45;
+    chisel_dyn.stabilization = 0.48;
 
-    let mut rake_dyn = BrushDynamics::for_format(BrushSourceFormat::Abr);
-    rake_dyn.follow_direction = true;
-    rake_dyn.scatter = 0.08;
-    rake_dyn.angle_jitter_deg = 12.0;
-    rake_dyn.grain_depth = 0.45;
+    // 4. Impasto Bristle — splayed hog-hair filaments with linen weave & thick wet mixing.
+    let bristle_params = BrushPresetParams {
+        radius_px: 28.0,
+        hardness: 0.90,
+        flow: 0.90,
+        opacity: 0.95,
+        spacing_ratio: 0.09,
+        wetness: 0.85,
+        pickup_rate: 0.55,
+        depletion_rate: 0.002,
+        pressure_size_curve: 0.75,
+        pressure_flow_curve: 0.7,
+    };
+    let mut bristle_dyn = BrushDynamics::for_format(BrushSourceFormat::Abr);
+    bristle_dyn.follow_direction = true;
+    bristle_dyn.angle_jitter_deg = 8.0;
+    bristle_dyn.brightness_jitter = 0.06;
+    bristle_dyn.grain_depth = 0.32;
+    bristle_dyn.grain_contrast = 1.35;
+    bristle_dyn.stabilization = 0.20;
+
+    // 5. Palette Knife — heavy impasto blade smearing & picking up wet pigment.
+    let knife_params = BrushPresetParams {
+        radius_px: 34.0,
+        hardness: 0.95,
+        flow: 0.86,
+        opacity: 0.96,
+        spacing_ratio: 0.07,
+        wetness: 0.94,
+        pickup_rate: 0.78,
+        depletion_rate: 0.0035,
+        pressure_size_curve: 0.45,
+        pressure_flow_curve: 0.8,
+    };
+    let mut knife_dyn = BrushDynamics::for_format(BrushSourceFormat::Abr);
+    knife_dyn.roundness = 0.56;
+    knife_dyn.follow_direction = true;
+    knife_dyn.grain_depth = 0.26;
+    knife_dyn.grain_contrast = 1.45;
+    knife_dyn.secondary_color_mix = 0.10;
+    knife_dyn.stabilization = 0.28;
+
+    // 6. Watercolor Bloom — translucent wet-edge pooling over cold-press cotton paper.
+    let watercolor_params = BrushPresetParams {
+        radius_px: 36.0,
+        hardness: 0.55,
+        flow: 0.42,
+        opacity: 0.68,
+        spacing_ratio: 0.12,
+        wetness: 0.92,
+        pickup_rate: 0.32,
+        depletion_rate: 0.001,
+        pressure_size_curve: 0.85,
+        pressure_flow_curve: 1.15,
+    };
+    let mut watercolor_dyn = BrushDynamics::for_format(BrushSourceFormat::Procreate);
+    watercolor_dyn.wet_edges = 0.82;
+    watercolor_dyn.grain_depth = 0.48;
+    watercolor_dyn.grain_scale = 1.25;
+    watercolor_dyn.grain_contrast = 1.35;
+    watercolor_dyn.size_jitter = 0.14;
+    watercolor_dyn.hue_jitter = 0.02;
+    watercolor_dyn.angle_jitter_deg = 25.0;
+    watercolor_dyn.stabilization = 0.24;
+
+    // 7. Charcoal Stick — coarse dry mineral block catching laid paper ridges.
+    let charcoal_params = BrushPresetParams {
+        radius_px: 26.0,
+        hardness: 0.82,
+        flow: 0.78,
+        opacity: 0.90,
+        spacing_ratio: 0.10,
+        wetness: 0.0,
+        pickup_rate: 0.0,
+        depletion_rate: 0.0,
+        pressure_size_curve: 0.65,
+        pressure_flow_curve: 1.25,
+    };
+    let mut charcoal_dyn = BrushDynamics::for_format(BrushSourceFormat::Procreate);
+    charcoal_dyn.roundness = 0.65;
+    charcoal_dyn.follow_direction = true;
+    charcoal_dyn.flip_x_jitter = true;
+    charcoal_dyn.flip_y_jitter = true;
+    charcoal_dyn.flow_jitter = 0.22;
+    charcoal_dyn.grain_depth = 0.74;
+    charcoal_dyn.grain_contrast = 1.85;
+    charcoal_dyn.grain_scale = 0.95;
+
+    // 8. Soft Pastel — velvety powdery chalk with moving chalk tooth and light pigment pickup.
+    let pastel_params = BrushPresetParams {
+        radius_px: 30.0,
+        hardness: 0.62,
+        flow: 0.72,
+        opacity: 0.85,
+        spacing_ratio: 0.11,
+        wetness: 0.28,
+        pickup_rate: 0.28,
+        depletion_rate: 0.0,
+        pressure_size_curve: 0.7,
+        pressure_flow_curve: 1.05,
+    };
+    let mut pastel_dyn = BrushDynamics::for_format(BrushSourceFormat::Procreate);
+    pastel_dyn.grain_moving = true;
+    pastel_dyn.grain_depth = 0.58;
+    pastel_dyn.grain_contrast = 1.55;
+    pastel_dyn.scatter = 0.10;
+    pastel_dyn.angle_jitter_deg = 35.0;
+
+    // 9. 6B Pencil — toothy graphite sketch pencil responsive to light/heavy hand pressure.
+    let pencil_params = BrushPresetParams {
+        radius_px: 7.0,
+        hardness: 0.84,
+        flow: 0.74,
+        opacity: 0.92,
+        spacing_ratio: 0.08,
+        wetness: 0.0,
+        pickup_rate: 0.0,
+        depletion_rate: 0.0,
+        pressure_size_curve: 0.65,
+        pressure_flow_curve: 1.35,
+    };
+    let mut pencil_dyn = BrushDynamics::for_format(BrushSourceFormat::Procreate);
+    pencil_dyn.grain_depth = 0.62;
+    pencil_dyn.grain_contrast = 1.65;
+    pencil_dyn.grain_scale = 0.8;
+    pencil_dyn.stabilization = 0.18;
+
+    // 10. Soft Airbrush — velvety low-flow mist for smooth shading & atmospheric light.
+    let soft_airbrush = BrushPresetParams {
+        radius_px: 40.0,
+        hardness: 0.14,
+        flow: 0.34,
+        opacity: 0.78,
+        wetness: 0.22,
+        pickup_rate: 0.14,
+        depletion_rate: 0.0,
+        ..BrushPresetParams::default()
+    };
+    let mut airbrush_dyn = BrushDynamics::for_format(BrushSourceFormat::Procreate);
+    airbrush_dyn.grain_depth = 0.08;
+    airbrush_dyn.stabilization = 0.35;
+
+    // 11. Botanical Leaves — organic scattered foliage stamping with dual-color & HSB foliage variation.
+    let leaf_params = BrushPresetParams {
+        radius_px: 26.0,
+        hardness: 0.92,
+        flow: 0.94,
+        opacity: 0.95,
+        spacing_ratio: 0.55,
+        wetness: 0.08,
+        pickup_rate: 0.05,
+        depletion_rate: 0.0,
+        pressure_size_curve: 0.8,
+        pressure_flow_curve: 0.6,
+    };
+    let mut leaf_dyn = BrushDynamics::for_format(BrushSourceFormat::Procreate);
+    leaf_dyn.count = 2;
+    leaf_dyn.scatter = 0.95;
+    leaf_dyn.scatter_both_axes = true;
+    leaf_dyn.angle_jitter_deg = 180.0;
+    leaf_dyn.size_jitter = 0.45;
+    leaf_dyn.flip_x_jitter = true;
+    leaf_dyn.flip_y_jitter = true;
+    leaf_dyn.hue_jitter = 0.06;
+    leaf_dyn.saturation_jitter = 0.15;
+    leaf_dyn.brightness_jitter = 0.22;
+    leaf_dyn.secondary_color_mix = 0.35;
+
+    // 12. Starlight Sparkle — luminous 4-point star scatter dust for magical highlights.
+    let sparkle_params = BrushPresetParams {
+        radius_px: 20.0,
+        hardness: 0.88,
+        flow: 0.95,
+        opacity: 0.92,
+        spacing_ratio: 0.65,
+        wetness: 0.0,
+        pickup_rate: 0.0,
+        depletion_rate: 0.0,
+        pressure_size_curve: 0.9,
+        pressure_flow_curve: 0.7,
+    };
+    let mut sparkle_dyn = BrushDynamics::for_format(BrushSourceFormat::Procreate);
+    sparkle_dyn.count = 2;
+    sparkle_dyn.count_jitter = 0.4;
+    sparkle_dyn.scatter = 1.65;
+    sparkle_dyn.scatter_both_axes = true;
+    sparkle_dyn.size_jitter = 0.68;
+    sparkle_dyn.opacity_jitter = 0.45;
+    sparkle_dyn.angle_jitter_deg = 45.0;
+    sparkle_dyn.hue_jitter = 0.10;
+    sparkle_dyn.secondary_color_mix = 0.28;
 
     vec![
         ImportedBrush {
@@ -1498,11 +1890,11 @@ fn builtin_starter_presets() -> Vec<ImportedBrush> {
             texture: None,
         },
         ImportedBrush {
-            name: "Soft Airbrush".to_string(),
+            name: "G-Pen Inker".to_string(),
             uuid: None,
-            params: soft_airbrush,
-            dynamics: airbrush_dyn,
-            tip: None,
+            params: gpen_params,
+            dynamics: gpen_dyn,
+            tip: gpen_nib_tip(),
             texture: None,
         },
         ImportedBrush {
@@ -1514,11 +1906,75 @@ fn builtin_starter_presets() -> Vec<ImportedBrush> {
             texture: None,
         },
         ImportedBrush {
-            name: "Oil Rake".to_string(),
+            name: "Impasto Bristle".to_string(),
             uuid: None,
-            params: dry_bristle,
-            dynamics: rake_dyn,
-            tip: rake_tip,
+            params: bristle_params,
+            dynamics: bristle_dyn,
+            tip: splayed_bristle_tip(),
+            texture: linen.clone(),
+        },
+        ImportedBrush {
+            name: "Palette Knife".to_string(),
+            uuid: None,
+            params: knife_params,
+            dynamics: knife_dyn,
+            tip: palette_knife_tip(),
+            texture: linen,
+        },
+        ImportedBrush {
+            name: "Watercolor Bloom".to_string(),
+            uuid: None,
+            params: watercolor_params,
+            dynamics: watercolor_dyn,
+            tip: watercolor_blotch_tip(),
+            texture: cold_press.clone(),
+        },
+        ImportedBrush {
+            name: "Charcoal Stick".to_string(),
+            uuid: None,
+            params: charcoal_params,
+            dynamics: charcoal_dyn,
+            tip: charcoal_chunk_tip(),
+            texture: laid,
+        },
+        ImportedBrush {
+            name: "Soft Pastel".to_string(),
+            uuid: None,
+            params: pastel_params,
+            dynamics: pastel_dyn,
+            tip: pastel_chalk_tip(),
+            texture: cold_press.clone(),
+        },
+        ImportedBrush {
+            name: "6B Pencil".to_string(),
+            uuid: None,
+            params: pencil_params,
+            dynamics: pencil_dyn,
+            tip: pencil_lead_tip(),
+            texture: cold_press,
+        },
+        ImportedBrush {
+            name: "Soft Airbrush".to_string(),
+            uuid: None,
+            params: soft_airbrush,
+            dynamics: airbrush_dyn,
+            tip: None,
+            texture: None,
+        },
+        ImportedBrush {
+            name: "Botanical Leaves".to_string(),
+            uuid: None,
+            params: leaf_params,
+            dynamics: leaf_dyn,
+            tip: leaf_cluster_tip(),
+            texture: None,
+        },
+        ImportedBrush {
+            name: "Starlight Sparkle".to_string(),
+            uuid: None,
+            params: sparkle_params,
+            dynamics: sparkle_dyn,
+            tip: starlight_sparkle_tip(),
             texture: None,
         },
     ]
