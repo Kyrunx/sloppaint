@@ -1596,28 +1596,33 @@ impl Renderer {
             return;
         }
 
-        if let Some((layer_id, session)) = self.active_tool_session.take()
-            && let Some(layer) = self.doc.find_layer_mut(layer_id)
-            && let LayerKind::Raster(grid) = &mut layer.kind
-        {
-            let commit = session.end(grid);
-            if let Some(picked) = commit.picked_color {
+        if let Some((layer_id, session)) = self.active_tool_session.take() {
+            let mut target = RecompositeTarget {
+                device: &self.device,
+                queue: &self.queue,
+                paint_gpu: &mut self.paint_gpu,
+                doc: &mut self.doc,
+                timeline: &self.timeline,
+                active_anim_frame: self.active_anim_frame,
+                frame_docs: &mut self.frame_docs,
+                profiler: &mut self.profiler,
+                tex_3d_paint_dirty: &mut self.tex_3d_paint_dirty,
+            };
+            let outcome = commit_tool_session_and_recomposite(
+                layer_id,
+                session,
+                &mut target,
+                &mut self.history,
+            );
+            if let Some(picked) = outcome.picked_color {
                 self.studio.picker.primary = picked;
                 self.studio.picker.set_bridge_t(0.0);
                 self.studio.status_message = Some("Picked color into Primary swatch.".to_string());
             }
-            if let Some(entry) = commit.history_entry {
-                self.history.push(entry);
-                self.autosave_dirty = true;
-            }
-            if !commit.touched_tiles.is_empty() {
-                self.paint_gpu.recomposite_document(
-                    &self.device,
-                    &self.queue,
-                    &mut self.doc,
-                    Some(&commit.touched_tiles),
-                );
+            if outcome.stroked {
                 self.studio.total_strokes += 1;
+            }
+            if outcome.mutated {
                 self.autosave_dirty = true;
             }
         }
@@ -3410,48 +3415,18 @@ impl Renderer {
     }
 
     fn recomposite_tiles(&mut self, coords: Option<&[TileCoord]>) {
-        let compose_t0 = Instant::now();
-        if self.timeline.onion_skin.enabled && !self.timeline.playback.playing {
-            let raw_slices = compute_onion_slices(&self.timeline, self.active_anim_frame);
-            let mut resolved_slices = Vec::with_capacity(raw_slices.len());
-            for slice in raw_slices {
-                if slice.frame == self.active_anim_frame {
-                    continue;
-                }
-                if let Some(frame_doc) = self.frame_docs.get_mut(&slice.frame) {
-                    let ghost_ids = self.paint_gpu.sync_external_onion_layers(
-                        &self.device,
-                        &self.queue,
-                        slice.frame,
-                        &mut frame_doc.layers,
-                    );
-                    if !ghost_ids.is_empty() {
-                        resolved_slices.push(OnionSlice {
-                            frame: slice.frame,
-                            offset: slice.offset,
-                            layer_ids: ghost_ids,
-                            opacity: slice.opacity,
-                            tint: slice.tint,
-                            tint_strength: slice.tint_strength,
-                        });
-                    }
-                }
-            }
-            self.paint_gpu.recomposite_document_with_onion(
-                &self.device,
-                &self.queue,
-                &mut self.doc,
-                coords,
-                &resolved_slices,
-                self.timeline.onion_skin.behind_current,
-            );
-        } else {
-            self.paint_gpu
-                .recomposite_document(&self.device, &self.queue, &mut self.doc, coords);
-        }
-        self.profiler
-            .add_compose_ms(compose_t0.elapsed().as_secs_f32() * 1000.0);
-        self.tex_3d_paint_dirty = true;
+        let mut target = RecompositeTarget {
+            device: &self.device,
+            queue: &self.queue,
+            paint_gpu: &mut self.paint_gpu,
+            doc: &mut self.doc,
+            timeline: &self.timeline,
+            active_anim_frame: self.active_anim_frame,
+            frame_docs: &mut self.frame_docs,
+            profiler: &mut self.profiler,
+            tex_3d_paint_dirty: &mut self.tex_3d_paint_dirty,
+        };
+        recomposite_tiles_with_state(&mut target, coords);
     }
 
     fn add_anim_keyframe_cel(&mut self) {
@@ -5157,6 +5132,101 @@ fn apply_hsb_jitter(rgb: [f32; 3], dh: f32, ds: f32, dv: f32) -> [f32; 3] {
     }
 }
 
+struct RecompositeTarget<'a> {
+    device: &'a wgpu::Device,
+    queue: &'a wgpu::Queue,
+    paint_gpu: &'a mut PaintGpuPipeline,
+    doc: &'a mut Document,
+    timeline: &'a Timeline,
+    active_anim_frame: u32,
+    frame_docs: &'a mut BTreeMap<u32, Document>,
+    profiler: &'a mut FrameProfiler,
+    tex_3d_paint_dirty: &'a mut bool,
+}
+
+#[derive(Default)]
+struct ToolSessionCommitOutcome {
+    picked_color: Option<paint_pigment::LinearRgba>,
+    stroked: bool,
+    mutated: bool,
+}
+
+fn recomposite_tiles_with_state(target: &mut RecompositeTarget<'_>, coords: Option<&[TileCoord]>) {
+    let compose_t0 = Instant::now();
+    if target.timeline.onion_skin.enabled && !target.timeline.playback.playing {
+        let raw_slices = compute_onion_slices(target.timeline, target.active_anim_frame);
+        let mut resolved_slices = Vec::with_capacity(raw_slices.len());
+        for slice in raw_slices {
+            if slice.frame == target.active_anim_frame {
+                continue;
+            }
+            if let Some(frame_doc) = target.frame_docs.get_mut(&slice.frame) {
+                let ghost_ids = target.paint_gpu.sync_external_onion_layers(
+                    target.device,
+                    target.queue,
+                    slice.frame,
+                    &mut frame_doc.layers,
+                );
+                if !ghost_ids.is_empty() {
+                    resolved_slices.push(OnionSlice {
+                        frame: slice.frame,
+                        offset: slice.offset,
+                        layer_ids: ghost_ids,
+                        opacity: slice.opacity,
+                        tint: slice.tint,
+                        tint_strength: slice.tint_strength,
+                    });
+                }
+            }
+        }
+        target.paint_gpu.recomposite_document_with_onion(
+            target.device,
+            target.queue,
+            target.doc,
+            coords,
+            &resolved_slices,
+            target.timeline.onion_skin.behind_current,
+        );
+    } else {
+        target
+            .paint_gpu
+            .recomposite_document(target.device, target.queue, target.doc, coords);
+    }
+    target
+        .profiler
+        .add_compose_ms(compose_t0.elapsed().as_secs_f32() * 1000.0);
+    *target.tex_3d_paint_dirty = true;
+}
+
+fn commit_tool_session_and_recomposite(
+    layer_id: LayerId,
+    session: ToolSession,
+    target: &mut RecompositeTarget<'_>,
+    history: &mut HistoryStack,
+) -> ToolSessionCommitOutcome {
+    let Some(layer) = target.doc.find_layer_mut(layer_id) else {
+        return ToolSessionCommitOutcome::default();
+    };
+    let LayerKind::Raster(grid) = &mut layer.kind else {
+        return ToolSessionCommitOutcome::default();
+    };
+    let commit = session.end(grid);
+    let mut outcome = ToolSessionCommitOutcome {
+        picked_color: commit.picked_color,
+        stroked: false,
+        mutated: commit.history_entry.is_some(),
+    };
+    if let Some(entry) = commit.history_entry {
+        history.push(entry);
+    }
+    if !commit.touched_tiles.is_empty() {
+        recomposite_tiles_with_state(target, Some(&commit.touched_tiles));
+        outcome.stroked = true;
+        outcome.mutated = true;
+    }
+    outcome
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5510,5 +5580,140 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn headless_gpu_tool_session_commit_keeps_onion_ghosts_and_marks_3d_dirty() {
+        let Some((_gpu_guard, device, queue)) = crate::paint_gpu::tests::create_headless_gpu()
+        else {
+            return;
+        };
+
+        let mut pipe = PaintGpuPipeline::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            256,
+            256,
+            256,
+            256,
+        );
+
+        let mut timeline = Timeline::new(3, 12.0).unwrap();
+        timeline.onion_skin.enabled = true;
+        timeline.onion_skin.prev_frames = 1;
+        timeline.onion_skin.next_frames = 0;
+        timeline.onion_skin.behind_current = true;
+        timeline.onion_skin.step_mode = anim_timeline::OnionStepMode::AllFrames;
+
+        // Frame 0 (previous frame) holds a red pixel at (20, 20) for the onion ghost.
+        let mut frame0 = Document::new(256, 256).unwrap();
+        let frame0_layer_id = frame0.active_layer;
+        frame0
+            .active_raster_mut()
+            .unwrap()
+            .set_pixel(20, 20, [1.0, 0.0, 0.0, 1.0]);
+        let mut frame_docs = BTreeMap::new();
+        frame_docs.insert(0, frame0);
+
+        // Active frame 1 has a small green pixel at (10, 10) that Eraser will touch,
+        // leaving (20, 20) uncovered on frame 1 so the onion ghost shows through.
+        let mut active_doc = Document::new(256, 256).unwrap();
+        let active_id = active_doc.active_layer;
+        active_doc
+            .active_raster_mut()
+            .unwrap()
+            .set_pixel(10, 10, [0.0, 1.0, 0.0, 1.0]);
+        if let Some(track) = timeline.tracks.first_mut() {
+            track
+                .insert_cel(anim_timeline::AnimCel {
+                    id: 1,
+                    start_frame: 0,
+                    duration: 1,
+                    layer_id: Some(frame0_layer_id),
+                    label: None,
+                })
+                .unwrap();
+            track
+                .insert_cel(anim_timeline::AnimCel {
+                    id: 2,
+                    start_frame: 1,
+                    duration: 1,
+                    layer_id: Some(active_id),
+                    label: None,
+                })
+                .unwrap();
+        }
+        let mut history = HistoryStack::default();
+        let mut profiler = FrameProfiler::default();
+        let mut tex_3d_paint_dirty = false;
+
+        // Initial recomposite populates onion ghost tile buffers.
+        let mut target = RecompositeTarget {
+            device: &device,
+            queue: &queue,
+            paint_gpu: &mut pipe,
+            doc: &mut active_doc,
+            timeline: &timeline,
+            active_anim_frame: 1,
+            frame_docs: &mut frame_docs,
+            profiler: &mut profiler,
+            tex_3d_paint_dirty: &mut tex_3d_paint_dirty,
+        };
+        recomposite_tiles_with_state(&mut target, None);
+        tex_3d_paint_dirty = false;
+        profiler.begin_frame();
+
+        // Start and commit an Eraser ToolSession touching tile (0, 0).
+        let session = {
+            let layer = active_doc.find_layer_mut(active_id).unwrap();
+            let LayerKind::Raster(grid) = &mut layer.kind else {
+                panic!("expected raster layer");
+            };
+            let params = tools_engine::ToolParams {
+                radius_px: 6.0,
+                ..tools_engine::ToolParams::default()
+            };
+            ToolSession::begin(
+                ToolKind::Eraser,
+                params,
+                [256, 256],
+                [0.0, 0.0, 0.0, 1.0],
+                active_id.0,
+                Vec2::new(10.0, 10.0),
+                grid,
+            )
+        };
+        let mut target = RecompositeTarget {
+            device: &device,
+            queue: &queue,
+            paint_gpu: &mut pipe,
+            doc: &mut active_doc,
+            timeline: &timeline,
+            active_anim_frame: 1,
+            frame_docs: &mut frame_docs,
+            profiler: &mut profiler,
+            tex_3d_paint_dirty: &mut tex_3d_paint_dirty,
+        };
+        let outcome =
+            commit_tool_session_and_recomposite(active_id, session, &mut target, &mut history);
+        assert!(outcome.stroked);
+        assert!(outcome.mutated);
+        assert!(tex_3d_paint_dirty);
+        assert!(profiler.snapshot().compose_ms > 0.0);
+
+        let coord = TileCoord { x: 0, y: 0 };
+        let ghost_id = PaintGpuPipeline::onion_layer_id(0, frame0_layer_id);
+        assert!(
+            pipe.has_layer_tile(ghost_id, coord),
+            "onion ghost tile should stay resident after tool-session commit"
+        );
+        let composed_px = pipe
+            .readback_composed_tile_pixel(&device, &queue, coord, 20, 20)
+            .expect("composed tile must exist");
+        assert!(
+            composed_px[3] > 0.05,
+            "onion ghost alpha must remain visible in composed output after tool commit, got {composed_px:?}"
+        );
     }
 }

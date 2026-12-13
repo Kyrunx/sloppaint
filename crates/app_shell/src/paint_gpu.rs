@@ -941,6 +941,11 @@ impl PaintGpuPipeline {
         });
     }
 
+    /// Namespaced GPU [`LayerId`] used for external onion-skin ghost layers.
+    pub(crate) fn onion_layer_id(frame_tag: u32, layer_id: LayerId) -> LayerId {
+        LayerId(0x8000_0000_0000_0000 | (u64::from(frame_tag) << 32) | (layer_id.0 & 0xFFFF_FFFF))
+    }
+
     /// Uploads any dirty CPU tiles from an external (onion-skin) frame's layer slice under
     /// unique namespaced GPU IDs so per-frame documents with identical `LayerId`s do not collide.
     pub fn sync_external_onion_layers(
@@ -969,11 +974,7 @@ impl PaintGpuPipeline {
             }
             match &mut layer.kind {
                 LayerKind::Raster(grid) => {
-                    let ghost_id = LayerId(
-                        0x8000_0000_0000_0000
-                            | (u64::from(frame_tag) << 32)
-                            | (layer.id.0 & 0xFFFF_FFFF),
-                    );
+                    let ghost_id = Self::onion_layer_id(frame_tag, layer.id);
                     let coords: Vec<TileCoord> = grid.tiles().keys().copied().collect();
                     for coord in coords {
                         self.ensure_layer_tile(device, queue, ghost_id, coord, grid);
@@ -3364,5 +3365,44 @@ pub(crate) mod tests {
         pipe.recomposite_document(&device, &queue, &mut doc, Some(&coords));
         assert!(pipe.gpu_tile_count() <= 32);
         assert!(pipe.gpu_vram_bytes() > 0);
+    }
+}
+
+#[cfg(test)]
+impl PaintGpuPipeline {
+    pub(crate) fn has_layer_tile(&self, layer_id: LayerId, coord: TileCoord) -> bool {
+        self.layer_tiles.contains_key(&(layer_id, coord))
+    }
+
+    pub(crate) fn readback_composed_tile_pixel(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        coord: TileCoord,
+        lx: u32,
+        ly: u32,
+    ) -> Option<[f32; 4]> {
+        let composed = self.composed_tiles.get(&coord)?;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test_composed_readback"),
+            size: TILE_BUFFER_BYTES,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("test_composed_readback_enc"),
+        });
+        encoder.copy_buffer_to_buffer(&composed.pixel_buf, 0, &staging, 0, TILE_BUFFER_BYTES);
+        queue.submit([encoder.finish()]);
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().ok()?.ok()?;
+        let view = slice.get_mapped_range().ok()?;
+        let floats: &[[f32; 4]] = bytemuck::cast_slice(&view);
+        Some(floats[(ly * TILE_SIZE + lx) as usize])
     }
 }
