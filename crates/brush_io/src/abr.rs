@@ -1689,4 +1689,34 @@ mod tests {
         assert!((tex.alpha[0] - (200.0 / 255.0)).abs() < 1e-3);
         assert!((tex.alpha[3] - 1.0).abs() < 1e-3);
     }
+
+    #[test]
+    fn abr_corruption_and_truncation_sweep_never_panics() {
+        let mut valid_v6 = Vec::new();
+        valid_v6.extend_from_slice(&6u16.to_be_bytes());
+        valid_v6.extend_from_slice(&1u16.to_be_bytes());
+        valid_v6.extend_from_slice(b"8BIMsamp");
+        valid_v6.extend_from_slice(&8u32.to_be_bytes());
+        valid_v6.extend_from_slice(&[0u8; 8]);
+        valid_v6.extend_from_slice(b"8BIMdesc");
+        valid_v6.extend_from_slice(&16u32.to_be_bytes());
+        valid_v6.extend_from_slice(&[0u8; 16]);
+
+        for cut in 0..valid_v6.len() {
+            let _ = import_abr_bytes("trunc", &valid_v6[..cut]);
+        }
+        for pos in 0..valid_v6.len() {
+            let mut m = valid_v6.clone();
+            m[pos] = 0xFF;
+            let _ = import_abr_bytes("corrupt", &m);
+        }
+
+        // Huge claimed section length must fail cleanly with Err instead of OOM/panic.
+        let mut oom_len = Vec::new();
+        oom_len.extend_from_slice(&6u16.to_be_bytes());
+        oom_len.extend_from_slice(&2u16.to_be_bytes());
+        oom_len.extend_from_slice(b"8BIMsamp");
+        oom_len.extend_from_slice(&u32::MAX.to_be_bytes());
+        assert!(import_abr_bytes("oom", &oom_len).is_err());
+    }
 }

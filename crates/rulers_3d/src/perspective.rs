@@ -369,4 +369,38 @@ mod tests {
         let rad = ruler.transform_symmetry_points(Vec2::new(500.0, 300.0));
         assert_eq!(rad.len(), 6);
     }
+
+    #[test]
+    fn guide_segments_cover_all_modes_and_two_point_snap_latches_axis() {
+        let mut ruler = PerspectiveRuler::for_canvas(800.0, 600.0);
+        ruler.enabled = true;
+        for (mode, sym) in [
+            (PerspectiveMode::OnePoint, SymmetryMode::MirrorHorizontal),
+            (PerspectiveMode::TwoPoint, SymmetryMode::MirrorVertical),
+            (PerspectiveMode::ThreePoint, SymmetryMode::Quadrant),
+            (
+                PerspectiveMode::Curvilinear,
+                SymmetryMode::Radial { spokes: 4 },
+            ),
+        ] {
+            ruler.mode = mode;
+            ruler.symmetry = sym;
+            ruler.ensure_vp_count(800.0, 600.0);
+            let segs = ruler.guide_segments(800.0, 600.0);
+            assert!(segs.iter().any(|s| s.kind == GuideKind::Horizon));
+            assert!(segs.iter().any(|s| s.kind == GuideKind::SymmetryAxis));
+            if mode == PerspectiveMode::Curvilinear {
+                assert!(segs.iter().any(|s| s.kind == GuideKind::CurvilinearArc));
+            }
+        }
+
+        // TwoPoint snap latches near-vertical drags strictly along vertical axis.
+        ruler.mode = PerspectiveMode::TwoPoint;
+        ruler.ensure_vp_count(800.0, 600.0);
+        let mut lock = SnapStrokeLock::default();
+        let snapped =
+            ruler.snap_stroke_point(Vec2::new(400.0, 200.0), Vec2::new(402.0, 280.0), &mut lock);
+        assert!((snapped.x - 400.0).abs() < 1e-2, "got {snapped:?}");
+        assert!(lock.locked_dir.is_some());
+    }
 }

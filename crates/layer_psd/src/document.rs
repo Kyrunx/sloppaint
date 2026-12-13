@@ -6,7 +6,7 @@ use paint_pigment::LinearRgba;
 use tools_engine::TextBoxSpec;
 
 use crate::adjustments::{ValueCorrection, apply_correction};
-use crate::blend::{BlendMode, blend_pixel};
+use crate::blend::{BlendMode, blend_clipped_pixel, blend_pixel};
 
 /// Unique identifier for a [`Layer`] inside a [`Document`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -501,16 +501,7 @@ fn composite_stack(layers: &[Layer], width: u32, height: u32, target: &mut [[f32
 
         match &base.kind {
             LayerKind::Adjustment(correction) => {
-                let op = base.opacity.clamp(0.0, 1.0);
-                for px in target.iter_mut() {
-                    let adj = apply_correction(correction, *px);
-                    *px = [
-                        px[0] + (adj[0] - px[0]) * op,
-                        px[1] + (adj[1] - px[1]) * op,
-                        px[2] + (adj[2] - px[2]) * op,
-                        px[3],
-                    ];
-                }
+                apply_adjustment_to_buffer(target, correction, base.opacity);
             }
             LayerKind::Raster(_) | LayerKind::Group { .. } => {
                 let mut layer_buf = render_layer_buffer(base, width, height);
@@ -521,31 +512,17 @@ fn composite_stack(layers: &[Layer], width: u32, height: u32, target: &mut [[f32
                     }
                     match &clipped.kind {
                         LayerKind::Adjustment(corr) => {
-                            let op = clipped.opacity.clamp(0.0, 1.0);
-                            for px in &mut layer_buf {
-                                let adj = apply_correction(corr, *px);
-                                *px = [
-                                    px[0] + (adj[0] - px[0]) * op,
-                                    px[1] + (adj[1] - px[1]) * op,
-                                    px[2] + (adj[2] - px[2]) * op,
-                                    px[3],
-                                ];
-                            }
+                            apply_adjustment_to_buffer(&mut layer_buf, corr, clipped.opacity);
                         }
                         LayerKind::Raster(_) | LayerKind::Group { .. } => {
                             let clip_buf = render_layer_buffer(clipped, width, height);
                             for idx in 0..pixel_count {
-                                let base_a = layer_buf[idx][3];
-                                if base_a > 0.0 && clip_buf[idx][3] > 0.0 {
-                                    let blended = blend_pixel(
-                                        layer_buf[idx],
-                                        clip_buf[idx],
-                                        clipped.blend_mode,
-                                        clipped.opacity,
-                                    );
-                                    // Clipping mask preserves base alpha.
-                                    layer_buf[idx] = [blended[0], blended[1], blended[2], base_a];
-                                }
+                                layer_buf[idx] = blend_clipped_pixel(
+                                    layer_buf[idx],
+                                    clip_buf[idx],
+                                    clipped.blend_mode,
+                                    clipped.opacity,
+                                );
                             }
                         }
                     }
@@ -559,6 +536,19 @@ fn composite_stack(layers: &[Layer], width: u32, height: u32, target: &mut [[f32
         }
 
         i = clip_end;
+    }
+}
+
+fn apply_adjustment_to_buffer(buf: &mut [[f32; 4]], correction: &ValueCorrection, opacity: f32) {
+    let op = opacity.clamp(0.0, 1.0);
+    for px in buf.iter_mut() {
+        let adj = apply_correction(correction, *px);
+        *px = [
+            px[0] + (adj[0] - px[0]) * op,
+            px[1] + (adj[1] - px[1]) * op,
+            px[2] + (adj[2] - px[2]) * op,
+            px[3],
+        ];
     }
 }
 
@@ -962,5 +952,30 @@ mod tests {
         doc.find_layer_mut(l1)
             .unwrap()
             .apply_meta_snapshot(&before_l1);
+    }
+
+    #[test]
+    fn bottom_clipping_layer_acts_as_base_and_adjustment_opacity_blends() {
+        let mut doc = Document::new(2, 2).unwrap();
+        let l1 = doc.active_layer;
+        if let Some(layer) = doc.find_layer_mut(l1) {
+            layer.clipping_mask = true;
+            if let LayerKind::Raster(grid) = &mut layer.kind {
+                grid.set_pixel(0, 0, [0.4, 0.4, 0.4, 1.0]);
+            }
+        }
+        let adj_id = doc.add_adjustment_layer(
+            "Half Desat",
+            ValueCorrection::BrightnessContrast {
+                brightness: 0.4,
+                contrast: 0.0,
+            },
+        );
+        if let Some(adj) = doc.find_layer_mut(adj_id) {
+            adj.opacity = 0.5;
+        }
+        let flat = doc.flatten_rgba();
+        assert!(flat[0][3] > 0.99);
+        assert!((flat[0][0] - 0.6).abs() < 1e-4, "got {:?}", flat[0]);
     }
 }

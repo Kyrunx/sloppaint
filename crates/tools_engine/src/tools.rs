@@ -758,7 +758,10 @@ pub fn apply_lasso_fill(
     })
 }
 
-fn point_in_polygon(p: Vec2, poly: &[Vec2]) -> bool {
+pub(crate) fn point_in_polygon(p: Vec2, poly: &[Vec2]) -> bool {
+    if poly.len() < 3 {
+        return false;
+    }
     let mut inside = false;
     let n = poly.len();
     let mut j = n - 1;

@@ -1232,4 +1232,27 @@ mod tests {
         let tip = pack.brushes[0].tip.as_ref().expect("shapeInverted bitmap");
         assert!(tip.alpha[0] < 0.01 && tip.alpha[1] > 0.99);
     }
+
+    #[test]
+    fn procreate_zip_and_plist_corruption_sweep_never_panics() {
+        let shape_png = make_grayscale_png(2, 2, &[255, 0, 128, 64]);
+        let plist = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>name</key><string>Corrupt Test</string>
+<key>paintSize</key><real>0.5</real>
+</dict></plist>"#;
+        let zip = build_stored_zip(&[("Brush.archive", plist), ("Shape.png", &shape_png)]);
+
+        for cut in (0..zip.len()).step_by(7) {
+            let res = import_procreate_bytes("trunc", &zip[..cut]);
+            if cut < 48 {
+                assert!(res.is_err());
+            }
+        }
+        for pos in (0..zip.len()).step_by(5) {
+            let mut m = zip.clone();
+            m[pos] ^= 0x7F;
+            let _ = import_procreate_bytes("corrupt", &m);
+        }
+    }
 }

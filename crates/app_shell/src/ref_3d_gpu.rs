@@ -238,7 +238,7 @@ impl Ref3dGpuPipeline {
     }
 
     /// Re-uploads deformed vertex/index buffers after skeleton posing, blendshapes, parts, AO, or model import.
-    pub fn upload_mesh(&mut self, device: &wgpu::Device, _queue: &wgpu::Queue, mesh: &Mesh3D) {
+    pub fn upload_mesh(&mut self, device: &wgpu::Device, mesh: &Mesh3D) {
         let verts = mesh.posed_vertices();
         let active = mesh.active_indices();
         self.vertex_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -398,7 +398,29 @@ mod tests {
     #[test]
     fn ref_3d_uniform_is_112_bytes_and_renders_headlessly() {
         assert_eq!(std::mem::size_of::<Ref3dUniform>(), 112);
+        assert_eq!(std::mem::offset_of!(Ref3dUniform, mvp), 0);
+        assert_eq!(std::mem::offset_of!(Ref3dUniform, light_dir_opacity), 64);
+        assert_eq!(std::mem::offset_of!(Ref3dUniform, base_color), 80);
+        assert_eq!(std::mem::offset_of!(Ref3dUniform, tex_params), 96);
+        let wgsl = include_str!("../shaders/reference_3d.wgsl");
+        let start = wgsl.find("struct RefUniform").unwrap();
+        let body_start = wgsl[start..].find('{').unwrap() + start + 1;
+        let body_end = wgsl[body_start..].find('}').unwrap() + body_start;
+        let fields: Vec<String> = wgsl[body_start..body_end]
+            .lines()
+            .filter_map(|line| {
+                let code = line.split("//").next().unwrap_or("").trim();
+                Some(code.split_once(':')?.0.trim().to_string())
+            })
+            .collect();
+        assert_eq!(
+            fields,
+            ["mvp", "light_dir_opacity", "base_color", "tex_params"]
+        );
+
         let Some((_guard, device, queue)) = crate::paint_gpu::tests::create_headless_gpu() else {
+            eprintln!("[WARN] No headless GPU adapter for ref_3d test");
+            assert!(std::env::var_os("SLOPPAINT_REQUIRE_GPU").is_none());
             return;
         };
         let mesh = builtin_mannequin();
@@ -442,5 +464,193 @@ mod tests {
             true,
         );
         queue.submit(Some(enc.finish()));
+    }
+
+    #[test]
+    fn cpu_and_gpu_3d_render_match_painted_mannequin_within_tolerance() {
+        let Some((_guard, device, queue)) = crate::paint_gpu::tests::create_headless_gpu() else {
+            eprintln!("[WARN] No headless GPU adapter for 3D CPU/GPU parity test");
+            assert!(std::env::var_os("SLOPPAINT_REQUIRE_GPU").is_none());
+            return;
+        };
+        let mesh = builtin_mannequin();
+        let mut cam = Camera3D {
+            enabled: true,
+            opacity: 1.0,
+            ..Camera3D::default()
+        };
+        cam.yaw_deg = 25.0;
+
+        // Paint a colorful gradient across the 64x64 UV texture in both sRGB (CPU) and Linear (GPU).
+        let (tw, th) = (64u32, 64u32);
+        let mut srgb_tex = Vec::with_capacity((tw * th * 4) as usize);
+        let mut linear_tex = Vec::with_capacity((tw * th) as usize);
+        for y in 0..th {
+            for x in 0..tw {
+                let r = ((x * 4).min(255)) as u8;
+                let g = ((y * 4).min(255)) as u8;
+                let b = 210u8;
+                let a = 220u8;
+                srgb_tex.extend_from_slice(&[r, g, b, a]);
+                linear_tex.push([
+                    paint_pigment::srgb_to_linear(f32::from(r) / 255.0),
+                    paint_pigment::srgb_to_linear(f32::from(g) / 255.0),
+                    paint_pigment::srgb_to_linear(f32::from(b) / 255.0),
+                    f32::from(a) / 255.0,
+                ]);
+            }
+        }
+
+        let (rw, rh) = (128u32, 128u32);
+        let cpu_rgba = rulers_3d::render_mesh_to_rgba(&mesh, &cam, &srgb_tex, tw, th, rw, rh);
+
+        // GPU pass uses non-sRGB Rgba8Unorm with `is_srgb_surface = false` so shader runs
+        // `linear_to_srgb_channel` directly and readback matches CPU sRGB bytes without conversion.
+        let mut pipe =
+            Ref3dGpuPipeline::new(&device, wgpu::TextureFormat::Rgba8Unorm, rw, rh, &mesh);
+        pipe.ensure_paint_texture(&device, &queue, tw, th);
+        queue.write_texture(
+            pipe.paint_texture().as_image_copy(),
+            bytemuck::cast_slice(&linear_tex),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(tw * 16),
+                rows_per_image: Some(th),
+            },
+            wgpu::Extent3d {
+                width: tw,
+                height: th,
+                depth_or_array_layers: 1,
+            },
+        );
+        let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ref_3d_parity_target"),
+            size: wgpu::Extent3d {
+                width: rw,
+                height: rh,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        // Seed background identically to `render_mesh_to_rgba`'s [14, 18, 32, 255] clear.
+        let bg_clear = [14u8, 18, 32, 255].repeat((rw * rh) as usize);
+        queue.write_texture(
+            color_tex.as_image_copy(),
+            &bg_clear,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(rw * 4),
+                rows_per_image: Some(rh),
+            },
+            wgpu::Extent3d {
+                width: rw,
+                height: rh,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        pipe.render(
+            &device,
+            &queue,
+            &mut enc,
+            &view,
+            rw,
+            rh,
+            &cam,
+            mesh.material_color,
+            true,
+            false,
+        );
+
+        let padded_bpr = ((rw * 4).div_ceil(256)) * 256;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ref_3d_parity_readback"),
+            size: u64::from(padded_bpr) * u64::from(rh),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        enc.copy_texture_to_buffer(
+            color_tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(rh),
+                },
+            },
+            wgpu::Extent3d {
+                width: rw,
+                height: rh,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(enc.finish()));
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let mapped = slice.get_mapped_range().unwrap();
+
+        let is_bg = |p: &[u8]| p[0] == 14 && p[1] == 18 && p[2] == 32;
+        let mut intersection = 0u64;
+        let mut union_cnt = 0u64;
+        let mut interior_samples = 0u64;
+        let mut total_abs_err = 0u64;
+
+        for y in 1..(rh - 1) {
+            for x in 1..(rw - 1) {
+                let ci = ((y * rw + x) * 4) as usize;
+                let gi = (y * padded_bpr + x * 4) as usize;
+                let cp = &cpu_rgba[ci..ci + 4];
+                let gp = &mapped[gi..gi + 4];
+                let c_fg = !is_bg(cp);
+                let g_fg = !is_bg(gp);
+                if c_fg && g_fg {
+                    intersection += 1;
+                }
+                if c_fg || g_fg {
+                    union_cnt += 1;
+                }
+                // Check interior pixels (where all 4 cardinal neighbors are foreground in both).
+                let n_ok = [(-1i32, 0), (1, 0), (0, -1), (0, 1)]
+                    .iter()
+                    .all(|&(dx, dy)| {
+                        let nx = (x as i32 + dx) as u32;
+                        let ny = (y as i32 + dy) as u32;
+                        let nci = ((ny * rw + nx) * 4) as usize;
+                        let ngi = (ny * padded_bpr + nx * 4) as usize;
+                        !is_bg(&cpu_rgba[nci..nci + 4]) && !is_bg(&mapped[ngi..ngi + 4])
+                    });
+                if c_fg && g_fg && n_ok {
+                    interior_samples += 1;
+                    for ch in 0..3 {
+                        total_abs_err += u64::from(cp[ch].abs_diff(gp[ch]));
+                    }
+                }
+            }
+        }
+        let iou = intersection as f64 / union_cnt.max(1) as f64;
+        assert!(iou > 0.90, "silhouette IoU too low: {iou:.3}");
+        assert!(
+            interior_samples > 100,
+            "too few interior samples: {interior_samples}"
+        );
+        let mean_err = total_abs_err as f64 / (interior_samples * 3) as f64;
+        assert!(
+            mean_err < 3.0,
+            "CPU vs GPU 3D shading diverged: mean RGB diff = {mean_err:.2} / 255"
+        );
     }
 }

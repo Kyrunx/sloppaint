@@ -2042,6 +2042,18 @@ fn adjustment_to_params(corr: &ValueCorrection, opacity: f32) -> Option<Composit
             adj_p0: [0.0; 4],
             adj_p1: [0.0; 4],
         }),
+        ValueCorrection::HueSaturation {
+            hue_deg,
+            saturation,
+            lightness,
+        } => Some(CompositeParams {
+            blend_mode: 0,
+            opacity: op,
+            flags: 4,
+            adj_kind: 3,
+            adj_p0: [*hue_deg, *saturation, *lightness, 0.0],
+            adj_p1: [0.0; 4],
+        }),
         _ => None,
     }
 }
@@ -2178,12 +2190,141 @@ pub(crate) mod tests {
         Some((guard, device, queue))
     }
 
+    fn parse_wgsl_struct_fields(wgsl: &str, struct_name: &str) -> Vec<String> {
+        let header = format!("struct {struct_name}");
+        let start = wgsl
+            .find(&header)
+            .expect("expected WGSL struct declaration");
+        let body_start = wgsl[start..].find('{').expect("struct opening brace") + start + 1;
+        let body_end = wgsl[body_start..].find('}').expect("struct closing brace") + body_start;
+        wgsl[body_start..body_end]
+            .lines()
+            .filter_map(|line| {
+                let code = line.split("//").next().unwrap_or("").trim();
+                let (name, _ty) = code.split_once(':')?;
+                Some(name.trim().to_string())
+            })
+            .collect()
+    }
+
     #[test]
     fn gpu_uniform_layouts_match_wgsl() {
         assert_eq!(std::mem::size_of::<DabBatchParams>(), 48);
+        assert_eq!(std::mem::offset_of!(DabBatchParams, tile_origin_x), 0);
+        assert_eq!(std::mem::offset_of!(DabBatchParams, tile_origin_y), 4);
+        assert_eq!(std::mem::offset_of!(DabBatchParams, dab_count), 8);
+        assert_eq!(std::mem::offset_of!(DabBatchParams, flags), 12);
+        assert_eq!(std::mem::offset_of!(DabBatchParams, tip_width), 16);
+        assert_eq!(std::mem::offset_of!(DabBatchParams, tip_height), 20);
+        assert_eq!(std::mem::offset_of!(DabBatchParams, grain_width), 24);
+        assert_eq!(std::mem::offset_of!(DabBatchParams, grain_height), 28);
+        assert_eq!(std::mem::offset_of!(DabBatchParams, grain_scale), 32);
+        assert_eq!(std::mem::offset_of!(DabBatchParams, grain_depth), 36);
+        assert_eq!(std::mem::offset_of!(DabBatchParams, grain_contrast), 40);
+        assert_eq!(std::mem::offset_of!(DabBatchParams, wet_edges), 44);
+        assert_eq!(
+            parse_wgsl_struct_fields(PAINT_DAB_SHADER, "DabBatchParams"),
+            [
+                "tile_origin_x",
+                "tile_origin_y",
+                "dab_count",
+                "flags",
+                "tip_width",
+                "tip_height",
+                "grain_width",
+                "grain_height",
+                "grain_scale",
+                "grain_depth",
+                "grain_contrast",
+                "wet_edges",
+            ]
+        );
+
         assert_eq!(std::mem::size_of::<CompositeParams>(), 48);
+        assert_eq!(std::mem::offset_of!(CompositeParams, blend_mode), 0);
+        assert_eq!(std::mem::offset_of!(CompositeParams, opacity), 4);
+        assert_eq!(std::mem::offset_of!(CompositeParams, flags), 8);
+        assert_eq!(std::mem::offset_of!(CompositeParams, adj_kind), 12);
+        assert_eq!(std::mem::offset_of!(CompositeParams, adj_p0), 16);
+        assert_eq!(std::mem::offset_of!(CompositeParams, adj_p1), 32);
+        assert_eq!(
+            parse_wgsl_struct_fields(LAYER_COMPOSITE_SHADER, "CompositeParams"),
+            [
+                "blend_mode",
+                "opacity",
+                "flags",
+                "adj_kind",
+                "adj_p0",
+                "adj_p1"
+            ]
+        );
+
         assert_eq!(std::mem::size_of::<CanvasUniforms>(), 96);
+        assert_eq!(std::mem::offset_of!(CanvasUniforms, viewport_size), 0);
+        assert_eq!(std::mem::offset_of!(CanvasUniforms, camera_pan), 8);
+        assert_eq!(std::mem::offset_of!(CanvasUniforms, camera_zoom), 16);
+        assert_eq!(std::mem::offset_of!(CanvasUniforms, tile_size), 20);
+        assert_eq!(std::mem::offset_of!(CanvasUniforms, document_width), 24);
+        assert_eq!(std::mem::offset_of!(CanvasUniforms, document_height), 28);
+        assert_eq!(std::mem::offset_of!(CanvasUniforms, impasto_strength), 32);
+        assert_eq!(std::mem::offset_of!(CanvasUniforms, is_srgb_surface), 36);
+        assert_eq!(std::mem::offset_of!(CanvasUniforms, camera_cos_rot), 40);
+        assert_eq!(std::mem::offset_of!(CanvasUniforms, camera_sin_rot), 44);
+        assert_eq!(std::mem::offset_of!(CanvasUniforms, bg_mode), 48);
+        assert_eq!(std::mem::offset_of!(CanvasUniforms, bg_tile_scale), 52);
+        assert_eq!(std::mem::offset_of!(CanvasUniforms, bg_paper_tooth), 56);
+        assert_eq!(std::mem::offset_of!(CanvasUniforms, _bg_pad0), 60);
+        assert_eq!(std::mem::offset_of!(CanvasUniforms, bg_tint), 64);
+        assert_eq!(std::mem::offset_of!(CanvasUniforms, bg_tex_size), 80);
+        assert_eq!(std::mem::offset_of!(CanvasUniforms, _bg_pad1), 88);
+        assert_eq!(
+            parse_wgsl_struct_fields(CANVAS_COMPOSE_SHADER, "CanvasUniforms"),
+            [
+                "viewport_size",
+                "camera_pan",
+                "camera_zoom",
+                "tile_size",
+                "document_width",
+                "document_height",
+                "impasto_strength",
+                "is_srgb_surface",
+                "camera_cos_rot",
+                "camera_sin_rot",
+                "bg_mode",
+                "bg_tile_scale",
+                "bg_paper_tooth",
+                "_bg_pad0",
+                "bg_tint",
+                "bg_tex_size",
+                "_bg_pad1",
+            ]
+        );
+
         assert_eq!(std::mem::size_of::<TilePush>(), 16);
+        assert_eq!(std::mem::offset_of!(TilePush, tile_origin_x), 0);
+        assert_eq!(std::mem::offset_of!(TilePush, tile_origin_y), 4);
+        assert_eq!(std::mem::offset_of!(TilePush, _pad0), 8);
+        assert_eq!(std::mem::offset_of!(TilePush, _pad1), 12);
+        assert_eq!(
+            parse_wgsl_struct_fields(CANVAS_COMPOSE_SHADER, "TilePush"),
+            ["tile_origin_x", "tile_origin_y", "_pad0", "_pad1"]
+        );
+
+        assert_eq!(std::mem::size_of::<BrushDabGpu>(), 48);
+        assert_eq!(std::mem::offset_of!(BrushDabGpu, pos), 0);
+        assert_eq!(std::mem::offset_of!(BrushDabGpu, radius), 8);
+        assert_eq!(std::mem::offset_of!(BrushDabGpu, hardness), 12);
+        assert_eq!(std::mem::offset_of!(BrushDabGpu, color), 16);
+        assert_eq!(std::mem::offset_of!(BrushDabGpu, flow), 32);
+        assert_eq!(std::mem::offset_of!(BrushDabGpu, wetness), 36);
+        assert_eq!(std::mem::offset_of!(BrushDabGpu, impasto), 40);
+        assert_eq!(std::mem::offset_of!(BrushDabGpu, pickup_mix), 44);
+
+        assert_eq!(std::mem::size_of::<SurfaceMedium>(), 16);
+        assert_eq!(std::mem::offset_of!(SurfaceMedium, wetness), 0);
+        assert_eq!(std::mem::offset_of!(SurfaceMedium, impasto), 4);
+        assert_eq!(std::mem::offset_of!(SurfaceMedium, pigment_load), 8);
+        assert_eq!(std::mem::offset_of!(SurfaceMedium, _pad), 12);
     }
 
     #[test]
@@ -3264,6 +3405,13 @@ pub(crate) mod tests {
     #[test]
     fn all_five_wgsl_shaders_validate_cleanly() {
         let Some((_gpu_guard, device, _queue)) = create_headless_gpu() else {
+            eprintln!(
+                "[WARN] No headless GPU adapter found; skipping device shader validation (set SLOPPAINT_REQUIRE_GPU=1 to require GPU)."
+            );
+            assert!(
+                std::env::var_os("SLOPPAINT_REQUIRE_GPU").is_none(),
+                "SLOPPAINT_REQUIRE_GPU set but no GPU adapter is available"
+            );
             return;
         };
         let shaders = [
@@ -3546,5 +3694,156 @@ pub(crate) mod tests {
         assert!(t1.get_pixel(44, 44).unwrap()[1] > 0.7);
         assert!(!t0.is_dirty() && !t1.is_dirty());
         assert!(grid.get_tile(TileCoord { x: 99, y: 99 }).is_none());
+    }
+
+    #[test]
+    fn cpu_and_gpu_2d_compositor_match_across_19_blends_adjustments_and_clipping() {
+        let Some((_gpu_guard, device, queue)) = create_headless_gpu() else {
+            eprintln!("[WARN] No headless GPU adapter for 2D compositor parity test");
+            assert!(std::env::var_os("SLOPPAINT_REQUIRE_GPU").is_none());
+            return;
+        };
+        let mut pipe = PaintGpuPipeline::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            256,
+            256,
+            256,
+            256,
+        );
+        let mut doc = Document::new(256, 256).unwrap();
+        let base_id = doc.active_layer;
+
+        let modes = [
+            BlendMode::Normal,
+            BlendMode::Multiply,
+            BlendMode::Screen,
+            BlendMode::Overlay,
+            BlendMode::Darken,
+            BlendMode::Lighten,
+            BlendMode::ColorDodge,
+            BlendMode::ColorBurn,
+            BlendMode::LinearDodge,
+            BlendMode::LinearBurn,
+            BlendMode::SoftLight,
+            BlendMode::HardLight,
+            BlendMode::LinearLight,
+            BlendMode::Difference,
+            BlendMode::Exclusion,
+            BlendMode::Hue,
+            BlendMode::Saturation,
+            BlendMode::Color,
+            BlendMode::Luminosity,
+        ];
+        if let Some(base) = doc.find_layer_mut(base_id)
+            && let LayerKind::Raster(grid) = &mut base.kind
+        {
+            for col in 0..modes.len() {
+                grid.set_pixel((col * 2) as i32, 8, [0.64, 0.36, 0.24, 0.90]);
+            }
+            // Column 40: clipping mask over opaque base; Column 42: left transparent to verify clip mask hide.
+            grid.set_pixel(40, 8, [0.72, 0.44, 0.20, 0.85]);
+            // Columns 44..=48: tested with global Adjustments stacked at end (we isolate in row 20 below).
+        }
+
+        // Stack all 19 blend modes independently on columns `col * 2`, row `8`.
+        for (idx, mode) in modes.iter().enumerate() {
+            let lid = doc.add_raster_layer(format!("Blend_{idx}"));
+            if let Some(layer) = doc.find_layer_mut(lid) {
+                layer.blend_mode = *mode;
+                layer.opacity = 0.78;
+                if let LayerKind::Raster(grid) = &mut layer.kind {
+                    grid.set_pixel((idx * 2) as i32, 8, [0.22, 0.74, 0.48, 0.82]);
+                }
+            }
+        }
+
+        // Add base + clipped child for columns 40 (inside base alpha) and 42 (outside base alpha).
+        let clip_base = doc.add_raster_layer("ClipBase");
+        if let Some(layer) = doc.find_layer_mut(clip_base)
+            && let LayerKind::Raster(grid) = &mut layer.kind
+        {
+            grid.set_pixel(40, 16, [0.60, 0.30, 0.80, 0.70]);
+        }
+        let clip_child = doc.add_raster_layer("ClipChild");
+        if let Some(layer) = doc.find_layer_mut(clip_child) {
+            layer.clipping_mask = true;
+            layer.blend_mode = BlendMode::HardLight;
+            layer.opacity = 0.65;
+            if let LayerKind::Raster(grid) = &mut layer.kind {
+                grid.set_pixel(40, 16, [0.90, 0.25, 0.15, 0.95]);
+                grid.set_pixel(42, 16, [0.90, 0.25, 0.15, 0.95]);
+            }
+        }
+
+        // Add row 24 pixels before stacking BrightnessContrast, Levels, and HueSaturation adjustments.
+        let adj_base = doc.add_raster_layer("AdjBase");
+        if let Some(layer) = doc.find_layer_mut(adj_base)
+            && let LayerKind::Raster(grid) = &mut layer.kind
+        {
+            grid.set_pixel(44, 24, [0.45, 0.55, 0.65, 0.92]);
+        }
+        for (name, corr, op) in [
+            (
+                "BC",
+                layer_psd::ValueCorrection::BrightnessContrast {
+                    brightness: 0.12,
+                    contrast: 0.25,
+                },
+                0.75,
+            ),
+            (
+                "Lvl",
+                layer_psd::ValueCorrection::Levels {
+                    in_black: 0.08,
+                    gamma: 1.4,
+                    in_white: 0.92,
+                    out_black: 0.0,
+                    out_white: 1.0,
+                },
+                0.85,
+            ),
+            (
+                "HSL",
+                layer_psd::ValueCorrection::HueSaturation {
+                    hue_deg: 45.0,
+                    saturation: 0.25,
+                    lightness: 0.05,
+                },
+                0.6,
+            ),
+        ] {
+            let aid = doc.add_adjustment_layer(name, corr);
+            if let Some(layer) = doc.find_layer_mut(aid) {
+                layer.opacity = op;
+            }
+        }
+
+        let cpu = doc.flatten_rgba();
+        let coord = TileCoord { x: 0, y: 0 };
+        pipe.recomposite_document(&device, &queue, &mut doc, Some(&[coord]));
+
+        let mut check_points: Vec<(u32, u32, String)> = modes
+            .iter()
+            .enumerate()
+            .map(|(i, m)| ((i * 2) as u32, 8, format!("blend={m:?}")))
+            .collect();
+        check_points.push((40, 16, "clip_inside".to_string()));
+        check_points.push((42, 16, "clip_outside".to_string()));
+        check_points.push((44, 24, "adjustments".to_string()));
+
+        for (x, y, label) in check_points {
+            let gpu_px = pipe
+                .readback_composed_tile_pixel(&device, &queue, coord, x, y)
+                .unwrap_or([0.0; 4]);
+            let cpu_px = cpu[(y * 256 + x) as usize];
+            for ch in 0..4 {
+                assert!(
+                    (gpu_px[ch] - cpu_px[ch]).abs() < 2e-3,
+                    "2D CPU/GPU mismatch ({label}) at ({x},{y}) ch {ch}: cpu={cpu_px:?}, gpu={gpu_px:?}"
+                );
+            }
+        }
     }
 }

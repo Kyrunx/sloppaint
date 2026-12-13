@@ -7,7 +7,7 @@ pub mod document;
 pub mod psd;
 
 pub use adjustments::{ValueCorrection, apply_correction, apply_correction_to_grid};
-pub use blend::{BlendMode, blend_pixel};
+pub use blend::{BlendMode, blend_clipped_pixel, blend_pixel};
 pub use document::{
     Document, Layer, LayerError, LayerId, LayerKind, LayerMetaSnapshot, LayerOutlineKind,
     LayerOutlineNode, mark_layer_subtree_dirty,

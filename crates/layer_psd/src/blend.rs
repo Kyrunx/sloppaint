@@ -133,6 +133,40 @@ pub fn blend_pixel(backdrop: [f32; 4], src: [f32; 4], mode: BlendMode, opacity: 
     ]
 }
 
+/// Composites straight-alpha linear `src` atop `backdrop` using `mode` and layer
+/// `opacity` in `[0.0, 1.0]`, preserving `backdrop`'s alpha channel (clipping-mask
+/// Source-Atop semantics matching GPU `preserve_alpha`).
+#[must_use]
+pub fn blend_clipped_pixel(
+    backdrop: [f32; 4],
+    src: [f32; 4],
+    mode: BlendMode,
+    opacity: f32,
+) -> [f32; 4] {
+    let ba = backdrop[3].clamp(0.0, 1.0);
+    let sa = (src[3] * opacity).clamp(0.0, 1.0);
+    if ba <= 0.0 || sa <= 0.0 {
+        return backdrop;
+    }
+    let b_rgb = [
+        backdrop[0].clamp(0.0, 1.0),
+        backdrop[1].clamp(0.0, 1.0),
+        backdrop[2].clamp(0.0, 1.0),
+    ];
+    let s_rgb = [
+        src[0].clamp(0.0, 1.0),
+        src[1].clamp(0.0, 1.0),
+        src[2].clamp(0.0, 1.0),
+    ];
+    let blended = apply_blend_rgb(b_rgb, s_rgb, mode);
+    [
+        (b_rgb[0] + (blended[0] - b_rgb[0]) * sa).clamp(0.0, 1.0),
+        (b_rgb[1] + (blended[1] - b_rgb[1]) * sa).clamp(0.0, 1.0),
+        (b_rgb[2] + (blended[2] - b_rgb[2]) * sa).clamp(0.0, 1.0),
+        ba,
+    ]
+}
+
 fn apply_blend_rgb(b: [f32; 3], s: [f32; 3], mode: BlendMode) -> [f32; 3] {
     match mode {
         BlendMode::Normal => s,
@@ -302,5 +336,82 @@ mod tests {
         // Output should have luminance close to fg while remaining reddish.
         assert!(out[0] > out[1] && out[0] > out[2]);
         assert!((lum([out[0], out[1], out[2]]) - lum([fg[0], fg[1], fg[2]])).abs() < 0.05);
+    }
+
+    #[test]
+    fn blend_modes_12_to_19_and_dodge_burn_soft_light_branches() {
+        let bg = [0.6, 0.3, 0.2, 1.0];
+        let fg = [0.2, 0.7, 0.5, 1.0];
+
+        let ll = blend_pixel(bg, fg, BlendMode::LinearLight, 1.0);
+        assert!((ll[0] - 0.0).abs() < 1e-5);
+        assert!((ll[1] - 0.7).abs() < 1e-5);
+        assert!((ll[2] - 0.2).abs() < 1e-5);
+
+        let diff = blend_pixel(bg, fg, BlendMode::Difference, 1.0);
+        assert!((diff[0] - 0.4).abs() < 1e-5);
+        assert!((diff[1] - 0.4).abs() < 1e-5);
+
+        let excl = blend_pixel(bg, fg, BlendMode::Exclusion, 1.0);
+        assert!((excl[0] - (0.6 + 0.2 - 0.24)).abs() < 1e-5);
+
+        // Hue preserves fg hue while taking bg saturation/luminance.
+        let hue_out = blend_pixel(
+            [0.8, 0.2, 0.2, 1.0],
+            [0.1, 0.2, 0.9, 1.0],
+            BlendMode::Hue,
+            1.0,
+        );
+        assert!(hue_out[2] >= hue_out[0] && hue_out[2] >= hue_out[1]);
+
+        // Saturation increases gray backdrop toward source saturation while matching bg lum.
+        let sat_out = blend_pixel(
+            [0.5, 0.45, 0.45, 1.0],
+            [0.9, 0.1, 0.1, 1.0],
+            BlendMode::Saturation,
+            1.0,
+        );
+        assert!(sat_out[0] > sat_out[1]);
+
+        // Color keeps bg luminance + fg chrominance.
+        let col_out = blend_pixel(
+            [0.2, 0.2, 0.2, 1.0],
+            [0.2, 0.8, 0.2, 1.0],
+            BlendMode::Color,
+            1.0,
+        );
+        assert!((lum([col_out[0], col_out[1], col_out[2]]) - 0.2).abs() < 0.05);
+
+        // SoftLight b <= 0.25 vs > 0.25 and Dodge/Burn clamps.
+        let sl_dark = blend_pixel(
+            [0.1, 0.1, 0.1, 1.0],
+            [0.9, 0.9, 0.9, 1.0],
+            BlendMode::SoftLight,
+            1.0,
+        );
+        let sl_bright = blend_pixel(
+            [0.8, 0.8, 0.8, 1.0],
+            [0.9, 0.9, 0.9, 1.0],
+            BlendMode::SoftLight,
+            1.0,
+        );
+        assert!(sl_dark[0] > 0.1 && sl_dark[0] < sl_bright[0]);
+
+        let dodge = blend_pixel(
+            [0.9, 0.0, 0.5, 1.0],
+            [1.0, 1.0, 0.5, 1.0],
+            BlendMode::ColorDodge,
+            1.0,
+        );
+        assert_eq!(dodge[0], 1.0);
+        assert_eq!(dodge[1], 0.0);
+        let burn = blend_pixel(
+            [1.0, 0.1, 0.5, 1.0],
+            [0.0, 0.0, 0.5, 1.0],
+            BlendMode::ColorBurn,
+            1.0,
+        );
+        assert_eq!(burn[0], 1.0);
+        assert_eq!(burn[1], 0.0);
     }
 }

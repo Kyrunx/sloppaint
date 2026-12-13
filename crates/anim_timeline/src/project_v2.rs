@@ -835,7 +835,8 @@ fn decode_background_v2(
                 tile_scale,
                 tint,
                 paper_tooth,
-            })
+            }
+            .sanitized())
         }
         _ => Err(AnimError::CorruptData {
             section: ".slop v2 background",

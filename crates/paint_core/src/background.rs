@@ -77,6 +77,29 @@ impl CanvasBackground {
         }
     }
 
+    /// Returns `self` with `tile_scale` (`>= 1.0`) and `paper_tooth` (`0.0..=1.0`) clamped.
+    #[must_use]
+    pub fn sanitized(mut self) -> Self {
+        if let Self::TiledTexture {
+            tile_scale,
+            paper_tooth,
+            ..
+        } = &mut self
+        {
+            *tile_scale = if tile_scale.is_finite() {
+                tile_scale.max(1.0)
+            } else {
+                1.0
+            };
+            *paper_tooth = if paper_tooth.is_finite() {
+                paper_tooth.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+        }
+        self
+    }
+
     /// Borrow the tiled texture as `(srgb_rgba, width, height)`, if present.
     #[must_use]
     pub fn texture(&self) -> Option<(&[u8], u32, u32)> {
@@ -146,11 +169,24 @@ mod tests {
             rgba: vec![0; 4],
             width: 1,
             height: 1,
-            tile_scale: 64.0,
+            tile_scale: 0.2,
             tint: [1.0; 4],
             paper_tooth: 5.0,
-        };
+        }
+        .sanitized();
         assert!((tiled.paper_tooth() - 1.0).abs() < 1e-6);
+        assert!((tiled.tile_scale() - 1.0).abs() < 1e-6);
+        let nan_bg = CanvasBackground::TiledTexture {
+            rgba: vec![0; 4],
+            width: 1,
+            height: 1,
+            tile_scale: f32::NAN,
+            tint: [1.0; 4],
+            paper_tooth: f32::INFINITY,
+        }
+        .sanitized();
+        assert_eq!(nan_bg.paper_tooth(), 0.0);
+        assert_eq!(nan_bg.tile_scale(), 1.0);
     }
 
     #[test]

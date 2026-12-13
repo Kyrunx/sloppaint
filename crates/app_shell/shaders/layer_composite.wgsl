@@ -133,6 +133,58 @@ fn blend_rgb(b: vec3<f32>, s: vec3<f32>, mode: u32) -> vec3<f32> {
     }
 }
 
+fn adj_hue_to_rgb(p: f32, q: f32, t_in: f32) -> f32 {
+    let t = t_in - floor(t_in);
+    if t < (1.0 / 6.0) {
+        return p + (q - p) * 6.0 * t;
+    }
+    if t < 0.5 {
+        return q;
+    }
+    if t < (2.0 / 3.0) {
+        return p + (q - p) * ((2.0 / 3.0) - t) * 6.0;
+    }
+    return p;
+}
+
+fn adj_hue_saturation(rgb: vec3<f32>, p0: vec4<f32>) -> vec3<f32> {
+    let r = rgb.x;
+    let g = rgb.y;
+    let b = rgb.z;
+    let max_c = max(r, max(g, b));
+    let min_c = min(r, min(g, b));
+    var l = (max_c + min_c) * 0.5;
+    var h = 0.0;
+    var s = 0.0;
+    let d = max_c - min_c;
+    if abs(d) >= 1e-6 {
+        s = select(d / (max_c + min_c), d / (2.0 - max_c - min_c), l > 0.5);
+        if abs(max_c - r) < 1e-6 {
+            h = ((g - b) / d + select(0.0, 6.0, g < b)) / 6.0;
+        } else if abs(max_c - g) < 1e-6 {
+            h = ((b - r) / d + 2.0) / 6.0;
+        } else {
+            h = ((r - g) / d + 4.0) / 6.0;
+        }
+    }
+    let h_raw = h + p0.x / 360.0;
+    h = h_raw - floor(h_raw);
+    let sat_delta = clamp(p0.y, -1.0, 1.0);
+    s = clamp(select(s * (1.0 + sat_delta), s + (1.0 - s) * sat_delta, sat_delta >= 0.0), 0.0, 1.0);
+    let light_delta = clamp(p0.z, -1.0, 1.0);
+    l = clamp(select(l * (1.0 + light_delta), l + (1.0 - l) * light_delta, light_delta >= 0.0), 0.0, 1.0);
+    if s <= 1e-6 {
+        return vec3<f32>(l, l, l);
+    }
+    let q = select(l + s - l * s, l * (1.0 + s), l < 0.5);
+    let p = 2.0 * l - q;
+    return vec3<f32>(
+        adj_hue_to_rgb(p, q, h + (1.0 / 3.0)),
+        adj_hue_to_rgb(p, q, h),
+        adj_hue_to_rgb(p, q, h - (1.0 / 3.0)),
+    );
+}
+
 fn apply_adjustment_rgb(rgb: vec3<f32>, kind: u32, p0: vec4<f32>, p1: vec4<f32>) -> vec3<f32> {
     switch kind {
         // 0: BrightnessContrast (p0.x = brightness, p0.y = contrast)
@@ -157,6 +209,10 @@ fn apply_adjustment_rgb(rgb: vec3<f32>, kind: u32, p0: vec4<f32>, p1: vec4<f32>)
         case 2u: {
             let v = clamp(0.2126 * rgb.x + 0.7152 * rgb.y + 0.0722 * rgb.z, 0.0, 1.0);
             return vec3<f32>(v, v, v);
+        }
+        // 3: HueSaturation (p0 = [hue_deg, saturation, lightness, 0])
+        case 3u: {
+            return adj_hue_saturation(rgb, p0);
         }
         default: { return rgb; }
     }

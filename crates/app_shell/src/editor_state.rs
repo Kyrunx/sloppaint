@@ -2559,14 +2559,14 @@ impl EditorState {
             self.studio.selected_joint_idx = 0;
             self.studio.camera_3d.enabled = true;
             if let Some(ref_3d) = ctx.ref_3d_gpu.as_deref_mut() {
-                ref_3d.upload_mesh(ctx.device, ctx.queue, &self.mesh_3d);
+                ref_3d.upload_mesh(ctx.device, &self.mesh_3d);
             }
             self.set_status("Reset 3D Artist Mannequin".to_string());
         }
         if actions.reset_pose_3d {
             self.mesh_3d.skeleton.reset_pose();
             if let Some(ref_3d) = ctx.ref_3d_gpu.as_deref_mut() {
-                ref_3d.upload_mesh(ctx.device, ctx.queue, &self.mesh_3d);
+                ref_3d.upload_mesh(ctx.device, &self.mesh_3d);
             }
         }
         if actions.apply_action_ik_3d {
@@ -2586,21 +2586,21 @@ impl EditorState {
                     Vec3::new(0.0, 0.4, 1.0),
                 );
                 if let Some(ref_3d) = ctx.ref_3d_gpu.as_deref_mut() {
-                    ref_3d.upload_mesh(ctx.device, ctx.queue, &self.mesh_3d);
+                    ref_3d.upload_mesh(ctx.device, &self.mesh_3d);
                 }
                 self.studio.camera_3d.enabled = true;
             }
         } else if (actions.pose_3d_dirty || actions.mesh_3d_dirty)
             && let Some(ref_3d) = ctx.ref_3d_gpu.as_deref_mut()
         {
-            ref_3d.upload_mesh(ctx.device, ctx.queue, &self.mesh_3d);
+            ref_3d.upload_mesh(ctx.device, &self.mesh_3d);
         }
         if actions.compute_auto_ao {
             let t0 = Instant::now();
             self.mesh_3d
                 .compute_ambient_occlusion(self.studio.ao_quality_samples);
             if let Some(ref_3d) = ctx.ref_3d_gpu.as_deref_mut() {
-                ref_3d.upload_mesh(ctx.device, ctx.queue, &self.mesh_3d);
+                ref_3d.upload_mesh(ctx.device, &self.mesh_3d);
             }
             let ms = t0.elapsed().as_millis();
             self.set_status(format!(
@@ -2613,7 +2613,7 @@ impl EditorState {
         if actions.clear_auto_ao {
             self.mesh_3d.clear_ambient_occlusion();
             if let Some(ref_3d) = ctx.ref_3d_gpu.as_deref_mut() {
-                ref_3d.upload_mesh(ctx.device, ctx.queue, &self.mesh_3d);
+                ref_3d.upload_mesh(ctx.device, &self.mesh_3d);
             }
             self.set_status("Cleared baked Auto AO".to_string());
         }
@@ -3743,7 +3743,8 @@ impl EditorState {
                 tile_scale,
                 tint,
                 paper_tooth,
-            },
+            }
+            .sanitized(),
             _ => CanvasBackground::TransparentCheckerboard,
         };
         self.apply_canvas_background(ctx);
@@ -3808,7 +3809,8 @@ impl EditorState {
                     tile_scale,
                     tint,
                     paper_tooth,
-                };
+                }
+                .sanitized();
                 self.apply_canvas_background(ctx);
                 self.set_status(format!(
                     "Canvas background texture {}x{} loaded from {}",
@@ -4242,7 +4244,7 @@ impl EditorState {
                 self.studio.camera_3d.enabled = true;
                 self.studio.camera_3d.target = [0.0, 0.5, 0.0];
                 if let Some(ref_3d) = ctx.ref_3d_gpu.as_deref_mut() {
-                    ref_3d.upload_mesh(ctx.device, ctx.queue, &self.mesh_3d);
+                    ref_3d.upload_mesh(ctx.device, &self.mesh_3d);
                 }
             }
             Err(err) => {
@@ -4300,7 +4302,7 @@ impl EditorState {
         self.studio.camera_3d.frame_mesh(&self.mesh_3d);
 
         if let Some(ref_3d) = ctx.ref_3d_gpu.as_deref_mut() {
-            ref_3d.upload_mesh(ctx.device, ctx.queue, &self.mesh_3d);
+            ref_3d.upload_mesh(ctx.device, &self.mesh_3d);
             ref_3d.ensure_paint_texture(ctx.device, ctx.queue, sz, sz);
             ref_3d.clear_paint_texture(ctx.queue);
         }
@@ -4388,7 +4390,7 @@ impl EditorState {
                 self.studio.view.show_rulers_3d_window = false;
 
                 if let Some(ref_3d) = ctx.ref_3d_gpu.as_deref_mut() {
-                    ref_3d.upload_mesh(ctx.device, ctx.queue, &self.mesh_3d);
+                    ref_3d.upload_mesh(ctx.device, &self.mesh_3d);
                 }
                 if let Some(ref_3d) = ctx.ref_3d_gpu.as_deref_mut() {
                     ref_3d.ensure_paint_texture(

@@ -368,4 +368,39 @@ mod tests {
         assert_eq!(decoded[0].0, brush);
         assert_eq!(decoded[0].1.as_deref(), Some("/packs/ink.brush"));
     }
+
+    #[test]
+    fn slopb_corruption_sweep_returns_errors_without_panicking() {
+        let brush = ImportedBrush {
+            name: "Seed".to_string(),
+            uuid: None,
+            params: BrushPresetParams::default(),
+            dynamics: BrushDynamics::for_format(BrushSourceFormat::Procreate),
+            tip: None,
+            texture: None,
+        };
+        let valid = encode_brush_library(&[(brush, None)]).unwrap();
+
+        // Every prefix truncation of a valid SLOPB payload must return Err (never panic).
+        for cut in 0..valid.len() {
+            assert!(
+                decode_brush_library(&valid[..cut]).is_err(),
+                "truncated SLOPB prefix of len {cut} unexpectedly parsed"
+            );
+        }
+
+        // Corrupt magic header, inflated string/bitmap lengths, and deterministic XOR flips.
+        let mut bad_magic = valid.clone();
+        bad_magic[0] ^= 0xFF;
+        assert!(decode_brush_library(&bad_magic).is_err());
+
+        for seed in [11u32, 37, 89, 143] {
+            for pos in (0..valid.len()).step_by(5) {
+                let mut mutated = valid.clone();
+                mutated[pos] ^= (seed as u8).wrapping_mul(pos as u8 | 1);
+                // Must return typed Ok or Err cleanly without panicking/OOM.
+                let _ = decode_brush_library(&mutated);
+            }
+        }
+    }
 }

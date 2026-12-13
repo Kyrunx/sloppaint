@@ -640,4 +640,35 @@ mod tests {
         assert_eq!(grid.get_tile(a).unwrap().version(), va);
         assert_eq!(grid.get_tile(b).unwrap().version(), vb);
     }
+
+    #[test]
+    fn tile_grid_clear_and_dry_all_behave_cleanly() {
+        let mut grid = TileGrid::new();
+        let coord = TileCoord { x: 0, y: 0 };
+        grid.set_pixel(4, 4, [0.9, 0.1, 0.2, 1.0]);
+        grid.get_tile_mut(coord)
+            .unwrap()
+            .set_medium(
+                4,
+                4,
+                wet_paint::SurfaceMedium {
+                    wetness: 0.9,
+                    impasto: 0.6,
+                    pigment_load: 0.5,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(grid.get_medium_at(4, 4).unwrap().wetness > 0.8);
+
+        grid.dry_all();
+        let dried = grid.get_medium_at(4, 4).unwrap();
+        assert_eq!(dried.wetness, 0.0);
+        assert_eq!(dried.impasto, 0.6);
+        assert!(grid.get_tile(coord).unwrap().is_dirty());
+
+        grid.clear();
+        assert!(grid.tiles().is_empty());
+        assert!(grid.get_tile(coord).is_none());
+    }
 }

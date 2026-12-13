@@ -2334,6 +2334,7 @@ dependencies = [
  "flate2",
  "glam",
  "paint_core",
+ "paint_pigment",
  "thiserror 2.0.21",
 ]
 

@@ -269,4 +269,18 @@ mod tests {
         assert!((out[0] - 0.15).abs() < 1e-5);
         assert!((out[1] - 0.85).abs() < 1e-5);
     }
+
+    #[test]
+    fn apply_correction_to_grid_transforms_all_populated_tiles() {
+        let mut grid = TileGrid::new();
+        grid.set_pixel(10, 10, [0.0, 1.0, 0.0, 1.0]);
+        grid.set_pixel(-10, -10, [0.4, 0.6, 0.2, 0.8]);
+        apply_correction_to_grid(&ValueCorrection::GrayscaleValueMap, &mut grid);
+        let (c0, x0, y0) = TileGrid::canvas_to_tile(10, 10);
+        let (c1, x1, y1) = TileGrid::canvas_to_tile(-10, -10);
+        let p0 = grid.get_tile(c0).unwrap().get_pixel(x0, y0).unwrap();
+        let p1 = grid.get_tile(c1).unwrap().get_pixel(x1, y1).unwrap();
+        assert!((p0[0] - 0.7152).abs() < 1e-4 && (p0[1] - p0[2]).abs() < 1e-6);
+        assert!((p1[0] - p1[1]).abs() < 1e-6 && (p1[3] - 0.8).abs() < 1e-6);
+    }
 }

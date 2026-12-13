@@ -200,7 +200,10 @@ impl SelectionMask {
             for px in x0..x1 {
                 let mut hits = 0u32;
                 for &(ox, oy) in offs {
-                    if point_in_poly(Vec2::new(px as f32 + ox, py as f32 + oy), poly) {
+                    if crate::tools::point_in_polygon(
+                        Vec2::new(px as f32 + ox, py as f32 + oy),
+                        poly,
+                    ) {
                         hits += 1;
                     }
                 }
@@ -425,7 +428,7 @@ impl SelectionMask {
         *self = trim_mask(nb, out);
     }
 
-    /// Deletes (clears proportionally) all pixels inside `self` on `grid`.
+    /// Deletes (clears proportionally) all pixels and medium wetness inside `self` on `grid`.
     pub fn delete_selected(&self, grid: &mut TileGrid) -> Vec<TileCoord> {
         let Some([x0, y0, x1, y1]) = self.bounds else {
             return Vec::new();
@@ -433,7 +436,7 @@ impl SelectionMask {
         let mut touched = HashSet::new();
         for py in y0..y1 {
             for px in x0..x1 {
-                let cov = self.coverage_at(px, py);
+                let cov = self.coverage_at(px, py).clamp(0.0, 1.0);
                 if cov <= 0.0 {
                     continue;
                 }
@@ -444,14 +447,21 @@ impl SelectionMask {
                 let Ok(mut val) = tile.get_pixel(lx, ly) else {
                     continue;
                 };
-                if val[3] <= 0.0 {
+                let mut med = tile.get_medium(lx, ly).unwrap_or_default();
+                let has_medium = med.wetness > 0.0 || med.impasto > 0.0 || med.pigment_load > 0.0;
+                if val[3] <= 0.0 && !has_medium {
                     continue;
                 }
-                val[3] = (val[3] * (1.0 - cov)).clamp(0.0, 1.0);
+                let remain = 1.0 - cov;
+                val[3] = (val[3] * remain).clamp(0.0, 1.0);
                 if val[3] <= 1e-5 {
                     val = [0.0; 4];
                 }
                 let _ = tile.set_pixel(lx, ly, val);
+                med.wetness *= remain;
+                med.impasto *= remain;
+                med.pigment_load *= remain;
+                let _ = tile.set_medium(lx, ly, med);
                 touched.insert(coord);
             }
         }
@@ -547,24 +557,6 @@ fn trim_mask(bounds: [i32; 4], data: Vec<f32>) -> SelectionMask {
     }
 }
 
-fn point_in_poly(p: Vec2, poly: &[Vec2]) -> bool {
-    let mut inside = false;
-    let n = poly.len();
-    let mut j = n - 1;
-    for i in 0..n {
-        let a = poly[i];
-        let b = poly[j];
-        if (a.y > p.y) != (b.y > p.y) {
-            let x_int = (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x;
-            if p.x < x_int {
-                inside = !inside;
-            }
-        }
-        j = i;
-    }
-    inside
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -614,5 +606,43 @@ mod tests {
         assert!(!touched.is_empty());
         let (c, lx, ly) = TileGrid::canvas_to_tile(6, 6);
         assert!((grid.get_tile(c).unwrap().get_pixel(lx, ly).unwrap()[1] - 0.8).abs() < 1e-5);
+    }
+
+    #[test]
+    fn delete_selected_erases_alpha_and_decays_medium_wetness() {
+        let mut grid = TileGrid::new();
+        let (coord, lx, ly) = TileGrid::canvas_to_tile(5, 5);
+        grid.set_pixel(5, 5, [0.8, 0.2, 0.2, 1.0]);
+        grid.get_tile_mut(coord)
+            .unwrap()
+            .set_medium(
+                lx,
+                ly,
+                paint_core::wet_paint::SurfaceMedium {
+                    wetness: 0.9,
+                    impasto: 0.6,
+                    pigment_load: 0.8,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        grid.set_pixel(15, 15, [0.1, 0.7, 0.3, 1.0]);
+
+        let mask = SelectionMask::from_rect(Vec2::new(4.0, 4.0), Vec2::new(8.0, 8.0));
+        let touched = mask.delete_selected(&mut grid);
+        assert_eq!(touched, vec![coord]);
+        assert_eq!(
+            grid.get_tile(coord).unwrap().get_pixel(lx, ly).unwrap(),
+            [0.0; 4]
+        );
+        let med = grid.get_medium_at(5, 5).unwrap();
+        assert!(med.wetness < 1e-5);
+        assert!(med.impasto < 1e-5);
+        assert!(med.pigment_load < 1e-5);
+        let (c2, x2, y2) = TileGrid::canvas_to_tile(15, 15);
+        assert_eq!(
+            grid.get_tile(c2).unwrap().get_pixel(x2, y2).unwrap()[3],
+            1.0
+        );
     }
 }

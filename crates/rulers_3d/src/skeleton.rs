@@ -959,25 +959,64 @@ pub fn render_mesh_to_rgba(
 
                 let (mut ar, mut ag, mut ab) = (base[0], base[1], base[2]);
                 if has_tex {
+                    // Match `reference_3d.wgsl::sample_painted_bilinear` + linear lighting contract:
+                    // sample sRGB paint texels bilinearly in linear color before shading, then
+                    // encode lit result to display sRGB bytes below.
                     let u = (uv0[0] * b0 + uv1[0] * b1 + uv2[0] * b2).rem_euclid(1.0);
                     let v = 1.0 - (uv0[1] * b0 + uv1[1] * b1 + uv2[1] * b2).rem_euclid(1.0);
-                    let tx = ((u * tex_w as f32) as usize).min(tex_w as usize - 1);
-                    let ty = ((v * tex_h as f32) as usize).min(tex_h as usize - 1);
-                    let ti = (ty * tex_w as usize + tx) * 4;
-                    let tr = f32::from(tex_rgba8[ti]) / 255.0;
-                    let tg = f32::from(tex_rgba8[ti + 1]) / 255.0;
-                    let tb = f32::from(tex_rgba8[ti + 2]) / 255.0;
-                    let ta = f32::from(tex_rgba8[ti + 3]) / 255.0;
-                    ar = ar * (1.0 - ta) + tr * ta;
-                    ag = ag * (1.0 - ta) + tg * ta;
-                    ab = ab * (1.0 - ta) + tb * ta;
+                    let fw = tex_w as f32;
+                    let fh = tex_h as f32;
+                    let px_f = (u * fw - 0.5).clamp(0.0, (fw - 1.0).max(0.0));
+                    let py_f = (v * fh - 0.5).clamp(0.0, (fh - 1.0).max(0.0));
+                    let max_x = tex_w as usize - 1;
+                    let max_y = tex_h as usize - 1;
+                    let x0 = (px_f.floor() as usize).min(max_x);
+                    let y0 = (py_f.floor() as usize).min(max_y);
+                    let x1 = (x0 + 1).min(max_x);
+                    let y1 = (y0 + 1).min(max_y);
+                    let fx = px_f - x0 as f32;
+                    let fy = py_f - y0 as f32;
+                    let sample_lin = |sx: usize, sy: usize| -> [f32; 4] {
+                        let ti = (sy * tex_w as usize + sx) * 4;
+                        [
+                            paint_pigment::srgb_to_linear(f32::from(tex_rgba8[ti]) / 255.0),
+                            paint_pigment::srgb_to_linear(f32::from(tex_rgba8[ti + 1]) / 255.0),
+                            paint_pigment::srgb_to_linear(f32::from(tex_rgba8[ti + 2]) / 255.0),
+                            f32::from(tex_rgba8[ti + 3]) / 255.0,
+                        ]
+                    };
+                    let c00 = sample_lin(x0, y0);
+                    let c10 = sample_lin(x1, y0);
+                    let c01 = sample_lin(x0, y1);
+                    let c11 = sample_lin(x1, y1);
+                    let lerp4 = |a: [f32; 4], b: [f32; 4], t: f32| -> [f32; 4] {
+                        [
+                            a[0] + (b[0] - a[0]) * t,
+                            a[1] + (b[1] - a[1]) * t,
+                            a[2] + (b[2] - a[2]) * t,
+                            a[3] + (b[3] - a[3]) * t,
+                        ]
+                    };
+                    let top = lerp4(c00, c10, fx);
+                    let bot = lerp4(c01, c11, fx);
+                    let painted = lerp4(top, bot, fy);
+                    let ta = painted[3].clamp(0.0, 1.0);
+                    ar = ar * (1.0 - ta) + painted[0] * ta;
+                    ag = ag * (1.0 - ta) + painted[1] * ta;
+                    ab = ab * (1.0 - ta) + painted[2] * ta;
                 }
 
                 let oi = idx * 4;
                 let direct = ndotl * 0.72 * (0.35 + 0.65 * ao);
-                out[oi] = ((ar * (amb_r + direct) + rim).clamp(0.0, 1.0) * 255.0).round() as u8;
-                out[oi + 1] = ((ag * (amb_g + direct) + rim).clamp(0.0, 1.0) * 255.0).round() as u8;
-                out[oi + 2] = ((ab * (amb_b + direct) + rim).clamp(0.0, 1.0) * 255.0).round() as u8;
+                let sr =
+                    paint_pigment::linear_to_srgb((ar * (amb_r + direct) + rim).clamp(0.0, 1.0));
+                let sg =
+                    paint_pigment::linear_to_srgb((ag * (amb_g + direct) + rim).clamp(0.0, 1.0));
+                let sb =
+                    paint_pigment::linear_to_srgb((ab * (amb_b + direct) + rim).clamp(0.0, 1.0));
+                out[oi] = (sr * 255.0).round() as u8;
+                out[oi + 1] = (sg * 255.0).round() as u8;
+                out[oi + 2] = (sb * 255.0).round() as u8;
                 out[oi + 3] = 255;
             }
         }

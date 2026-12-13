@@ -1134,4 +1134,68 @@ mod tests {
         assert_eq!((tex.width, tex.height), (4, 4));
         assert!((tex.alpha[0] - (250.0 / 255.0)).abs() < 1e-3);
     }
+
+    #[test]
+    fn sut_btree_corruption_sweep_never_panics() {
+        let page_size = 512usize;
+        let p1 = build_leaf_page(
+            page_size,
+            100,
+            &[
+                (
+                    1,
+                    vec![
+                        SqliteValue::Text("table".into()),
+                        SqliteValue::Text("Node".into()),
+                        SqliteValue::Text("Node".into()),
+                        SqliteValue::Int(2),
+                    ],
+                ),
+                (
+                    2,
+                    vec![
+                        SqliteValue::Text("table".into()),
+                        SqliteValue::Text("Variant".into()),
+                        SqliteValue::Text("Variant".into()),
+                        SqliteValue::Int(3),
+                    ],
+                ),
+            ],
+        );
+        let p2 = build_leaf_page(
+            page_size,
+            0,
+            &[(
+                1,
+                vec![SqliteValue::Text("Pen".into()), SqliteValue::Int(1)],
+            )],
+        );
+        let p3 = build_leaf_page(
+            page_size,
+            0,
+            &[(1, vec![SqliteValue::Int(1), SqliteValue::Float(10.0)])],
+        );
+        let mut db = Vec::with_capacity(page_size * 3);
+        db.extend_from_slice(&p1);
+        db.extend_from_slice(&p2);
+        db.extend_from_slice(&p3);
+        db[16..18].copy_from_slice(&(page_size as u16).to_be_bytes());
+        db[100..108].fill(0); // clear root btree header offset to page 1 area
+        db[..16].copy_from_slice(b"SQLite format 3\0");
+
+        // Prefix truncations < full header or partial SQLite pages never panic.
+        for cut in (0..db.len()).step_by(31) {
+            let _ = import_sut_bytes("trunc", &db[..cut]);
+        }
+
+        // Byte flips across headers, cell pointers, varints, and page-link fields.
+        for idx in (0..db.len()).step_by(7) {
+            let mut m = db.clone();
+            m[idx] ^= 0xA5;
+            if idx + 1 < m.len() {
+                m[idx + 1] = 0xFF;
+            }
+            let _ = import_sut_bytes("corrupt", &m);
+        }
+    }
 }
