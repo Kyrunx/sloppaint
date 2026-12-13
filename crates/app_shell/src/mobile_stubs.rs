@@ -610,6 +610,7 @@ const TAP_MAX_DRIFT_PX: f32 = 24.0;
 #[derive(Debug, Default)]
 pub struct TouchGestureRecognizer {
     touches: HashMap<u64, TrackedTouch>,
+    cluster_ids: Vec<u64>,
     primary_id: Option<u64>,
     primary_is_stylus: bool,
     gesture_start_ms: u64,
@@ -618,6 +619,7 @@ pub struct TouchGestureRecognizer {
     peak_fingers: usize,
     painting: bool,
     multi_touch_active: bool,
+    had_cancelled: bool,
     max_drift_px: f32,
     /// When `true`, only hardware stylus / calibrated pen touches can start or draw brush strokes.
     pub palm_rejection: bool,
@@ -628,12 +630,24 @@ impl TouchGestureRecognizer {
     /// Clears all touch tracking state (used on mobile surface suspend/resume).
     pub fn reset(&mut self) {
         self.touches.clear();
+        self.cluster_ids.clear();
         self.primary_id = None;
         self.primary_is_stylus = false;
         self.painting = false;
         self.multi_touch_active = false;
+        self.had_cancelled = false;
         self.peak_fingers = 0;
         self.max_drift_px = 0.0;
+    }
+
+    fn record_cluster_touch(&mut self, id: u64) {
+        if !self.cluster_ids.contains(&id) && self.cluster_ids.len() < 16 {
+            self.cluster_ids.push(id);
+        }
+        self.peak_fingers = self
+            .peak_fingers
+            .max(self.touches.len())
+            .max(self.cluster_ids.len());
     }
 
     /// Returns `true` when an active paint stroke or multi-finger canvas drag is running.
@@ -644,8 +658,9 @@ impl TouchGestureRecognizer {
 
     /// Returns `true` if `touch` originates from a stylus/pen rather than a finger/palm.
     pub fn is_stylus_touch(&mut self, touch: &Touch) -> bool {
-        if matches!(touch.force, Some(Force::Calibrated { .. })) {
-            return true;
+        if let Some(Force::Calibrated { altitude_angle, .. }) = touch.force {
+            // On iOS, Apple Pencil provides altitude_angle; 3D Touch fingers pass None.
+            return altitude_angle.is_some();
         }
         #[cfg(target_os = "android")]
         if let Some(dev_id) = parse_winit_android_device_id(&touch.device_id) {
@@ -656,11 +671,19 @@ impl TouchGestureRecognizer {
                 self.stylus_device_cache.insert(dev_id, is_sty);
                 return is_sty;
             }
+            return false;
         }
-        #[cfg(not(target_os = "android"))]
-        let _ = (&touch.device_id, &self.stylus_device_cache);
-        // Fallback when OS device query is unavailable: finger contacts send None or constant 1.0 pressure.
-        matches!(touch.force, Some(Force::Normalized(v)) if (0.001..0.995).contains(&v))
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            let _ = &self.stylus_device_cache;
+            false
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let _ = (&touch.device_id, &self.stylus_device_cache);
+            // Fallback when OS device query is unavailable: finger contacts send None or constant 1.0 pressure.
+            matches!(touch.force, Some(Force::Normalized(v)) if (0.001..0.995).contains(&v))
+        }
     }
 
     /// Processes a `winit` touch event and returns the resulting stroke or viewport gesture.
@@ -694,12 +717,16 @@ impl TouchGestureRecognizer {
                 // palm touch(es) so stylus touchdown starts drawing instead of a 2-finger gesture.
                 if self.palm_rejection && touch_is_stylus && !self.painting {
                     self.touches.clear();
+                    self.cluster_ids.clear();
+                    self.had_cancelled = false;
                 }
                 if self.touches.is_empty() {
                     self.gesture_start_ms = now_ms;
                     self.peak_fingers = 1;
                     self.max_drift_px = 0.0;
                     self.multi_touch_active = false;
+                    self.had_cancelled = false;
+                    self.cluster_ids.clear();
                     self.touches.insert(
                         touch.id,
                         TrackedTouch {
@@ -708,6 +735,7 @@ impl TouchGestureRecognizer {
                             prev_pos: pos,
                         },
                     );
+                    self.record_cluster_touch(touch.id);
 
                     if self.palm_rejection && !touch_is_stylus {
                         // Finger/palm never begins drawing when stylus-only palm rejection is on.
@@ -727,7 +755,7 @@ impl TouchGestureRecognizer {
                         curr_pos: pos,
                         prev_pos: pos,
                     });
-                    self.peak_fingers = self.peak_fingers.max(self.touches.len());
+                    self.record_cluster_touch(touch.id);
                     let was_painting = self.painting;
                     self.painting = false;
                     self.primary_is_stylus = false;
@@ -783,7 +811,22 @@ impl TouchGestureRecognizer {
                 }
             }
             TouchPhase::Ended | TouchPhase::Cancelled => {
+                let is_cancelled = matches!(touch.phase, TouchPhase::Cancelled);
+                if is_cancelled {
+                    self.had_cancelled = true;
+                }
                 self.touches.remove(&touch.id);
+                let cancelled_primary =
+                    is_cancelled && self.painting && self.primary_id == Some(touch.id);
+                if cancelled_primary {
+                    self.painting = false;
+                    self.primary_id = None;
+                    self.primary_is_stylus = false;
+                    if self.touches.is_empty() {
+                        self.reset();
+                    }
+                    return GestureOutput::CancelStrokeForGesture;
+                }
                 if self.touches.is_empty() {
                     let was_painting = self.painting;
                     let dt = now_ms.saturating_sub(self.gesture_start_ms);
@@ -791,18 +834,23 @@ impl TouchGestureRecognizer {
                     // cluster, so `< TAP_MAX_DRIFT_PX` means every finger moved less
                     // than the tap threshold. Tap recognition never reads or mutates
                     // `palm_rejection`.
-                    let ended_clean = matches!(touch.phase, TouchPhase::Ended)
+                    let ended_clean = !self.had_cancelled
+                        && !is_cancelled
                         && self.max_drift_px < TAP_MAX_DRIFT_PX;
-                    let fingers = self.peak_fingers;
+                    let fingers = self.peak_fingers.max(self.cluster_ids.len());
                     self.reset();
 
                     if was_painting {
-                        return GestureOutput::EndStroke;
+                        return if is_cancelled {
+                            GestureOutput::CancelStrokeForGesture
+                        } else {
+                            GestureOutput::EndStroke
+                        };
                     }
                     if ended_clean && fingers == 2 && dt <= TWO_FINGER_TAP_WINDOW_MS {
                         return GestureOutput::TwoFingerTapUndo;
                     }
-                    // Three-finger tap: exactly three fingers, the whole cluster
+                    // Three-finger tap: three fingers, the whole cluster
                     // (first touchdown -> last lift) inside the window, every finger
                     // still (moved < TAP_MAX_DRIFT_PX). Emits Redo cleanly.
                     if ended_clean && fingers == 3 && dt < THREE_FINGER_TAP_WINDOW_MS {
@@ -1327,5 +1375,77 @@ mod tests {
         assert!((s.pressure - 0.5).abs() < 1e-4);
         assert!(s.tilt_x.abs() <= 1.0 && s.tilt_y.abs() <= 1.0);
         assert!((s.altitude_rad - 0.25).abs() < 1e-4);
+    }
+
+    #[test]
+    fn calibrated_finger_without_altitude_and_cancelled_touch_respect_palm_rejection() {
+        let mut rec = TouchGestureRecognizer {
+            palm_rejection: true,
+            ..Default::default()
+        };
+        // iOS 3D Touch finger has Calibrated force with altitude_angle: None -> rejected under palm rejection.
+        let finger_3d = Some(Force::Calibrated {
+            force: 0.4,
+            max_possible_force: 1.0,
+            altitude_angle: None,
+        });
+        assert_eq!(
+            rec.on_touch(
+                &mk_touch(1, TouchPhase::Started, 100.0, 100.0, finger_3d),
+                10
+            ),
+            GestureOutput::None
+        );
+        assert_eq!(
+            rec.on_touch(
+                &mk_touch(2, TouchPhase::Started, 140.0, 100.0, finger_3d),
+                25
+            ),
+            GestureOutput::None
+        );
+        assert_eq!(
+            rec.on_touch(
+                &mk_touch(3, TouchPhase::Started, 180.0, 100.0, finger_3d),
+                40
+            ),
+            GestureOutput::None
+        );
+        let _ = rec.on_touch(&mk_touch(1, TouchPhase::Ended, 100.0, 100.0, finger_3d), 90);
+        let _ = rec.on_touch(
+            &mk_touch(2, TouchPhase::Ended, 140.0, 100.0, finger_3d),
+            100,
+        );
+        assert_eq!(
+            rec.on_touch(
+                &mk_touch(3, TouchPhase::Ended, 180.0, 100.0, finger_3d),
+                110
+            ),
+            GestureOutput::ThreeFingerTapRedo
+        );
+        assert!(rec.palm_rejection);
+
+        // Cancelled primary touch must roll back the tentative stroke, never EndStroke.
+        rec.palm_rejection = false;
+        assert!(matches!(
+            rec.on_touch(&mk_touch(10, TouchPhase::Started, 50.0, 50.0, None), 200),
+            GestureOutput::BeginStroke { .. }
+        ));
+        assert_eq!(
+            rec.on_touch(&mk_touch(10, TouchPhase::Cancelled, 52.0, 52.0, None), 210),
+            GestureOutput::CancelStrokeForGesture
+        );
+
+        // Staggered 3-finger tap (finger 1 lifts slightly before finger 3 lands) still triggers Redo.
+        rec.palm_rejection = true;
+        let _ = rec.on_touch(&mk_touch(20, TouchPhase::Started, 100.0, 100.0, None), 300);
+        let _ = rec.on_touch(&mk_touch(21, TouchPhase::Started, 140.0, 100.0, None), 315);
+        let _ = rec.on_touch(&mk_touch(20, TouchPhase::Ended, 100.0, 100.0, None), 330);
+        let _ = rec.on_touch(&mk_touch(22, TouchPhase::Started, 180.0, 100.0, None), 340);
+        let _ = rec.on_touch(&mk_touch(21, TouchPhase::Ended, 140.0, 100.0, None), 370);
+        assert_eq!(
+            rec.on_touch(&mk_touch(22, TouchPhase::Ended, 180.0, 100.0, None), 390),
+            GestureOutput::ThreeFingerTapRedo
+        );
+        assert!(rec.palm_rejection);
     }
 }

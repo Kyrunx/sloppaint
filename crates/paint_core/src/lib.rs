@@ -20,6 +20,7 @@ pub mod surface;
 pub mod wet_paint;
 
 pub use background::CanvasBackground;
+pub use stroke::{SmoothingMode, StrokeStabilizer};
 
 use std::collections::HashMap;
 

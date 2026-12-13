@@ -4,7 +4,7 @@
 //! Editor (toggleable, open by default), Adjustments, and Animation Timeline.
 
 use anim_timeline::{OnionStepMode, PlaybackLoopMode, SpriteSheetLayout, Timeline};
-use brush_io::BrushSourceFormat;
+use brush_io::{BrushSourceFormat, SmoothingMode};
 use glam::Vec3;
 use layer_psd::{BlendMode, Document, Layer, LayerId, LayerKind, ValueCorrection};
 use paint_core::TileGrid;
@@ -515,6 +515,376 @@ fn icon_action_button(
     resp
 }
 
+fn draw_hamburger_glyph(p: &egui::Painter, rect: egui::Rect, fg: egui::Color32) {
+    let c = rect.center();
+    let st = egui::Stroke::new(2.0, fg);
+    for dy in [-5.0, 0.0, 5.0] {
+        p.line_segment(
+            [
+                egui::pos2(c.x - 7.5, c.y + dy),
+                egui::pos2(c.x + 7.5, c.y + dy),
+            ],
+            st,
+        );
+    }
+}
+
+fn draw_fit_canvas_glyph(p: &egui::Painter, rect: egui::Rect, fg: egui::Color32) {
+    let c = rect.center();
+    let st = egui::Stroke::new(1.8, fg);
+    let r = 6.8;
+    let arm = 3.8;
+    for (sx, sy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        let corner = egui::pos2(c.x + sx * r, c.y + sy * r);
+        p.line_segment([egui::pos2(corner.x - sx * arm, corner.y), corner], st);
+        p.line_segment([corner, egui::pos2(corner.x, corner.y - sy * arm)], st);
+    }
+}
+
+fn draw_compact_export_button(ui: &mut egui::Ui, size: egui::Vec2) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let bright = if resp.is_pointer_button_down_on() {
+            -14i16
+        } else if resp.hovered() {
+            14
+        } else {
+            0
+        };
+        let left_c = shift_color_brightness(egui::Color32::from_rgb(84, 86, 214), bright);
+        let right_c = shift_color_brightness(egui::Color32::from_rgb(112, 88, 220), bright);
+        let cr = egui::CornerRadius::same(10);
+        p.rect_filled(rect, cr, left_c.lerp_to_gamma(right_c, 0.5));
+        add_h_gradient_quad(p, rect.shrink(0.5), left_c, right_c);
+        p.rect_stroke(
+            rect,
+            cr,
+            egui::Stroke::new(1.0, BUTTON_BORDER_GLOW),
+            egui::StrokeKind::Inside,
+        );
+
+        let fg = egui::Color32::WHITE;
+        let icon_c = egui::pos2(rect.left() + 18.0, rect.center().y);
+        let st = egui::Stroke::new(1.7, fg);
+        p.line_segment(
+            [
+                egui::pos2(icon_c.x, icon_c.y + 3.0),
+                egui::pos2(icon_c.x, icon_c.y - 5.5),
+            ],
+            st,
+        );
+        p.line_segment(
+            [
+                egui::pos2(icon_c.x - 3.3, icon_c.y - 2.3),
+                egui::pos2(icon_c.x, icon_c.y - 5.5),
+            ],
+            st,
+        );
+        p.line_segment(
+            [
+                egui::pos2(icon_c.x + 3.3, icon_c.y - 2.3),
+                egui::pos2(icon_c.x, icon_c.y - 5.5),
+            ],
+            st,
+        );
+        p.line_segment(
+            [
+                egui::pos2(icon_c.x - 4.5, icon_c.y + 5.2),
+                egui::pos2(icon_c.x + 4.5, icon_c.y + 5.2),
+            ],
+            st,
+        );
+        p.text(
+            egui::pos2(rect.left() + 30.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            "Export",
+            egui::FontId::proportional(13.0),
+            fg,
+        );
+    }
+    resp
+}
+
+fn draw_compact_tool_toggle_button(
+    ui: &mut egui::Ui,
+    active_tool: ToolKind,
+    size: egui::Vec2,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let fill = if resp.hovered() {
+            HOVER_FILL
+        } else {
+            BG_CARD_ALT
+        };
+        let stroke_col = if active_tool == ToolKind::Eraser {
+            ACCENT_VIOLET
+        } else {
+            BORDER_CARD
+        };
+        p.rect_filled(rect, 9.0, fill);
+        p.rect_stroke(
+            rect,
+            9.0,
+            egui::Stroke::new(1.2, stroke_col),
+            egui::StrokeKind::Inside,
+        );
+        draw_tool_glyph(p, rect, active_tool, TEXT_PRIMARY);
+    }
+    resp
+}
+
+fn draw_file_menu_contents(ui: &mut egui::Ui, state: &mut StudioState, actions: &mut UiActions) {
+    if ui.button("Home / Launcher...").clicked() {
+        state.view.show_home_screen = true;
+        ui.close();
+    }
+    ui.separator();
+    if state.studio_mode == StudioMode::TexturePaint3D {
+        if ui.button("Save 3D Texture Project (.3dslop)...").clicked() {
+            actions.save_3dslop_dialog = true;
+            ui.close();
+        }
+        if ui.button("Open 3D Texture Project (.3dslop)...").clicked() {
+            actions.open_3dslop_dialog = true;
+            ui.close();
+        }
+        if ui.button("New .3dslop from .obj/.fbx...").clicked() {
+            actions.new_3dslop_model_dialog = true;
+            ui.close();
+        }
+    } else {
+        if ui.button("Save Project (.slop)...").clicked() {
+            actions.save_slop_dialog = true;
+            ui.close();
+        }
+        if ui.button("Open Project (.slop)...").clicked() {
+            actions.open_slop_dialog = true;
+            ui.close();
+        }
+    }
+    if ui.button("Export PNG...").clicked() {
+        actions.save_png_dialog = true;
+        ui.close();
+    }
+    if ui.button("Export PSD...").clicked() {
+        actions.save_psd_dialog = true;
+        ui.close();
+    }
+    if ui.button("Export Animation...").clicked() {
+        state.view.show_export_menu = true;
+        state.view.export_menu_anim_open = true;
+        ui.close();
+    }
+    if ui.button("Export Layers (.zip)...").clicked() {
+        actions.export_layers_zip_dialog = true;
+        ui.close();
+    }
+    ui.separator();
+    if ui.button("Open PSD...").clicked() {
+        actions.open_psd_dialog = true;
+        ui.close();
+    }
+    if ui.button("Open Aseprite (.aseprite/.ase)...").clicked() {
+        actions.open_aseprite_dialog = true;
+        ui.close();
+    }
+    ui.separator();
+    if ui.button("Quick Save PSD").clicked() {
+        actions.save_psd = Some(state.readback().psd_path().to_string());
+        ui.close();
+    }
+    if ui.button("Quick Load PSD").clicked() {
+        actions.load_psd = Some(state.readback().psd_path().to_string());
+        ui.close();
+    }
+    ui.separator();
+    if ui
+        .button("Import Brush File (.abr/.sut/.brush)...")
+        .clicked()
+    {
+        actions.open_brush_dialog = true;
+        ui.close();
+    }
+    if ui.button("Import Procreate Folder...").clicked() {
+        actions.open_brush_dir_dialog = true;
+        ui.close();
+    }
+    ui.separator();
+    if ui.button("Import 3D Model (.obj/.fbx)...").clicked() {
+        actions.open_model_3d_dialog = true;
+        ui.close();
+    }
+    if ui.button("Import Image to Layer...").clicked() {
+        actions.open_canvas_image_dialog = true;
+        ui.close();
+    }
+    if ui.button("Open Reference Image...").clicked() {
+        actions.open_reference_image_dialog = true;
+        ui.close();
+    }
+}
+
+fn draw_edit_menu_contents(ui: &mut egui::Ui, overlay: &CanvasOverlay, actions: &mut UiActions) {
+    if ui
+        .add_enabled(
+            overlay.undo_count > 0,
+            egui::Button::new(format!("Undo ({})  Ctrl+Z", overlay.undo_count)),
+        )
+        .clicked()
+    {
+        actions.undo = true;
+        ui.close();
+    }
+    if ui
+        .add_enabled(
+            overlay.redo_count > 0,
+            egui::Button::new(format!("Redo ({})  Ctrl+Y", overlay.redo_count)),
+        )
+        .clicked()
+    {
+        actions.redo = true;
+        ui.close();
+    }
+    ui.separator();
+    if ui.button("Copy  Ctrl+C").clicked() {
+        actions.copy_canvas = true;
+        ui.close();
+    }
+    if ui.button("Cut  Ctrl+X").clicked() {
+        actions.cut_canvas = true;
+        ui.close();
+    }
+    if ui
+        .add_enabled(overlay.has_clipboard, egui::Button::new("Paste  Ctrl+V"))
+        .clicked()
+    {
+        actions.paste_clipboard = true;
+        ui.close();
+    }
+    ui.separator();
+    if ui.button("Select All  Ctrl+A").clicked() {
+        actions.select_all = true;
+        ui.close();
+    }
+    if ui.button("Invert Selection  Ctrl+Shift+I").clicked() {
+        actions.invert_selection = true;
+        ui.close();
+    }
+    if ui.button("Deselect  Ctrl+D").clicked() {
+        actions.clear_selection = true;
+        ui.close();
+    }
+    ui.separator();
+    if ui.button("Clear Active Layer").clicked() {
+        actions.clear_canvas = true;
+        ui.close();
+    }
+}
+
+fn draw_view_menu_contents(
+    ui: &mut egui::Ui,
+    state: &mut StudioState,
+    compact_ui: bool,
+    actions: &mut UiActions,
+) {
+    if ui.button("Fit Canvas to Window").clicked() {
+        actions.reset_view = true;
+        ui.close();
+    }
+    ui.separator();
+    ui.checkbox(&mut state.view.show_tools_hud, "Show Tools HUD");
+    ui.checkbox(&mut state.view.show_brush_editor, "Show Brush Editor");
+    if !compact_ui {
+        draw_right_panel_view_submenu(
+            ui,
+            "Color & Palettes Panel",
+            &mut state.view.color_panel_mode,
+        );
+        draw_right_panel_view_submenu(ui, "Layers Panel", &mut state.view.layers_panel_mode);
+    }
+    ui.checkbox(&mut state.view.show_timeline_bar, "Show Timeline Bar");
+    ui.checkbox(
+        &mut state.view.show_rulers_3d_window,
+        "Show Rulers & 3D Reference",
+    );
+    ui.checkbox(
+        &mut state.view.show_reference_window,
+        "Show Reference Image",
+    );
+    ui.checkbox(&mut state.view.show_adjustments_window, "Show Adjustments");
+    ui.checkbox(
+        &mut state.view.show_canvas_bg_window,
+        "Show Canvas Background",
+    );
+    ui.separator();
+    let mut m_flag = compact_ui;
+    if ui.checkbox(&mut m_flag, "Mobile Compact UI").changed() {
+        state.view.mobile_compact_ui = Some(m_flag);
+    }
+    ui.checkbox(&mut state.view.show_profiler_hud, "Show Profiler HUD");
+}
+
+fn draw_options_menu_contents(
+    ui: &mut egui::Ui,
+    state: &mut StudioState,
+    timeline: &mut Timeline,
+    actions: &mut UiActions,
+) {
+    ui.checkbox(&mut state.palm_rejection, "Palm Rejection (Stylus Only)")
+        .on_hover_text("When enabled, only stylus touches draw on canvas; finger/palm touches are ignored for drawing.");
+    ui.separator();
+    ui.checkbox(&mut state.autosave_enabled, "Autosave (Overwrites Self)")
+        .on_hover_text(
+            "Periodically overwrites the single autosave .slop project file when modified.",
+        );
+    ui.add_enabled_ui(state.autosave_enabled, |ui| {
+        ui.horizontal(|ui| {
+            ui.label("Interval:");
+            for (label, secs) in [("30s", 30), ("1m", 60), ("2m", 120), ("5m", 300)] {
+                if ui
+                    .selectable_label(state.autosave_interval_secs == secs, label)
+                    .clicked()
+                {
+                    state.autosave_interval_secs = secs;
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::DragValue::new(&mut state.autosave_interval_secs)
+                    .range(15..=1800)
+                    .suffix("s")
+                    .prefix("Custom: "),
+            );
+            if ui.small_button("Autosave Now").clicked() {
+                actions.autosave_now = true;
+                ui.close();
+            }
+        });
+    });
+    ui.separator();
+    if ui.button("Dry Wet Surface Paint").clicked() {
+        actions.dry_paint = true;
+        ui.close();
+    }
+    ui.separator();
+    if ui
+        .checkbox(&mut timeline.onion_skin.enabled, "Onion Skin")
+        .changed()
+    {
+        actions.sync_anim_frame = true;
+    }
+    ui.checkbox(&mut state.view.show_onion_settings, "Onion Settings");
+    if ui.button("Export Animation...").clicked() {
+        state.view.show_export_menu = true;
+        state.view.export_menu_anim_open = true;
+        ui.close();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_top_bar(
     ui: &mut egui::Ui,
@@ -530,7 +900,7 @@ fn draw_top_bar(
     let portrait_non_mobile = is_non_mobile_portrait(screen.width(), screen.height(), compact_ui);
     let tight = compact_ui || portrait_non_mobile;
     let margin = if compact_ui {
-        egui::Margin::symmetric(6, 2)
+        egui::Margin::symmetric(10, 6)
     } else if portrait_non_mobile {
         egui::Margin::symmetric(8, 4)
     } else {
@@ -544,342 +914,167 @@ fn draw_top_bar(
     egui::Panel::top("sloppaint_top_bar")
         .frame(frame)
         .show(ui, |ui| {
-            if portrait_non_mobile {
-                ui.spacing_mut().item_spacing.x = 3.5;
-                ui.spacing_mut().button_padding = egui::vec2(5.5, 3.0);
-            }
-            let draw_row = |ui: &mut egui::Ui,
-                            state: &mut StudioState,
-                            timeline: &mut Timeline,
-                            mesh_3d: &mut Mesh3D,
-                            selection: &SelectionMask,
-                            overlay: &CanvasOverlay,
-                            actions: &mut UiActions| {
+            if compact_ui {
                 ui.horizontal(|ui| {
-                    if !compact_ui {
-                        if portrait_non_mobile {
-                            ui.label(brand_rich("slop", 15.0).color(BRAND_WORDMARK));
-                            let (star_r, _) =
-                                ui.allocate_exact_size(egui::vec2(14.0, 16.0), egui::Sense::hover());
-                            draw_brand_star(ui.painter(), star_r.center(), 5.5, STAR_GOLD);
-                        } else {
-                            ui.label(brand_rich("sloppaint", 16.0).color(BRAND_WORDMARK));
-                            let (star_r, _) =
-                                ui.allocate_exact_size(egui::vec2(16.0, 18.0), egui::Sense::hover());
-                            draw_brand_star(ui.painter(), star_r.center(), 6.0, STAR_GOLD);
-                            ui.add_space(6.0);
-                        }
-                    } else if ui
-                        .small_button("Home")
-                        .on_hover_text("Home & Recent .slop Projects")
-                        .clicked()
-                    {
-                        state.view.show_home_screen = true;
-                    }
-
-                    ui.menu_button("File", |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let menu_resp =
+                        icon_action_button(ui, true, egui::vec2(30.0, 30.0), draw_hamburger_glyph)
+                            .on_hover_text("Studio Menu (File, Edit, View, 3D, Options)");
+                    egui::Popup::menu(&menu_resp).show(|ui| {
+                        ui.menu_button("File", |ui| {
+                            draw_file_menu_contents(ui, state, actions);
+                        });
+                        ui.menu_button("Edit", |ui| {
+                            draw_edit_menu_contents(ui, overlay, actions);
+                        });
+                        ui.menu_button("View", |ui| {
+                            draw_view_menu_contents(ui, state, compact_ui, actions);
+                        });
+                        ui.menu_button("3D", |ui| {
+                            draw_3d_submenu_contents(ui, state, mesh_3d, actions);
+                        });
+                        ui.menu_button("Options", |ui| {
+                            draw_options_menu_contents(ui, state, timeline, actions);
+                        });
+                        ui.separator();
                         if ui.button("Home / Launcher...").clicked() {
                             state.view.show_home_screen = true;
                             ui.close();
                         }
-                        ui.separator();
-                        if state.studio_mode == StudioMode::TexturePaint3D {
-                            if ui.button("Save 3D Texture Project (.3dslop)...").clicked() {
-                                actions.save_3dslop_dialog = true;
-                                ui.close();
-                            }
-                            if ui.button("Open 3D Texture Project (.3dslop)...").clicked() {
-                                actions.open_3dslop_dialog = true;
-                                ui.close();
-                            }
-                            if ui.button("New .3dslop from .obj/.fbx...").clicked() {
-                                actions.new_3dslop_model_dialog = true;
-                                ui.close();
-                            }
-                        } else {
-                            if ui.button("Save Project (.slop)...").clicked() {
-                                actions.save_slop_dialog = true;
-                                ui.close();
-                            }
-                            if ui.button("Open Project (.slop)...").clicked() {
-                                actions.open_slop_dialog = true;
-                                ui.close();
-                            }
-                        }
-                        if ui.button("Export PNG...").clicked() {
-                            actions.save_png_dialog = true;
-                            ui.close();
-                        }
-                        if ui.button("Export PSD...").clicked() {
-                            actions.save_psd_dialog = true;
-                            ui.close();
-                        }
-                        if ui.button("Export Animation...").clicked() {
-                            state.view.show_export_menu = true;
-                            state.view.export_menu_anim_open = true;
-                            ui.close();
-                        }
-                        if ui.button("Export Layers (.zip)...").clicked() {
-                            actions.export_layers_zip_dialog = true;
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("Open PSD...").clicked() {
-                            actions.open_psd_dialog = true;
-                            ui.close();
-                        }
-                        if ui.button("Open Aseprite (.aseprite/.ase)...").clicked() {
-                            actions.open_aseprite_dialog = true;
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("Quick Save PSD").clicked() {
-                            actions.save_psd = Some(state.readback().psd_path().to_string());
-                            ui.close();
-                        }
-                        if ui.button("Quick Load PSD").clicked() {
-                            actions.load_psd = Some(state.readback().psd_path().to_string());
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("Import Brush File (.abr/.sut/.brush)...").clicked() {
-                            actions.open_brush_dialog = true;
-                            ui.close();
-                        }
-                        if ui.button("Import Procreate Folder...").clicked() {
-                            actions.open_brush_dir_dialog = true;
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("Import 3D Model (.obj/.fbx)...").clicked() {
-                            actions.open_model_3d_dialog = true;
-                            ui.close();
-                        }
-                        if ui.button("Import Image to Layer...").clicked() {
-                            actions.open_canvas_image_dialog = true;
-                            ui.close();
-                        }
-                        if ui.button("Open Reference Image...").clicked() {
-                            actions.open_reference_image_dialog = true;
+                        if ui.button("Shortcuts & Controls").clicked() {
+                            state.view.show_shortcuts_help = true;
                             ui.close();
                         }
                     });
 
-                    ui.menu_button("Edit", |ui| {
-                        if ui
-                            .add_enabled(
-                                overlay.undo_count > 0,
-                                egui::Button::new(format!("Undo ({})  Ctrl+Z", overlay.undo_count)),
-                            )
-                            .clicked()
-                        {
-                            actions.undo = true;
-                            ui.close();
-                        }
-                        if ui
-                            .add_enabled(
-                                overlay.redo_count > 0,
-                                egui::Button::new(format!("Redo ({})  Ctrl+Y", overlay.redo_count)),
-                            )
-                            .clicked()
-                        {
-                            actions.redo = true;
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("Copy  Ctrl+C").clicked() {
-                            actions.copy_canvas = true;
-                            ui.close();
-                        }
-                        if ui.button("Cut  Ctrl+X").clicked() {
-                            actions.cut_canvas = true;
-                            ui.close();
-                        }
-                        if ui
-                            .add_enabled(overlay.has_clipboard, egui::Button::new("Paste  Ctrl+V"))
-                            .clicked()
-                        {
-                            actions.paste_clipboard = true;
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("Select All  Ctrl+A").clicked() {
-                            actions.select_all = true;
-                            ui.close();
-                        }
-                        if ui.button("Invert Selection  Ctrl+Shift+I").clicked() {
-                            actions.invert_selection = true;
-                            ui.close();
-                        }
-                        if ui.button("Deselect  Ctrl+D").clicked() {
-                            actions.clear_selection = true;
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("Clear Active Layer").clicked() {
-                            actions.clear_canvas = true;
-                            ui.close();
-                        }
-                    });
-
-                    ui.menu_button("View", |ui| {
-                        if ui.button("Fit Canvas to Window").clicked() {
-                            actions.reset_view = true;
-                            ui.close();
-                        }
-                        ui.separator();
-                        ui.checkbox(&mut state.view.show_tools_hud, "Show Tools HUD");
-                        ui.checkbox(&mut state.view.show_brush_editor, "Show Brush Editor");
-                        if !compact_ui {
-                            draw_right_panel_view_submenu(
-                                ui,
-                                "Color & Palettes Panel",
-                                &mut state.view.color_panel_mode,
-                            );
-                            draw_right_panel_view_submenu(
-                                ui,
-                                "Layers Panel",
-                                &mut state.view.layers_panel_mode,
-                            );
-                        }
-                        ui.checkbox(&mut state.view.show_timeline_bar, "Show Timeline Bar");
-                        ui.checkbox(&mut state.view.show_rulers_3d_window, "Show Rulers & 3D Reference");
-                        ui.checkbox(&mut state.view.show_reference_window, "Show Reference Image");
-                        ui.checkbox(&mut state.view.show_adjustments_window, "Show Adjustments");
-                        ui.checkbox(&mut state.view.show_canvas_bg_window, "Show Canvas Background");
-                        ui.separator();
-                        let mut m_flag = compact_ui;
-                        if ui.checkbox(&mut m_flag, "Mobile Compact UI").changed() {
-                            state.view.mobile_compact_ui = Some(m_flag);
-                        }
-                        ui.checkbox(&mut state.view.show_profiler_hud, "Show Profiler HUD");
-                    });
-
-                    ui.menu_button("3D", |ui| {
-                        draw_3d_submenu_contents(ui, state, mesh_3d, actions);
-                    });
-
-                    ui.menu_button(if tight { "Opts" } else { "Options" }, |ui| {
-                        ui.checkbox(&mut state.palm_rejection, "Palm Rejection (Stylus Only)")
-                            .on_hover_text("When enabled, only stylus touches draw on canvas; finger/palm touches are ignored for drawing.");
-                        ui.separator();
-                        ui.checkbox(&mut state.autosave_enabled, "Autosave (Overwrites Self)")
-                            .on_hover_text("Periodically overwrites the single autosave .slop project file when modified.");
-                        ui.add_enabled_ui(state.autosave_enabled, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label("Interval:");
-                                for (label, secs) in [("30s", 30), ("1m", 60), ("2m", 120), ("5m", 300)] {
-                                    if ui
-                                        .selectable_label(state.autosave_interval_secs == secs, label)
-                                        .clicked()
-                                    {
-                                        state.autosave_interval_secs = secs;
-                                    }
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::DragValue::new(&mut state.autosave_interval_secs)
-                                        .range(15..=1800)
-                                        .suffix("s")
-                                        .prefix("Custom: "),
-                                );
-                                if ui.small_button("Autosave Now").clicked() {
-                                    actions.autosave_now = true;
-                                    ui.close();
-                                }
-                            });
-                        });
-                        ui.separator();
-                        if ui.button("Dry Wet Surface Paint").clicked() {
-                            actions.dry_paint = true;
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui
-                            .checkbox(&mut timeline.onion_skin.enabled, "Onion Skin")
-                            .changed()
-                        {
-                            actions.sync_anim_frame = true;
-                        }
-                        ui.checkbox(&mut state.view.show_onion_settings, "Onion Settings");
-                        if ui.button("Export Animation...").clicked() {
-                            state.view.show_export_menu = true;
-                            state.view.export_menu_anim_open = true;
-                            ui.close();
-                        }
-                    });
-
-                    if !compact_ui {
-                        ui.menu_button(if portrait_non_mobile { "?" } else { "Help" }, |ui| {
-                            if ui.button("Shortcuts & Controls").clicked() {
-                                state.view.show_shortcuts_help = true;
-                                ui.close();
-                            }
-                        });
+                    if icon_action_button(
+                        ui,
+                        overlay.undo_count > 0,
+                        egui::vec2(30.0, 30.0),
+                        |p, r, fg| draw_undo_redo_glyph(p, r, fg, false),
+                    )
+                    .on_hover_text("Undo")
+                    .clicked()
+                    {
+                        actions.undo = true;
+                    }
+                    if icon_action_button(
+                        ui,
+                        overlay.redo_count > 0,
+                        egui::vec2(30.0, 30.0),
+                        |p, r, fg| draw_undo_redo_glyph(p, r, fg, true),
+                    )
+                    .on_hover_text("Redo")
+                    .clicked()
+                    {
+                        actions.redo = true;
                     }
 
-                    if compact_ui {
-                        ui.separator();
-                        if icon_action_button(ui, overlay.undo_count > 0, egui::vec2(26.0, 22.0), |p, r, fg| {
-                            draw_undo_redo_glyph(p, r, fg, false);
-                        })
-                        .on_hover_text("Undo")
-                        .clicked()
-                        {
-                            actions.undo = true;
-                        }
-                        if icon_action_button(ui, overlay.redo_count > 0, egui::vec2(26.0, 22.0), |p, r, fg| {
-                            draw_undo_redo_glyph(p, r, fg, true);
-                        })
-                        .on_hover_text("Redo")
-                        .clicked()
-                        {
-                            actions.redo = true;
-                        }
-                        if ui
-                            .selectable_label(state.palm_rejection, "Pen")
-                            .on_hover_text("Toggle Palm Rejection (stylus-only drawing)")
-                            .clicked()
-                        {
-                            state.palm_rejection = !state.palm_rejection;
-                        }
-                        if ui.small_button("Fit").clicked() {
-                            actions.reset_view = true;
-                        }
-                        if draw_gradient_button(ui, "Export", egui::vec2(54.0, 22.0), 6)
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if draw_compact_export_button(ui, egui::vec2(82.0, 30.0))
                             .on_hover_text("Export PNG, PSD, or Animation")
                             .clicked()
                         {
                             state.view.show_export_menu = !state.view.show_export_menu;
                         }
-                        if !selection.is_empty() {
-                            if ui.small_button("Del").clicked() {
-                                actions.delete_selected = true;
-                            }
-                            if ui.small_button("Fill").clicked() {
-                                actions.fill_selection = true;
-                            }
+                        if icon_action_button(
+                            ui,
+                            true,
+                            egui::vec2(30.0, 30.0),
+                            draw_fit_canvas_glyph,
+                        )
+                        .on_hover_text("Fit Canvas to Window")
+                        .clicked()
+                        {
+                            actions.reset_view = true;
                         }
-                        if let Some(msg) = state.readback().toast().current() {
-                            ui.separator();
-                            ui.label(egui::RichText::new(msg).small().color(TEXT_MUTED));
+                        let active_tool = state.readback().active_tool();
+                        if draw_compact_tool_toggle_button(ui, active_tool, egui::vec2(34.0, 30.0))
+                            .on_hover_text("Toggle Brush / Eraser")
+                            .clicked()
+                        {
+                            let next = if active_tool == ToolKind::Brush {
+                                ToolKind::Eraser
+                            } else {
+                                ToolKind::Brush
+                            };
+                            actions.set_tool = Some(next);
                         }
-                    } else if portrait_non_mobile {
-                        // Compressed portrait non-mobile strip bounded inside remaining width so right actions never collide with left menus.
-                        let rem_w = ui.available_width().max(40.0);
-                        ui.allocate_ui(egui::vec2(rem_w, 26.0), |ui| {
-                            egui::ScrollArea::horizontal()
-                                .id_salt("sloppaint_portrait_right_scroll")
-                                .scroll_source(egui::scroll_area::ScrollSource::ALL)
-                                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                                .show(ui, |ui| {
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if draw_gradient_button(ui, "Export", egui::vec2(62.0, 24.0), 8)
-                                            .on_hover_text("Export PNG, PSD, or Animation")
-                                            .clicked()
+                    });
+                });
+                return;
+            }
+
+            if portrait_non_mobile {
+                ui.spacing_mut().item_spacing.x = 3.5;
+                ui.spacing_mut().button_padding = egui::vec2(5.5, 3.0);
+            }
+            ui.horizontal(|ui| {
+                if portrait_non_mobile {
+                    ui.label(brand_rich("slop", 15.0).color(BRAND_WORDMARK));
+                    let (star_r, _) =
+                        ui.allocate_exact_size(egui::vec2(14.0, 16.0), egui::Sense::hover());
+                    draw_brand_star(ui.painter(), star_r.center(), 5.5, STAR_GOLD);
+                } else {
+                    ui.label(brand_rich("sloppaint", 16.0).color(BRAND_WORDMARK));
+                    let (star_r, _) =
+                        ui.allocate_exact_size(egui::vec2(16.0, 18.0), egui::Sense::hover());
+                    draw_brand_star(ui.painter(), star_r.center(), 6.0, STAR_GOLD);
+                    ui.add_space(6.0);
+                }
+
+                ui.menu_button("File", |ui| {
+                    draw_file_menu_contents(ui, state, actions);
+                });
+
+                ui.menu_button("Edit", |ui| {
+                    draw_edit_menu_contents(ui, overlay, actions);
+                });
+
+                ui.menu_button("View", |ui| {
+                    draw_view_menu_contents(ui, state, compact_ui, actions);
+                });
+
+                ui.menu_button("3D", |ui| {
+                    draw_3d_submenu_contents(ui, state, mesh_3d, actions);
+                });
+
+                ui.menu_button(if tight { "Opts" } else { "Options" }, |ui| {
+                    draw_options_menu_contents(ui, state, timeline, actions);
+                });
+
+                ui.menu_button(if portrait_non_mobile { "?" } else { "Help" }, |ui| {
+                    if ui.button("Shortcuts & Controls").clicked() {
+                        state.view.show_shortcuts_help = true;
+                        ui.close();
+                    }
+                });
+
+                if portrait_non_mobile {
+                    // Compressed portrait non-mobile strip bounded inside remaining width so right actions never collide with left menus.
+                    let rem_w = ui.available_width().max(40.0);
+                    ui.allocate_ui(egui::vec2(rem_w, 26.0), |ui| {
+                        egui::ScrollArea::horizontal()
+                            .id_salt("sloppaint_portrait_right_scroll")
+                            .scroll_source(egui::scroll_area::ScrollSource::ALL)
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                            )
+                            .show(ui, |ui| {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if draw_gradient_button(
+                                            ui,
+                                            "Export",
+                                            egui::vec2(62.0, 24.0),
+                                            8,
+                                        )
+                                        .on_hover_text("Export PNG, PSD, or Animation")
+                                        .clicked()
                                         {
-                                            state.view.show_export_menu = !state.view.show_export_menu;
+                                            state.view.show_export_menu =
+                                                !state.view.show_export_menu;
                                         }
                                         if ui
                                             .selectable_label(state.palm_rejection, "Pen")
@@ -890,7 +1085,10 @@ fn draw_top_bar(
                                         }
                                         if state.studio_mode == StudioMode::TexturePaint3D {
                                             if ui
-                                                .selectable_label(state.tex_paint_show_uv_2d, "2D UV")
+                                                .selectable_label(
+                                                    state.tex_paint_show_uv_2d,
+                                                    "2D UV",
+                                                )
                                                 .on_hover_text("Toggle 3D Model vs 2D UV Sheet")
                                                 .clicked()
                                             {
@@ -913,15 +1111,15 @@ fn draw_top_bar(
                                             }
                                             ui.menu_button("3D", |ui| {
                                                 draw_3d_submenu_contents(
-                                                    ui,
-                                                    state,
-                                                    mesh_3d,
-                                                    actions,
+                                                    ui, state, mesh_3d, actions,
                                                 );
                                             });
                                         } else {
                                             if ui
-                                                .selectable_label(state.view.show_rulers_3d_window, "3D")
+                                                .selectable_label(
+                                                    state.view.show_rulers_3d_window,
+                                                    "3D",
+                                                )
                                                 .on_hover_text("3D & Rulers")
                                                 .clicked()
                                             {
@@ -929,14 +1127,22 @@ fn draw_top_bar(
                                                     !state.view.show_rulers_3d_window;
                                             }
                                             if ui
-                                                .selectable_label(state.view.show_timeline_bar, "Anim")
+                                                .selectable_label(
+                                                    state.view.show_timeline_bar,
+                                                    "Anim",
+                                                )
                                                 .on_hover_text("Timeline")
                                                 .clicked()
                                             {
-                                                state.view.show_timeline_bar = !state.view.show_timeline_bar;
+                                                state.view.show_timeline_bar =
+                                                    !state.view.show_timeline_bar;
                                             }
                                         }
-                                        if ui.small_button("Fit").on_hover_text("Fit Canvas").clicked() {
+                                        if ui
+                                            .small_button("Fit")
+                                            .on_hover_text("Fit Canvas")
+                                            .clicked()
+                                        {
                                             actions.reset_view = true;
                                         }
                                         if icon_action_button(
@@ -969,153 +1175,151 @@ fn draw_top_bar(
                                                 actions.fill_selection = true;
                                             }
                                         }
-                                    });
-                                });
-                        });
-                    } else {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if draw_gradient_button(ui, "Export", egui::vec2(76.0, 26.0), 8)
-                                .on_hover_text("Export PNG, PSD, or Animation")
-                                .clicked()
-                            {
-                                state.view.show_export_menu = !state.view.show_export_menu;
-                            }
-                            if ui
-                                .selectable_label(state.palm_rejection, "Palm Rej")
-                                .on_hover_text("Toggle Palm Rejection (stylus-only drawing)")
-                                .clicked()
-                            {
-                                state.palm_rejection = !state.palm_rejection;
-                            }
-                            if state.studio_mode == StudioMode::TexturePaint3D {
-                                if ui
-                                    .small_button("Reset Cam")
-                                    .on_hover_text("Frame 3D model camera")
-                                    .clicked()
-                                {
-                                    actions.reset_camera_3d_tex = true;
-                                }
-                                if ui
-                                    .selectable_label(state.tex_paint_show_uv_2d, "2D UV")
-                                    .on_hover_text("Switch between 3D mesh paint and flat 2D UV atlas")
-                                    .clicked()
-                                {
-                                    state.tex_paint_show_uv_2d = !state.tex_paint_show_uv_2d;
-                                }
-                                if ui
-                                    .small_button("Save .3dslop")
-                                    .on_hover_text("Save 3D texture paint project (.3dslop)")
-                                    .clicked()
-                                {
-                                    actions.save_3dslop_dialog = true;
-                                }
-                                if ui
-                                    .selectable_label(state.view.show_3d_scene_panel, "3D Panel")
-                                    .on_hover_text("Open floating Parts, Blendshapes, Light & AO panel")
-                                    .clicked()
-                                {
-                                    state.view.show_3d_scene_panel = !state.view.show_3d_scene_panel;
-                                }
-                            } else {
-                                if ui
-                                    .selectable_label(state.view.show_rulers_3d_window, "3D/Rulers")
-                                    .on_hover_text("Toggle Perspective Rulers, Symmetry & 3D Mannequin")
-                                    .clicked()
-                                {
-                                    state.view.show_rulers_3d_window = !state.view.show_rulers_3d_window;
-                                }
-                                if ui
-                                    .selectable_label(state.view.show_timeline_bar, "Timeline")
-                                    .on_hover_text("Toggle bottom animation timeline bar")
-                                    .clicked()
-                                {
-                                    state.view.show_timeline_bar = !state.view.show_timeline_bar;
-                                }
-                            }
-                            if icon_action_button(
-                                ui,
-                                overlay.redo_count > 0,
-                                egui::vec2(28.0, 24.0),
-                                |p, r, fg| draw_undo_redo_glyph(p, r, fg, true),
-                            )
-                            .on_hover_text("Redo (Ctrl+Y)")
-                            .clicked()
-                            {
-                                actions.redo = true;
-                            }
-                            if icon_action_button(
-                                ui,
-                                overlay.undo_count > 0,
-                                egui::vec2(28.0, 24.0),
-                                |p, r, fg| draw_undo_redo_glyph(p, r, fg, false),
-                            )
-                            .on_hover_text("Undo (Ctrl+Z)")
-                            .clicked()
-                            {
-                                actions.undo = true;
-                            }
-                            ui.separator();
-                            if ui
-                                .small_button("Fit")
-                                .on_hover_text("Fit canvas to window")
-                                .clicked()
-                            {
-                                actions.reset_view = true;
-                            }
-                            if !selection.is_empty() {
-                                if ui
-                                    .small_button("Del Sel")
-                                    .on_hover_text("Delete selected pixels")
-                                    .clicked()
-                                {
-                                    actions.delete_selected = true;
-                                }
-                                if ui
-                                    .small_button("Fill Sel")
-                                    .on_hover_text("Fill selection with active pigment")
-                                    .clicked()
-                                {
-                                    actions.fill_selection = true;
-                                }
-                            }
-                            if ui
-                                .selectable_label(state.readback().active_tool() == ToolKind::Transform, "Transform")
-                                .clicked()
-                            {
-                                actions.set_tool = Some(ToolKind::Transform);
-                            }
-                            if ui
-                                .selectable_label(state.readback().active_tool() == ToolKind::Text, "Text")
-                                .clicked()
-                            {
-                                actions.set_tool = Some(ToolKind::Text);
-                            }
-                            if ui
-                                .selectable_label(state.readback().active_tool() == ToolKind::Select, "Select")
-                                .clicked()
-                            {
-                                actions.set_tool = Some(ToolKind::Select);
-                            }
-                            if let Some(msg) = state.readback().toast().current() {
-                                ui.separator();
-                                ui.label(egui::RichText::new(msg).small().color(TEXT_MUTED));
-                            }
-                        });
-                    }
-                });
-            };
-
-            if compact_ui {
-                egui::ScrollArea::horizontal()
-                    .id_salt("sloppaint_top_bar_scroll")
-                    .scroll_source(egui::scroll_area::ScrollSource::ALL)
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                    .show(ui, |ui| {
-                        draw_row(ui, state, timeline, mesh_3d, selection, overlay, actions);
+                                    },
+                                );
+                            });
                     });
-            } else {
-                draw_row(ui, state, timeline, mesh_3d, selection, overlay, actions);
-            }
+                } else {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if draw_gradient_button(ui, "Export", egui::vec2(76.0, 26.0), 8)
+                            .on_hover_text("Export PNG, PSD, or Animation")
+                            .clicked()
+                        {
+                            state.view.show_export_menu = !state.view.show_export_menu;
+                        }
+                        if ui
+                            .selectable_label(state.palm_rejection, "Palm Rej")
+                            .on_hover_text("Toggle Palm Rejection (stylus-only drawing)")
+                            .clicked()
+                        {
+                            state.palm_rejection = !state.palm_rejection;
+                        }
+                        if state.studio_mode == StudioMode::TexturePaint3D {
+                            if ui
+                                .small_button("Reset Cam")
+                                .on_hover_text("Frame 3D model camera")
+                                .clicked()
+                            {
+                                actions.reset_camera_3d_tex = true;
+                            }
+                            if ui
+                                .selectable_label(state.tex_paint_show_uv_2d, "2D UV")
+                                .on_hover_text("Switch between 3D mesh paint and flat 2D UV atlas")
+                                .clicked()
+                            {
+                                state.tex_paint_show_uv_2d = !state.tex_paint_show_uv_2d;
+                            }
+                            if ui
+                                .small_button("Save .3dslop")
+                                .on_hover_text("Save 3D texture paint project (.3dslop)")
+                                .clicked()
+                            {
+                                actions.save_3dslop_dialog = true;
+                            }
+                            if ui
+                                .selectable_label(state.view.show_3d_scene_panel, "3D Panel")
+                                .on_hover_text("Open floating Parts, Blendshapes, Light & AO panel")
+                                .clicked()
+                            {
+                                state.view.show_3d_scene_panel = !state.view.show_3d_scene_panel;
+                            }
+                        } else {
+                            if ui
+                                .selectable_label(state.view.show_rulers_3d_window, "3D/Rulers")
+                                .on_hover_text("Toggle Perspective Rulers, Symmetry & 3D Mannequin")
+                                .clicked()
+                            {
+                                state.view.show_rulers_3d_window =
+                                    !state.view.show_rulers_3d_window;
+                            }
+                            if ui
+                                .selectable_label(state.view.show_timeline_bar, "Timeline")
+                                .on_hover_text("Toggle bottom animation timeline bar")
+                                .clicked()
+                            {
+                                state.view.show_timeline_bar = !state.view.show_timeline_bar;
+                            }
+                        }
+                        if icon_action_button(
+                            ui,
+                            overlay.redo_count > 0,
+                            egui::vec2(28.0, 24.0),
+                            |p, r, fg| draw_undo_redo_glyph(p, r, fg, true),
+                        )
+                        .on_hover_text("Redo (Ctrl+Y)")
+                        .clicked()
+                        {
+                            actions.redo = true;
+                        }
+                        if icon_action_button(
+                            ui,
+                            overlay.undo_count > 0,
+                            egui::vec2(28.0, 24.0),
+                            |p, r, fg| draw_undo_redo_glyph(p, r, fg, false),
+                        )
+                        .on_hover_text("Undo (Ctrl+Z)")
+                        .clicked()
+                        {
+                            actions.undo = true;
+                        }
+                        ui.separator();
+                        if ui
+                            .small_button("Fit")
+                            .on_hover_text("Fit canvas to window")
+                            .clicked()
+                        {
+                            actions.reset_view = true;
+                        }
+                        if !selection.is_empty() {
+                            if ui
+                                .small_button("Del Sel")
+                                .on_hover_text("Delete selected pixels")
+                                .clicked()
+                            {
+                                actions.delete_selected = true;
+                            }
+                            if ui
+                                .small_button("Fill Sel")
+                                .on_hover_text("Fill selection with active pigment")
+                                .clicked()
+                            {
+                                actions.fill_selection = true;
+                            }
+                        }
+                        if ui
+                            .selectable_label(
+                                state.readback().active_tool() == ToolKind::Transform,
+                                "Transform",
+                            )
+                            .clicked()
+                        {
+                            actions.set_tool = Some(ToolKind::Transform);
+                        }
+                        if ui
+                            .selectable_label(
+                                state.readback().active_tool() == ToolKind::Text,
+                                "Text",
+                            )
+                            .clicked()
+                        {
+                            actions.set_tool = Some(ToolKind::Text);
+                        }
+                        if ui
+                            .selectable_label(
+                                state.readback().active_tool() == ToolKind::Select,
+                                "Select",
+                            )
+                            .clicked()
+                        {
+                            actions.set_tool = Some(ToolKind::Select);
+                        }
+                        if let Some(msg) = state.readback().toast().current() {
+                            ui.separator();
+                            ui.label(egui::RichText::new(msg).small().color(TEXT_MUTED));
+                        }
+                    });
+                }
+            });
         });
 }
 
@@ -4635,7 +4839,9 @@ fn draw_status_toast(
     }
     ctx.request_repaint_after(std::time::Duration::from_millis(250));
 
-    let y_off = if compact_ui || state.view.show_timeline_bar {
+    let y_off = if compact_ui {
+        -132.0
+    } else if state.view.show_timeline_bar {
         -56.0
     } else {
         -16.0
@@ -4839,6 +5045,19 @@ fn draw_brush_editor_contents(
                 egui::Slider::new(&mut state.brush_dynamics.stabilization, 0.0..=1.0)
                     .text("Smoothing"),
             );
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Mode").small().color(TEXT_MUTED));
+                ui.selectable_value(
+                    &mut state.brush_dynamics.smoothing_mode,
+                    SmoothingMode::MovingAverage,
+                    "Moving Avg",
+                );
+                ui.selectable_value(
+                    &mut state.brush_dynamics.smoothing_mode,
+                    SmoothingMode::PulledString,
+                    "Pulled String",
+                );
+            });
             ui.add(egui::Slider::new(&mut state.brush.flow, 0.02..=1.0).text("Flow"));
             ui.add(egui::Slider::new(&mut state.brush.hardness, 0.0..=1.0).text("Hardness"));
             ui.add(egui::Slider::new(&mut state.brush.spacing_ratio, 0.02..=2.0).text("Spacing"));
@@ -6306,6 +6525,22 @@ fn draw_canvas_overlay(ctx: &egui::Context, overlay: &CanvasOverlay) {
         }
     }
 
+    if let Some((anchor_s, raw_s, radius_s)) = overlay.pulled_string_tether {
+        let a_pt = to_pt(anchor_s);
+        let r_pt = to_pt(raw_s);
+        let rad = (radius_s / ppp).max(2.0);
+        painter.circle_stroke(
+            a_pt,
+            rad,
+            egui::Stroke::new(
+                1.0,
+                egui::Color32::from_rgba_unmultiplied(164, 128, 255, 95),
+            ),
+        );
+        painter.line_segment([a_pt, r_pt], egui::Stroke::new(1.6, ACCENT_VIOLET_BRIGHT));
+        painter.circle_filled(a_pt, 3.0, ACCENT_VIOLET_BRIGHT);
+    }
+
     if overlay.show_brush_ring
         && let Some(pos) = overlay.cursor_screen_pos
     {
@@ -6794,6 +7029,218 @@ fn mobile_drawer_window(
     }
 }
 
+fn compact_param_label(spec: &ToolParamSpec) -> &'static str {
+    if spec.hud_label == "Brush Size" {
+        "Size"
+    } else {
+        spec.hud_label
+    }
+}
+
+fn format_compact_param_value(spec: &ToolParamSpec, val: f32) -> String {
+    if spec.max <= 1.0 + 1e-4 {
+        format!("{}%", (val * 100.0).round() as i32)
+    } else {
+        format!("{}", val.round() as i32)
+    }
+}
+
+fn draw_compact_param_slider(ui: &mut egui::Ui, state: &mut StudioState, spec: &ToolParamSpec) {
+    let val = tool_param_mut(state, spec.field);
+    let label = compact_param_label(spec);
+    let value_str = format_compact_param_value(spec, *val);
+    let span = (spec.max - spec.min).max(1e-5);
+    let mut t = ((*val - spec.min) / span).clamp(0.0, 1.0);
+
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(label).size(11.5).color(TEXT_MUTED));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(value_str)
+                        .size(11.5)
+                        .color(TEXT_PRIMARY),
+                );
+            });
+        });
+
+        let avail_w = ui.available_width().max(48.0);
+        let (rect, resp) =
+            ui.allocate_exact_size(egui::vec2(avail_w, 22.0), egui::Sense::click_and_drag());
+        let pad_x = 8.0;
+        let track_left = rect.left() + pad_x;
+        let track_right = (rect.right() - pad_x).max(track_left + 1.0);
+        let track_w = track_right - track_left;
+
+        if (resp.dragged() || resp.clicked())
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            t = ((pos.x - track_left) / track_w).clamp(0.0, 1.0);
+            *val = (spec.min + t * span).clamp(spec.min, spec.max);
+        }
+
+        if ui.is_rect_visible(rect) {
+            let p = ui.painter();
+            let cy = rect.center().y;
+            let track_rect = egui::Rect::from_min_max(
+                egui::pos2(track_left, cy - 2.2),
+                egui::pos2(track_right, cy + 2.2),
+            );
+            p.rect_filled(track_rect, 2.2, egui::Color32::from_rgb(76, 82, 104));
+
+            let thumb_x = track_left + t * track_w;
+            if thumb_x > track_left + 1.0 {
+                let fill_rect = egui::Rect::from_min_max(
+                    egui::pos2(track_left, cy - 2.2),
+                    egui::pos2(thumb_x, cy + 2.2),
+                );
+                add_h_gradient_quad(p, fill_rect, ACCENT_INDIGO, ACCENT_VIOLET);
+            }
+
+            let thumb_c = egui::pos2(thumb_x, cy);
+            p.circle_filled(thumb_c, 7.8, egui::Color32::from_rgb(38, 44, 64));
+            p.circle_stroke(
+                thumb_c,
+                7.8,
+                egui::Stroke::new(2.0, egui::Color32::from_rgb(206, 212, 228)),
+            );
+        }
+    });
+}
+
+fn draw_compact_tab_glyph(
+    p: &egui::Painter,
+    rect: egui::Rect,
+    tab: MobileDrawerTab,
+    fg: egui::Color32,
+    swatch_col: egui::Color32,
+) {
+    let c = rect.center();
+    let st = egui::Stroke::new(1.7, fg);
+    match tab {
+        MobileDrawerTab::Tools => {
+            // Diagonal pen nib / pencil icon matching Tools tab.
+            p.line_segment(
+                [
+                    egui::pos2(c.x - 5.5, c.y + 5.5),
+                    egui::pos2(c.x + 5.5, c.y - 5.5),
+                ],
+                egui::Stroke::new(2.2, fg),
+            );
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(c.x - 7.5, c.y + 7.5),
+                    egui::pos2(c.x - 3.5, c.y + 6.5),
+                    egui::pos2(c.x - 6.5, c.y + 3.5),
+                ],
+                fg,
+                egui::Stroke::NONE,
+            ));
+        }
+        MobileDrawerTab::Brush => {
+            // Three vertical slider faders matching Brush Settings tab.
+            for (dx, knob_y) in [(-5.5, -2.5), (0.0, 3.0), (5.5, -1.0)] {
+                let x = c.x + dx;
+                p.line_segment([egui::pos2(x, c.y - 7.5), egui::pos2(x, c.y + 7.5)], st);
+                p.line_segment(
+                    [
+                        egui::pos2(x - 2.3, c.y + knob_y),
+                        egui::pos2(x + 2.3, c.y + knob_y),
+                    ],
+                    egui::Stroke::new(2.4, fg),
+                );
+            }
+        }
+        MobileDrawerTab::Color => {
+            // Live primary color circle with crisp outer ring matching Colors tab.
+            p.circle_filled(c, 8.2, swatch_col);
+            p.circle_stroke(c, 8.2, egui::Stroke::new(1.8, fg));
+        }
+        MobileDrawerTab::Palettes => {
+            // 2x2 rounded square grid matching Palettes tab.
+            for sx in [-4.5f32, 4.5] {
+                for sy in [-4.5f32, 4.5] {
+                    let sq = egui::Rect::from_center_size(
+                        egui::pos2(c.x + sx, c.y + sy),
+                        egui::vec2(6.2, 6.2),
+                    );
+                    p.rect_stroke(sq, 1.4, st, egui::StrokeKind::Inside);
+                }
+            }
+        }
+        MobileDrawerTab::Layers => {
+            // Stacked isometric layer diamonds matching Layers tab.
+            let top = vec![
+                egui::pos2(c.x, c.y - 7.5),
+                egui::pos2(c.x + 8.0, c.y - 3.0),
+                egui::pos2(c.x, c.y + 1.5),
+                egui::pos2(c.x - 8.0, c.y - 3.0),
+            ];
+            p.add(egui::Shape::closed_line(top, st));
+            for dy in [3.8, 7.2] {
+                p.add(egui::Shape::line(
+                    vec![
+                        egui::pos2(c.x - 8.0, c.y - 3.0 + dy),
+                        egui::pos2(c.x, c.y + 1.5 + dy),
+                        egui::pos2(c.x + 8.0, c.y - 3.0 + dy),
+                    ],
+                    st,
+                ));
+            }
+        }
+        MobileDrawerTab::More => {
+            // Three horizontal dots matching More tab.
+            for dx in [-5.5, 0.0, 5.5] {
+                p.circle_filled(egui::pos2(c.x + dx, c.y), 1.8, fg);
+            }
+        }
+        MobileDrawerTab::Closed => {}
+    }
+}
+
+fn draw_compact_bottom_tab(
+    ui: &mut egui::Ui,
+    tab: MobileDrawerTab,
+    label: &str,
+    active: bool,
+    swatch_col: egui::Color32,
+) -> egui::Response {
+    let w = ui.available_width().max(42.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 46.0), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        if active {
+            p.rect_filled(rect.shrink2(egui::vec2(2.0, 1.0)), 8.0, ACCENT_SOFT);
+        } else if resp.hovered() {
+            p.rect_filled(rect.shrink2(egui::vec2(2.0, 1.0)), 8.0, HOVER_FILL);
+        }
+        let fg = if active {
+            ACCENT_VIOLET_BRIGHT
+        } else {
+            TEXT_PRIMARY
+        };
+        let label_col = if active {
+            ACCENT_VIOLET_BRIGHT
+        } else {
+            TEXT_MUTED
+        };
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.center().x, rect.top() + 14.0),
+            egui::vec2(22.0, 22.0),
+        );
+        draw_compact_tab_glyph(p, icon_rect, tab, fg, swatch_col);
+        p.text(
+            egui::pos2(rect.center().x, rect.top() + 34.5),
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(10.0),
+            label_col,
+        );
+    }
+    resp
+}
+
 fn draw_mobile_compact_chrome(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
@@ -6805,83 +7252,86 @@ fn draw_mobile_compact_chrome(
 ) {
     let screen = ctx.content_rect();
     let is_portrait = screen.width() < 600.0;
-    let bottom_frame = egui::Frame::new()
-        .fill(BG_TOP_BAR)
-        .stroke(egui::Stroke::new(1.0, BORDER_CARD))
-        .inner_margin(egui::Margin::symmetric(6, 3));
-    egui::Panel::bottom("sloppaint_mobile_bottom_bar")
-        .frame(bottom_frame)
-        .show(ui, |ui| {
-            egui::ScrollArea::horizontal()
-                .id_salt("sloppaint_mobile_bottom_scroll")
-                .scroll_source(egui::scroll_area::ScrollSource::ALL)
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                .show(ui, |ui| {
+    let active_tool = state.readback().active_tool();
+    let specs = tool_param_specs(active_tool);
+    let swatch = state.picker.primary.to_srgb_u8();
+    let primary_swatch = egui::Color32::from_rgb(swatch[0], swatch[1], swatch[2]);
+
+    if !selection.is_empty() {
+        egui::Area::new(egui::Id::unique("sloppaint_mobile_selection_bar"))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -118.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                dock_card_frame(8, 4).show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        let tool_btn_label =
-                            format!("{} v", short_tool_name(state.readback().active_tool()));
-                        if ui
-                            .selectable_label(
-                                state.view.mobile_drawer_tab == MobileDrawerTab::Tools,
-                                tool_btn_label,
-                            )
-                            .on_hover_text("Open Tools & Tool Settings menu")
-                            .clicked()
-                        {
-                            state.view.mobile_drawer_tab =
-                                if state.view.mobile_drawer_tab == MobileDrawerTab::Tools {
-                                    MobileDrawerTab::Closed
-                                } else {
-                                    MobileDrawerTab::Tools
-                                };
+                        if ui.small_button("Del Sel").clicked() {
+                            actions.delete_selected = true;
                         }
-                        if ui
-                            .selectable_label(
-                                state.view.mobile_drawer_tab == MobileDrawerTab::Brush,
-                                "Brush v",
-                            )
-                            .on_hover_text("Open Brushes & Grain settings menu")
-                            .clicked()
-                        {
-                            state.view.mobile_drawer_tab =
-                                if state.view.mobile_drawer_tab == MobileDrawerTab::Brush {
-                                    MobileDrawerTab::Closed
-                                } else {
-                                    MobileDrawerTab::Brush
-                                };
+                        if ui.small_button("Fill Sel").clicked() {
+                            actions.fill_selection = true;
                         }
-                        ui.separator();
-                        for spec in tool_param_specs(state.readback().active_tool())
-                            .iter()
-                            .take(2)
-                        {
-                            draw_tool_param_control(ui, state, spec, true);
-                        }
-                        ui.separator();
-                        for (tab, label) in [
-                            (MobileDrawerTab::Color, "Color"),
-                            (MobileDrawerTab::Palettes, "Palettes"),
-                            (MobileDrawerTab::Layers, "Layers"),
-                            (MobileDrawerTab::More, "More v"),
-                        ] {
-                            let active = state.view.mobile_drawer_tab == tab;
-                            if ui.selectable_label(active, label).clicked() {
-                                state.view.mobile_drawer_tab =
-                                    if active { MobileDrawerTab::Closed } else { tab };
-                            }
+                        if ui.small_button("Deselect").clicked() {
+                            actions.clear_selection = true;
                         }
                     });
                 });
+            });
+    }
+
+    let bottom_frame = egui::Frame::new()
+        .fill(BG_TOP_BAR)
+        .stroke(egui::Stroke::new(1.0, BORDER_CARD))
+        .inner_margin(egui::Margin::symmetric(10, 6));
+    egui::Panel::bottom("sloppaint_mobile_bottom_bar")
+        .frame(bottom_frame)
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                if specs.len() >= 2 {
+                    ui.columns(2, |cols| {
+                        draw_compact_param_slider(&mut cols[0], state, &specs[0]);
+                        draw_compact_param_slider(&mut cols[1], state, &specs[1]);
+                    });
+                } else if let Some(spec) = specs.first() {
+                    draw_compact_param_slider(ui, state, spec);
+                }
+
+                ui.columns(6, |cols| {
+                    let tabs = [
+                        (MobileDrawerTab::Tools, "Tools"),
+                        (MobileDrawerTab::Brush, "Brush\nSettings"),
+                        (MobileDrawerTab::Color, "Colors"),
+                        (MobileDrawerTab::Palettes, "Palettes"),
+                        (MobileDrawerTab::Layers, "Layers"),
+                        (MobileDrawerTab::More, "More"),
+                    ];
+                    for (idx, (tab, label)) in tabs.into_iter().enumerate() {
+                        let active = state.view.mobile_drawer_tab == tab;
+                        if draw_compact_bottom_tab(
+                            &mut cols[idx],
+                            tab,
+                            label,
+                            active,
+                            primary_swatch,
+                        )
+                        .clicked()
+                        {
+                            state.view.mobile_drawer_tab =
+                                if active { MobileDrawerTab::Closed } else { tab };
+                        }
+                    }
+                });
+            });
         });
 
-    let drawer_h = (screen.height() * 0.52).clamp(180.0, 340.0);
+    let drawer_h = (screen.height() * 0.50).clamp(180.0, 340.0);
     let drawer_w = (screen.width() - 16.0).clamp(224.0, 316.0);
     let default_x = if is_portrait {
         ((screen.width() - drawer_w) * 0.5).max(8.0)
     } else {
         (screen.width() - drawer_w - 8.0).max(8.0)
     };
-    let default_y = (screen.height() - drawer_h - 82.0).max(40.0);
+    let default_y = (screen.height() - drawer_h - 134.0).max(52.0);
     let drawer_layout = (drawer_w, drawer_h, [default_x, default_y]);
 
     match state.view.mobile_drawer_tab {
@@ -8535,6 +8985,49 @@ mod tests {
                 wrap_diff < 1e-5,
                 "star vertex {i} angle mismatch: {wrap_diff}"
             );
+        }
+    }
+
+    #[test]
+    fn mobile_compact_ui_renders_across_phone_and_tablet_viewports() {
+        let ctx = crate::sloppaint_egui_context();
+        for (w, h, tab) in [
+            (390.0f32, 844.0f32, MobileDrawerTab::Closed),
+            (390.0, 844.0, MobileDrawerTab::Brush),
+            (844.0, 390.0, MobileDrawerTab::Color),
+        ] {
+            let mut state = StudioState::default();
+            state.view.show_home_screen = false;
+            state.view.mobile_compact_ui = Some(true);
+            state.view.mobile_drawer_tab = tab;
+            let mut doc = Document::new(64, 64).unwrap();
+            let mut timeline = Timeline::new(2, 12.0).unwrap();
+            let mut mesh_3d = rulers_3d::builtin_mannequin();
+            let selection = SelectionMask::default();
+            let overlay = CanvasOverlay::default();
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(w, h),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let _ = draw_studio_ui(
+                    ui,
+                    &mut state,
+                    &mut doc,
+                    &mut timeline,
+                    &mut mesh_3d,
+                    &selection,
+                    &overlay,
+                );
+            });
+            assert!(
+                !out.shapes.is_empty(),
+                "expected compact mobile UI shapes for {w}x{h} tab={tab:?}"
+            );
+            out.textures_delta.clear();
         }
     }
 }

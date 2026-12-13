@@ -2,17 +2,18 @@
 //! brush presets, dynamics, tip/grain bitmaps, and pack source tags across sessions.
 
 use crate::preset::{BrushDynamics, BrushIoError, BrushSourceFormat, ImportedBrush, TipBitmap};
-use paint_core::wet_paint::BrushPresetParams;
+use paint_core::{SmoothingMode, wet_paint::BrushPresetParams};
 use std::path::Path;
 
-const MAGIC: &[u8; 6] = b"SLOPB\x01";
+const MAGIC_V1: &[u8; 6] = b"SLOPB\x01";
+const MAGIC_V2: &[u8; 6] = b"SLOPB\x02";
 
 /// Serializes brush presets and optional source file paths into a portable `.slopb` byte buffer.
 pub fn encode_brush_library(
     items: &[(ImportedBrush, Option<String>)],
 ) -> Result<Vec<u8>, BrushIoError> {
     let mut out = Vec::new();
-    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(MAGIC_V2);
     let count = u32::try_from(items.len()).map_err(|_| BrushIoError::Overflow("preset count"))?;
     out.extend_from_slice(&count.to_le_bytes());
 
@@ -48,12 +49,16 @@ pub fn encode_brush_library(
 pub fn decode_brush_library(
     bytes: &[u8],
 ) -> Result<Vec<(ImportedBrush, Option<String>)>, BrushIoError> {
-    if !bytes.starts_with(MAGIC) {
+    let version = if bytes.starts_with(MAGIC_V2) {
+        2u8
+    } else if bytes.starts_with(MAGIC_V1) {
+        1u8
+    } else {
         return Err(BrushIoError::InvalidHeader);
-    }
+    };
     let mut cur = Cursor {
         data: bytes,
-        pos: MAGIC.len(),
+        pos: MAGIC_V2.len(),
     };
     let count = cur.read_u32()? as usize;
     if count > 10_000 {
@@ -79,7 +84,7 @@ pub fn decode_brush_library(
             pressure_flow_curve: cur.read_f32()?,
         };
 
-        let dynamics = read_dynamics(&mut cur)?;
+        let dynamics = read_dynamics(&mut cur, version)?;
         let tip = read_opt_tip(&mut cur)?;
         let texture = read_opt_tip(&mut cur)?;
         out.push((
@@ -224,9 +229,14 @@ fn write_dynamics(out: &mut Vec<u8>, d: &BrushDynamics) {
     ] {
         out.extend_from_slice(&v.to_le_bytes());
     }
+    let sm = match d.smoothing_mode {
+        SmoothingMode::MovingAverage => 0u8,
+        SmoothingMode::PulledString => 1u8,
+    };
+    out.push(sm);
 }
 
-fn read_dynamics(cur: &mut Cursor<'_>) -> Result<BrushDynamics, BrushIoError> {
+fn read_dynamics(cur: &mut Cursor<'_>, version: u8) -> Result<BrushDynamics, BrushIoError> {
     let source_format = match cur.read_u8()? {
         0 => BrushSourceFormat::Abr,
         1 => BrushSourceFormat::Sut,
@@ -243,7 +253,7 @@ fn read_dynamics(cur: &mut Cursor<'_>) -> Result<BrushDynamics, BrushIoError> {
     let scatter_both_axes = cur.read_bool()?;
     let grain_moving = cur.read_bool()?;
     let grain_invert = cur.read_bool()?;
-    Ok(BrushDynamics {
+    let mut out = BrushDynamics {
         source_format,
         angle_deg: cur.read_f32()?,
         follow_direction,
@@ -255,6 +265,7 @@ fn read_dynamics(cur: &mut Cursor<'_>) -> Result<BrushDynamics, BrushIoError> {
         flip_y_jitter,
         anti_alias,
         stabilization: cur.read_f32()?,
+        smoothing_mode: SmoothingMode::MovingAverage,
         taper_start: cur.read_f32()?,
         taper_end: cur.read_f32()?,
         taper_size: cur.read_f32()?,
@@ -278,7 +289,15 @@ fn read_dynamics(cur: &mut Cursor<'_>) -> Result<BrushDynamics, BrushIoError> {
         grain_moving,
         grain_invert,
         wet_edges: cur.read_f32()?,
-    })
+    };
+    if version >= 2 {
+        out.smoothing_mode = match cur.read_u8()? {
+            0 => SmoothingMode::MovingAverage,
+            1 => SmoothingMode::PulledString,
+            _ => return Err(BrushIoError::InvalidHeader),
+        };
+    }
+    Ok(out)
 }
 
 struct Cursor<'a> {
@@ -344,6 +363,7 @@ mod tests {
         let mut dyn_a = BrushDynamics::for_format(BrushSourceFormat::Procreate);
         dyn_a.angle_deg = -35.0;
         dyn_a.stabilization = 0.72;
+        dyn_a.smoothing_mode = SmoothingMode::PulledString;
         dyn_a.wet_edges = 0.45;
         dyn_a.grain_moving = true;
         let tip = TipBitmap::new(2, 2, vec![0.1, 0.4, 0.8, 1.0]).unwrap();
@@ -363,10 +383,34 @@ mod tests {
         };
         let encoded =
             encode_brush_library(&[(brush.clone(), Some("/packs/ink.brush".to_string()))]).unwrap();
+        assert!(encoded.starts_with(MAGIC_V2));
         let decoded = decode_brush_library(&encoded).unwrap();
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].0, brush);
         assert_eq!(decoded[0].1.as_deref(), Some("/packs/ink.brush"));
+    }
+
+    #[test]
+    fn slopb_v1_fixture_decodes_with_default_moving_average() {
+        let brush = ImportedBrush {
+            name: "Legacy".to_string(),
+            uuid: None,
+            params: BrushPresetParams::default(),
+            dynamics: BrushDynamics::for_format(BrushSourceFormat::Abr),
+            tip: None,
+            texture: None,
+        };
+        let mut v1 = encode_brush_library(&[(brush.clone(), None)]).unwrap();
+        v1[..6].copy_from_slice(MAGIC_V1);
+        // Strip the trailing v2 smoothing_mode byte before tip=0, texture=0.
+        let sm_idx = v1.len() - 3;
+        v1.remove(sm_idx);
+        let decoded = decode_brush_library(&v1).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(
+            decoded[0].0.dynamics.smoothing_mode,
+            SmoothingMode::MovingAverage
+        );
     }
 
     #[test]

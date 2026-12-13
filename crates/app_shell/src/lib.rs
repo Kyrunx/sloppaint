@@ -743,14 +743,20 @@ impl ApplicationHandler for App {
                         }
                     }
                     GestureOutput::TwoFingerTapUndo => {
-                        self.painting = false;
+                        if self.painting {
+                            self.painting = false;
+                            renderer.cancel_stroke();
+                        }
                         if should_allow_touch_history_shortcut(renderer.is_editing()) {
                             renderer.undo();
                             renderer.set_status("2-Finger Tap: Undo".to_string());
                         }
                     }
                     GestureOutput::ThreeFingerTapRedo => {
-                        self.painting = false;
+                        if self.painting {
+                            self.painting = false;
+                            renderer.cancel_stroke();
+                        }
                         if should_allow_touch_history_shortcut(renderer.is_editing()) {
                             renderer.redo();
                             renderer.set_status("3-Finger Tap: Redo".to_string());

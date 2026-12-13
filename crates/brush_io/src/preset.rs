@@ -1,6 +1,7 @@
 //! Shared data model, tip bitmaps, comprehensive brush settings (Photoshop/CSP/Procreate),
 //! and typed errors for `.abr`, `.sut`, `.brush`, and `.brushset` import.
 
+use paint_core::SmoothingMode;
 use paint_core::wet_paint::BrushPresetParams;
 use png::{ColorType, Decoder, Transformations};
 use thiserror::Error;
@@ -382,6 +383,8 @@ pub struct BrushDynamics {
     pub anti_alias: bool,
     /// Stroke cursor stabilization / Procreate StreamLine (`0.0..=1.0`).
     pub stabilization: f32,
+    /// Smoothing algorithm (`MovingAverage` or `PulledString`).
+    pub smoothing_mode: SmoothingMode,
     /// Start-of-stroke taper length ratio (`0.0..=1.0`).
     pub taper_start: f32,
     /// End-of-stroke taper length ratio (`0.0..=1.0`).
@@ -446,6 +449,7 @@ impl BrushDynamics {
             flip_y_jitter: false,
             anti_alias: true,
             stabilization: 0.0,
+            smoothing_mode: SmoothingMode::MovingAverage,
             taper_start: 0.0,
             taper_end: 0.0,
             taper_size: 0.2,

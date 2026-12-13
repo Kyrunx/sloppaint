@@ -1,6 +1,8 @@
 //! Stroke geometry: centripetal Catmull-Rom interpolation with arc-length
 //! even dab spacing and pure CPU dab dynamics expansion.
 
+use std::collections::VecDeque;
+
 use glam::Vec2;
 
 use crate::{
@@ -333,6 +335,189 @@ pub fn sample_wet_surface(grid: &TileGrid, px: i32, py: i32) -> Option<WetSurfac
         wetness: medium.wetness * pixel[3].clamp(0.0, 1.0),
         pigment: pixel,
     })
+}
+
+/// Brush cursor smoothing strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SmoothingMode {
+    /// Distance-normalized weighted moving average over recent samples.
+    #[default]
+    MovingAverage,
+    /// Deadzone tether that keeps the brush stationary until pulled beyond string radius.
+    PulledString,
+}
+
+/// Maximum pulled-string tether length in screen-equivalent pixels at `stabilization = 1.0`.
+const MAX_PULLED_STRING_PX: f32 = 96.0;
+
+/// Stateful brush stabilizer supporting Moving Average and Pulled String modes.
+#[derive(Debug, Clone)]
+pub struct StrokeStabilizer {
+    mode: SmoothingMode,
+    amount: f32,
+    canvas_per_screen_px: f32,
+    anchor: Vec2,
+    last_raw: Vec2,
+    samples: VecDeque<Vec2>,
+}
+
+impl StrokeStabilizer {
+    /// Initializes a stabilizer anchored at `initial_pos`.
+    #[must_use]
+    pub fn new(
+        initial_pos: Vec2,
+        mode: SmoothingMode,
+        amount: f32,
+        canvas_per_screen_px: f32,
+    ) -> Self {
+        let safe_pos = if initial_pos.is_finite() {
+            initial_pos
+        } else {
+            Vec2::ZERO
+        };
+        let safe_amount = if amount.is_finite() {
+            amount.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let safe_scale = if canvas_per_screen_px.is_finite() && canvas_per_screen_px > 0.0 {
+            canvas_per_screen_px.clamp(0.01, 100.0)
+        } else {
+            1.0
+        };
+        let mut samples = VecDeque::with_capacity(24);
+        samples.push_back(safe_pos);
+        Self {
+            mode,
+            amount: safe_amount,
+            canvas_per_screen_px: safe_scale,
+            anchor: safe_pos,
+            last_raw: safe_pos,
+            samples,
+        }
+    }
+
+    /// Current stabilized brush position in canvas space.
+    #[must_use]
+    pub fn anchor(&self) -> Vec2 {
+        self.anchor
+    }
+
+    /// Active smoothing mode.
+    #[must_use]
+    pub fn mode(&self) -> SmoothingMode {
+        self.mode
+    }
+
+    /// Pulled-string deadzone radius in canvas pixels (`0.0` when disabled or Moving Average).
+    #[must_use]
+    pub fn string_radius_canvas(&self) -> f32 {
+        if self.mode == SmoothingMode::PulledString && self.amount > 0.001 {
+            self.amount * MAX_PULLED_STRING_PX * self.canvas_per_screen_px
+        } else {
+            0.0
+        }
+    }
+
+    /// Returns `(brush_anchor, raw_cursor, string_radius_canvas)` when Pulled String is active.
+    #[must_use]
+    pub fn tether(&self) -> Option<(Vec2, Vec2, f32)> {
+        let r = self.string_radius_canvas();
+        if r > 0.001 {
+            Some((self.anchor, self.last_raw, r))
+        } else {
+            None
+        }
+    }
+
+    fn moving_average_window(&self) -> usize {
+        1 + (self.amount * 31.0).round() as usize
+    }
+
+    /// Feeds a raw pointer position and returns zero or more stabilized stroke points to emit.
+    pub fn update(&mut self, raw: Vec2) -> Vec<Vec2> {
+        if !raw.is_finite() {
+            return Vec::new();
+        }
+        if self.amount <= 0.001 {
+            self.last_raw = raw;
+            self.anchor = raw;
+            return vec![raw];
+        }
+        match self.mode {
+            SmoothingMode::PulledString => {
+                self.last_raw = raw;
+                let radius = self.string_radius_canvas();
+                let delta = raw - self.anchor;
+                let dist = delta.length();
+                if dist <= radius {
+                    return Vec::new();
+                }
+                let next = raw - (delta / dist) * radius;
+                self.anchor = next;
+                vec![next]
+            }
+            SmoothingMode::MovingAverage => {
+                let step = (2.0 * self.canvas_per_screen_px).max(0.25);
+                let delta = raw - self.last_raw;
+                let dist = delta.length();
+                if dist < step * 0.2 {
+                    return Vec::new();
+                }
+                let sub_steps = ((dist / step).ceil() as usize).clamp(1, 64);
+                let win_len = self.moving_average_window();
+                let emit_thresh = (0.6 * self.canvas_per_screen_px).max(0.15);
+                let mut emitted = Vec::new();
+                for i in 1..=sub_steps {
+                    let pt = self.last_raw.lerp(raw, i as f32 / sub_steps as f32);
+                    self.samples.push_back(pt);
+                    while self.samples.len() > win_len {
+                        self.samples.pop_front();
+                    }
+                    let avg = uniform_sample_average(&self.samples);
+                    if avg.distance(self.anchor) >= emit_thresh {
+                        self.anchor = avg;
+                        emitted.push(avg);
+                    }
+                }
+                self.last_raw = raw;
+                emitted
+            }
+        }
+    }
+
+    /// Flushes remaining buffered curve lag at stroke lift (Moving Average only).
+    pub fn finish(&mut self) -> Vec<Vec2> {
+        if self.amount <= 0.001 || self.mode != SmoothingMode::MovingAverage {
+            return Vec::new();
+        }
+        let emit_thresh = (0.6 * self.canvas_per_screen_px).max(0.15);
+        let mut emitted = Vec::new();
+        while self.samples.len() > 1 {
+            self.samples.pop_front();
+            let avg = uniform_sample_average(&self.samples);
+            if avg.distance(self.anchor) >= emit_thresh || self.samples.len() == 1 {
+                self.anchor = avg;
+                emitted.push(avg);
+            }
+        }
+        if self.anchor.distance(self.last_raw) >= emit_thresh {
+            self.anchor = self.last_raw;
+            emitted.push(self.last_raw);
+        }
+        emitted
+    }
+}
+
+fn uniform_sample_average(samples: &VecDeque<Vec2>) -> Vec2 {
+    if samples.is_empty() {
+        return Vec2::ZERO;
+    }
+    let mut sum = Vec2::ZERO;
+    for &p in samples {
+        sum += p;
+    }
+    sum / (samples.len() as f32)
 }
 
 /// Blends stroke input smoothly toward `raw` according to `stabilization` (`0..=1`).
@@ -926,5 +1111,55 @@ mod tests {
             dabs.iter()
                 .all(|d| d.pos[0].is_finite() && d.pos[1].is_finite())
         );
+    }
+
+    #[test]
+    fn moving_average_stabilizer_smooths_jitter_and_finishes_to_end() {
+        let mut stab =
+            StrokeStabilizer::new(Vec2::new(0.0, 0.0), SmoothingMode::MovingAverage, 0.85, 1.0);
+        let mut during = vec![stab.anchor()];
+        for i in 1..=20 {
+            let y_jitter = if i % 2 == 0 { 8.0 } else { -8.0 };
+            during.extend(stab.update(Vec2::new(i as f32 * 5.0, y_jitter)));
+        }
+        let tail = stab.finish();
+        assert!(!tail.is_empty());
+
+        // Smoothed y-deviation stays strictly inside raw +-8.0 oscillation.
+        let max_abs_y = during.iter().map(|p| p.y.abs()).fold(0.0f32, f32::max);
+        assert!(
+            max_abs_y < 4.5,
+            "expected moving average to damp +-8 jitter, got {max_abs_y}"
+        );
+        let last = tail.last().copied().unwrap();
+        assert!(
+            last.distance(Vec2::new(100.0, 8.0)) < 1.0,
+            "expected finish() to converge cleanly to final raw point, got {last:?}"
+        );
+    }
+
+    #[test]
+    fn pulled_string_stabilizer_holds_deadzone_then_pulls_taut() {
+        let mut stab = StrokeStabilizer::new(Vec2::ZERO, SmoothingMode::PulledString, 0.5, 1.0);
+        let r = stab.string_radius_canvas();
+        assert!((r - 48.0).abs() < 1e-4);
+
+        // Inside deadzone radius -> stationary, no emitted points, tether exposed.
+        assert!(stab.update(Vec2::new(20.0, 0.0)).is_empty());
+        assert!(stab.update(Vec2::new(0.0, -30.0)).is_empty());
+        assert_eq!(stab.anchor(), Vec2::ZERO);
+        let (a, raw, tr) = stab.tether().unwrap();
+        assert_eq!(a, Vec2::ZERO);
+        assert_eq!(raw, Vec2::new(0.0, -30.0));
+        assert!((tr - 48.0).abs() < 1e-4);
+
+        // Pull beyond radius along +X -> brush follows taut at dist == radius behind cursor.
+        let pts = stab.update(Vec2::new(100.0, 0.0));
+        assert_eq!(pts.len(), 1);
+        assert!((pts[0].x - (100.0 - r)).abs() < 1e-4);
+        assert!(pts[0].y.abs() < 1e-4);
+
+        // Lifting pen in PulledString stops where the taut string rested (no corner snap).
+        assert!(stab.finish().is_empty());
     }
 }

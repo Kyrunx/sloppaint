@@ -156,6 +156,8 @@ pub struct CanvasOverlay {
     pub cursor_screen_pos: Option<[f32; 2]>,
     pub brush_screen_radius: f32,
     pub show_brush_ring: bool,
+    /// `(anchor_screen, raw_cursor_screen, string_radius_screen)` while Pulled String smoothing is active.
+    pub pulled_string_tether: Option<([f32; 2], [f32; 2], f32)>,
     pub lasso_screen_pts: Vec<[f32; 2]>,
     pub select_rect_screen: Option<([f32; 2], [f32; 2])>,
     pub select_is_ellipse: bool,

@@ -21,7 +21,7 @@ use layer_psd::{
     import_psd,
 };
 use paint_core::stroke::{
-    DabDynamics, DabExpansionState, StrokeEngine, expand_dabs, stabilize_point,
+    DabDynamics, DabExpansionState, StrokeEngine, StrokeStabilizer, expand_dabs,
 };
 use paint_core::wet_paint::{BrushReservoir, StylusPoint};
 use paint_core::{TileCoord, TileGrid};
@@ -337,7 +337,10 @@ struct ActiveBrushStroke {
     alpha_lock: bool,
     engine: StrokeEngine,
     reservoir: BrushReservoir,
-    stabilized_pos: Vec2,
+    stabilizer: StrokeStabilizer,
+    last_pressure: f32,
+    last_tilt: [f32; 2],
+    last_timestamp_ms: u64,
     expansion: DabExpansionState,
     tx: EditTransaction,
 }
@@ -1220,18 +1223,33 @@ impl EditorState {
             let picked = self.studio.picker.picked_color();
             let mut reservoir = BrushReservoir::new();
             reservoir.load([picked.r, picked.g, picked.b, picked.a], 1.0);
+            let clamped_pressure = pressure.clamp(0.05, 1.0);
             let mut engine = StrokeEngine::new();
             engine.push_point(StylusPoint {
                 pos: canvas_pos,
-                pressure: pressure.clamp(0.05, 1.0),
+                pressure: clamped_pressure,
                 tilt: Vec2::new(tilt[0], tilt[1]),
                 timestamp_ms,
             });
+            let canvas_per_screen_px = if self.is_3d_paint_viewport_active() {
+                1.0
+            } else {
+                1.0 / self.camera.zoom.max(0.05)
+            };
+            let stabilizer = StrokeStabilizer::new(
+                canvas_pos,
+                self.studio.brush_dynamics.smoothing_mode,
+                self.studio.brush_dynamics.stabilization,
+                canvas_per_screen_px,
+            );
             self.active_brush = Some(ActiveBrushStroke {
                 alpha_lock,
                 engine,
                 reservoir,
-                stabilized_pos: canvas_pos,
+                stabilizer,
+                last_pressure: clamped_pressure,
+                last_tilt: tilt,
+                last_timestamp_ms: timestamp_ms,
                 expansion: DabExpansionState {
                     dispatched_count: 0,
                     last_dab_pos: None,
@@ -1352,21 +1370,28 @@ impl EditorState {
         }
 
         if let Some(stroke) = &mut self.active_brush {
-            let stab = self.studio.brush_dynamics.stabilization;
-            let anchor = self.snap_lock.anchor.unwrap_or(stroke.stabilized_pos);
+            let anchor = self.snap_lock.anchor.unwrap_or(stroke.stabilizer.anchor());
             let snapped =
                 self.studio
                     .ruler
                     .snap_stroke_point(anchor, canvas_pos, &mut self.snap_lock);
-            let pos = stabilize_point(stroke.stabilized_pos, snapped, stab);
-            stroke.stabilized_pos = pos;
+            let clamped_pressure = pressure.clamp(0.05, 1.0);
+            stroke.last_pressure = clamped_pressure;
+            stroke.last_tilt = tilt;
+            stroke.last_timestamp_ms = timestamp_ms;
             stroke.expansion.tilt = tilt;
-            stroke.engine.push_point(StylusPoint {
-                pos,
-                pressure: pressure.clamp(0.05, 1.0),
-                tilt: Vec2::new(tilt[0], tilt[1]),
-                timestamp_ms,
-            });
+            let stabilized_pts = stroke.stabilizer.update(snapped);
+            if stabilized_pts.is_empty() {
+                return;
+            }
+            for pos in stabilized_pts {
+                stroke.engine.push_point(StylusPoint {
+                    pos,
+                    pressure: clamped_pressure,
+                    tilt: Vec2::new(tilt[0], tilt[1]),
+                    timestamp_ms,
+                });
+            }
             self.flush_stroke_dabs(true, ctx);
             return;
         }
@@ -1445,7 +1470,19 @@ impl EditorState {
             return;
         }
 
-        if self.active_brush.is_some() {
+        if let Some(stroke) = &mut self.active_brush {
+            let tail = stroke.stabilizer.finish();
+            let pressure = stroke.last_pressure;
+            let tilt = stroke.last_tilt;
+            let ts = stroke.last_timestamp_ms;
+            for pos in tail {
+                stroke.engine.push_point(StylusPoint {
+                    pos,
+                    pressure,
+                    tilt: Vec2::new(tilt[0], tilt[1]),
+                    timestamp_ms: ts,
+                });
+            }
             self.flush_stroke_dabs(true, ctx);
             if let Some(stroke) = self.active_brush.take() {
                 let mut target = recomposite_target!(self, ctx);
@@ -2113,10 +2150,24 @@ impl EditorState {
                 (None, None, None)
             };
 
+        let pulled_string_tether = if !self.is_3d_paint_viewport_active()
+            && let Some(stroke) = &self.active_brush
+            && let Some((anchor_c, raw_c, radius_c)) = stroke.stabilizer.tether()
+        {
+            Some((
+                to_screen(anchor_c),
+                to_screen(raw_c),
+                radius_c * self.camera.zoom,
+            ))
+        } else {
+            None
+        };
+
         CanvasOverlay {
             cursor_screen_pos: self.cursor_screen_pos,
             brush_screen_radius: raw_r * self.camera.zoom,
             show_brush_ring,
+            pulled_string_tether,
             lasso_screen_pts,
             select_rect_screen,
             select_is_ellipse,

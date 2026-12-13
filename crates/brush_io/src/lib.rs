@@ -11,6 +11,7 @@ pub mod sut;
 use std::path::Path;
 
 pub use abr::import_abr_bytes;
+pub use paint_core::SmoothingMode;
 pub use preset::{
     BrushDynamics, BrushIoError, BrushPack, BrushSourceFormat, ImportedBrush, TipBitmap,
 };
