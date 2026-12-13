@@ -1,8 +1,8 @@
 # PHASE_STATE.md
 
-- **Current Phase:** Audit Remediation & Architecture Hardening (2026-12-12 Review, Batches 1–13) — COMPLETE
-- **Current Batch:** Batch 13 (`audit/batch-13`) — Release pipeline, versioning & packaging (Complete)
-- **Last Clean Commit:** `126863e` (`audit/batch-12` complete) + `audit/batch-13` (Batch 13 complete; `package_releases.sh` Linux/Android/iOS `.ipa` + `sha256sum -c`, `validate_shaders.sh`, `cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace`: 279 passed / 0 failed / 1 ignored)
+- **Current Phase:** Post-Audit Studio Features (Background Height-Map Impasto, Brush Export, Preferences & UI Polish) — COMPLETE
+- **Current Batch:** Studio Feature Pass (Complete)
+- **Last Clean Commit:** `126863e` + `audit/batch-13` + Studio Feature Pass (`validate_shaders.sh`, `cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace`: 292 passed / 0 failed / 1 ignored)
 
 ## Completed Foundation (Phases 0–7)
 - [x] **Phases 0–7:** Workspace crates (`paint_core`, `paint_pigment`, `brush_io`, `tools_engine`, `layer_psd`, `anim_timeline`, `rulers_3d`, `app_shell`), Kubelka-Munk 8-band mixer, core tools + undo, `.abr`/`.sut`/`.psd`, timeline, perspective rulers + `.obj`/`.fbx` bone posing, and 5-platform shell.
@@ -59,7 +59,8 @@
 
 ## Active Blockers & Next Action
 - **Blockers:** None.
-- **Next command / batch:** Batches 1–13 complete (`audit/batch-13` verified clean: `./scripts/validate_shaders.sh`, `cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace`: 279 passed / 0 failed / 1 ignored; ready for final review / branch merge & optional store signing).
+- **Next command / batch:** Studio Feature Pass verified clean (`./scripts/validate_shaders.sh`, `cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace`: 292 passed / 0 failed / 1 ignored).
+- **Note:** Studio Feature Pass locked contracts: `paint_core::MAX_PAPER_TOOTH` (`2.0`); `canvas_compose.wgsl` group-0 `bg_texture`/`bg_sampler` (bindings 1/2) height-map impasto solver in `fs_tile` + `CanvasUniforms::{desk_r, desk_gb}`; `brush_io::{export_brush_bytes, export_brush_file, export_brush_pack_bytes, export_brush_pack_file, export_procreate_brush_bytes, export_procreate_brushset_bytes, TipBitmap::encode_grayscale_png}`; `DialogKind::{SaveBrush, SaveBrushPack}` (`ALL_DIALOG_KINDS` len 24, Android SAF `KIND_SAVE_BRUSH = 22` / `KIND_SAVE_BRUSH_PACK = 23`); `Camera2D::fit_document_with_margin`; `app_shell::studio_state::{FitScreenMode, ThemePreset, StudioTheme, StudioPreferences, PreferencesTab}`.
 - **Note:** Batch 13 locked contracts: `scripts/release_common.sh` (`read_workspace_version`, `version_to_code`, `verify_or_sync_versions`, `copy_license_notices`), `packaging/licenses/{OFL-1.1.txt,UFL-1.0.txt,LICENSE-Hack.txt,LICENSE-egui-icons-MIT.txt,README-egui-icons.txt}`, `scripts/package_releases.sh` (`--targets`, `--ios-mode`, `SLOPPAINT_WIN_LIBS` hard-error, `sha256sum -c`), `scripts/build_android_apk.sh` (`--release` `ANDROID_KEYSTORE` guard, `-Wl,-z,max-page-size=16384`, `zipalign -P 16`).
 - **Note:** Batch 11 locked contracts: `layer_psd::{blend_clipped_pixel, apply_adjustment_to_buffer (internal)}`, `paint_core::CanvasBackground::sanitized`, `app_shell::ref_3d_gpu::Ref3dGpuPipeline::upload_mesh` (removed unused `_queue`), `crates/app_shell/shaders/layer_composite.wgsl` (`adj_kind=3` `HueSaturation`), `scripts/validate_shaders.sh` (`naga`).
 - **Note:** Batch 10b locked contracts: `layer_psd::{LayerMetaSnapshot, LayerOutlineKind, LayerOutlineNode, mark_layer_subtree_dirty, Document::{layer_parent_and_index, insert_layer_at, outline, apply_outline}}`, `tools_engine::HistoryEntry::estimated_bytes`, `app_shell::{history::{StudioHistory, LayerHistoryOp}, studio_state::LayerCommand}`.

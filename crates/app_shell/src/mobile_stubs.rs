@@ -1326,6 +1326,8 @@ mod tests {
             DialogKind::OpenBrushGrainImage,
             DialogKind::OpenCanvasBgTexture,
             DialogKind::OpenFontFile,
+            DialogKind::SaveBrush,
+            DialogKind::SaveBrushPack,
         ];
         for kind in all {
             let id = dialog_kind_to_android_id(kind);
@@ -1337,7 +1339,9 @@ mod tests {
         let java_src =
             include_str!("../../../android/src/com/sloppaint/app/SlopPaintActivity.java");
         assert!(java_src.contains("KIND_OPEN_FONT_FILE = 21;"));
-        assert!(java_src.contains("MAX_DIALOG_KIND = KIND_OPEN_FONT_FILE;"));
+        assert!(java_src.contains("KIND_SAVE_BRUSH = 22;"));
+        assert!(java_src.contains("KIND_SAVE_BRUSH_PACK = 23;"));
+        assert!(java_src.contains("MAX_DIALOG_KIND = KIND_SAVE_BRUSH_PACK;"));
         assert!(java_src.contains("requestCode > REQUEST_BASE + MAX_DIALOG_KIND"));
         assert!(
             java_src.contains("case KIND_OPEN_FONT_FILE:\n                return name + \".ttf\";")

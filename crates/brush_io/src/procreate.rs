@@ -39,6 +39,273 @@ pub fn import_procreate_dir(path: &std::path::Path) -> Result<BrushPack, BrushIo
     import_procreate_entries(pack_name, &entries)
 }
 
+/// Exports a single [`ImportedBrush`] into a Procreate-compatible `.brush` ZIP byte archive.
+pub fn export_procreate_brush_bytes(brush: &ImportedBrush) -> Result<Vec<u8>, BrushIoError> {
+    let mut files: Vec<(String, Vec<u8>)> = Vec::with_capacity(3);
+    let shape_auto_inverts = brush
+        .tip
+        .as_ref()
+        .is_some_and(tip_triggers_paper_auto_invert);
+    files.push((
+        "Brush.archive".to_string(),
+        encode_brush_xml_plist(brush, shape_auto_inverts),
+    ));
+    if let Some(tip) = &brush.tip {
+        files.push(("Shape.png".to_string(), tip.encode_grayscale_png()?));
+    }
+    if let Some(grain) = &brush.texture {
+        files.push(("Grain.png".to_string(), grain.encode_grayscale_png()?));
+    }
+    encode_stored_zip(&files)
+}
+
+/// Exports multiple brushes into a Procreate-compatible `.brushset` ZIP byte archive.
+pub fn export_procreate_brushset_bytes(
+    pack_name: &str,
+    brushes: &[ImportedBrush],
+) -> Result<Vec<u8>, BrushIoError> {
+    if brushes.is_empty() {
+        return Err(BrushIoError::MalformedProcreate(
+            "cannot export an empty .brushset archive".to_string(),
+        ));
+    }
+    let mut folder_ids = Vec::with_capacity(brushes.len());
+    let mut files: Vec<(String, Vec<u8>)> = Vec::with_capacity(1 + brushes.len() * 3);
+
+    for (idx, brush) in brushes.iter().enumerate() {
+        let folder = brush
+            .uuid
+            .as_deref()
+            .map(sanitize_zip_segment)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("brush-{:04}", idx + 1));
+        folder_ids.push(folder);
+    }
+
+    let mut set_xml = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n<dict>\n",
+    );
+    set_xml.push_str("  <key>name</key>\n  <string>");
+    push_xml_escaped(&mut set_xml, pack_name);
+    set_xml.push_str("</string>\n  <key>brushes</key>\n  <array>\n");
+    for folder in &folder_ids {
+        set_xml.push_str("    <string>");
+        push_xml_escaped(&mut set_xml, folder);
+        set_xml.push_str("</string>\n");
+    }
+    set_xml.push_str("  </array>\n</dict>\n</plist>\n");
+    files.push(("brushset.plist".to_string(), set_xml.into_bytes()));
+
+    for (brush, folder) in brushes.iter().zip(folder_ids.iter()) {
+        let shape_auto_inverts = brush
+            .tip
+            .as_ref()
+            .is_some_and(tip_triggers_paper_auto_invert);
+        files.push((
+            format!("{folder}/Brush.archive"),
+            encode_brush_xml_plist(brush, shape_auto_inverts),
+        ));
+        if let Some(tip) = &brush.tip {
+            files.push((format!("{folder}/Shape.png"), tip.encode_grayscale_png()?));
+        }
+        if let Some(grain) = &brush.texture {
+            files.push((format!("{folder}/Grain.png"), grain.encode_grayscale_png()?));
+        }
+    }
+    encode_stored_zip(&files)
+}
+
+fn tip_triggers_paper_auto_invert(bmp: &TipBitmap) -> bool {
+    if bmp.alpha.is_empty() || bmp.width < 2 || bmp.height < 2 {
+        return false;
+    }
+    let w = bmp.width as usize;
+    let h = bmp.height as usize;
+    let corners = [
+        bmp.alpha[0],
+        bmp.alpha[w - 1],
+        bmp.alpha[(h - 1) * w],
+        bmp.alpha[(h - 1) * w + (w - 1)],
+    ];
+    let corner_avg = corners.iter().sum::<f32>() * 0.25;
+    let min_val = bmp.alpha.iter().copied().fold(1.0f32, f32::min);
+    corner_avg > 0.85 && min_val < 0.45
+}
+
+fn sanitize_zip_segment(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(64)
+        .collect()
+}
+
+fn push_xml_escaped(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if c.is_control() && c != '\t' => {}
+            c => out.push(c),
+        }
+    }
+}
+
+fn encode_brush_xml_plist(brush: &ImportedBrush, shape_inverted: bool) -> Vec<u8> {
+    let p = &brush.params;
+    let d = &brush.dynamics;
+    // Normalize radius onto Procreate's 0..=2.5 paintSize scale (`radius = sz * 48.0`) when <= 120px,
+    // or pixel diameter (`radius = sz * 0.5`) above 120px so `import_procreate_bytes` recovers it.
+    let paint_size = if p.radius_px <= 120.0 {
+        (p.radius_px / 48.0).clamp(0.01, 2.5)
+    } else {
+        (p.radius_px * 2.0).clamp(240.1, 500.0)
+    };
+    let charge = if p.wetness > 0.05 {
+        (1.0 - (p.depletion_rate / 0.015)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let shape_rot_rad = d.angle_deg.clamp(-360.0, 360.0).to_radians();
+    let taper_amt = d.taper_start.max(d.taper_end).clamp(0.0, 1.0);
+    let angle_jitter_norm = (d.angle_jitter_deg / 360.0).clamp(0.0, 1.0);
+
+    let mut xml = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n<dict>\n",
+    );
+    xml.push_str("  <key>name</key>\n  <string>");
+    push_xml_escaped(&mut xml, &brush.name);
+    xml.push_str("</string>\n");
+
+    let real_fields: [(&str, f32); 16] = [
+        ("paintSize", paint_size),
+        ("paintOpacity", p.opacity.clamp(0.05, 1.0)),
+        ("plotSpacing", p.spacing_ratio.clamp(0.02, 4.0)),
+        ("plotJitter", d.scatter.clamp(0.0, 2.0)),
+        ("plotSmoothing", d.stabilization.clamp(0.0, 1.0)),
+        ("taperAmount", taper_amt),
+        ("shapeRotation", shape_rot_rad),
+        ("shapeRoundness", d.roundness.clamp(0.02, 1.0)),
+        ("paintWetness", p.wetness.clamp(0.0, 1.0)),
+        ("paintMix", p.pickup_rate.clamp(0.0, 1.0)),
+        ("paintCharge", charge),
+        ("dynamicsJitterSize", d.size_jitter.clamp(0.0, 1.0)),
+        ("dynamicsJitterOpacity", d.opacity_jitter.clamp(0.0, 1.0)),
+        ("shapeRandomise", angle_jitter_norm),
+        ("dynamicsJitterHue", d.hue_jitter.clamp(0.0, 1.0)),
+        (
+            "dynamicsJitterSaturation",
+            d.saturation_jitter.clamp(0.0, 1.0),
+        ),
+    ];
+    for (k, v) in real_fields {
+        let clean = if v.is_finite() { v } else { 0.0 };
+        xml.push_str(&format!("  <key>{k}</key>\n  <real>{clean:.6}</real>\n"));
+    }
+    let extra_reals: [(&str, f32); 3] = [
+        (
+            "dynamicsJitterBrightness",
+            d.brightness_jitter.clamp(0.0, 1.0),
+        ),
+        ("textureScale", d.grain_scale.clamp(0.2, 4.0)),
+        ("grainDepth", d.grain_depth.clamp(0.0, 1.0)),
+    ];
+    for (k, v) in extra_reals {
+        let clean = if v.is_finite() { v } else { 0.0 };
+        xml.push_str(&format!("  <key>{k}</key>\n  <real>{clean:.6}</real>\n"));
+    }
+    let bool_fields: [(&str, bool); 3] = [
+        ("shapeAzimuth", d.follow_direction),
+        ("grainMoving", d.grain_moving),
+        ("shapeInverted", shape_inverted),
+    ];
+    for (k, b) in bool_fields {
+        let tag = if b { "true" } else { "false" };
+        xml.push_str(&format!("  <key>{k}</key>\n  <{tag}/>\n"));
+    }
+    xml.push_str("</dict>\n</plist>\n");
+    xml.into_bytes()
+}
+
+fn zip_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = if crc & 1 != 0 { 0xEDB8_8320 } else { 0 };
+            crc = (crc >> 1) ^ mask;
+        }
+    }
+    !crc
+}
+
+fn encode_stored_zip(files: &[(String, Vec<u8>)]) -> Result<Vec<u8>, BrushIoError> {
+    let entry_count =
+        u16::try_from(files.len()).map_err(|_| BrushIoError::Overflow("ZIP entry count"))?;
+    let mut zip = Vec::new();
+    let mut cd = Vec::new();
+    for (name, data) in files {
+        let local_off =
+            u32::try_from(zip.len()).map_err(|_| BrushIoError::Overflow("ZIP local offset"))?;
+        let crc = zip_crc32(data);
+        let len =
+            u32::try_from(data.len()).map_err(|_| BrushIoError::Overflow("ZIP entry bytes"))?;
+        let nlen =
+            u16::try_from(name.len()).map_err(|_| BrushIoError::Overflow("ZIP filename bytes"))?;
+        zip.extend_from_slice(b"PK\x03\x04");
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes()); // Store
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&crc.to_le_bytes());
+        zip.extend_from_slice(&len.to_le_bytes());
+        zip.extend_from_slice(&len.to_le_bytes());
+        zip.extend_from_slice(&nlen.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(name.as_bytes());
+        zip.extend_from_slice(data);
+
+        cd.extend_from_slice(b"PK\x01\x02");
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&crc.to_le_bytes());
+        cd.extend_from_slice(&len.to_le_bytes());
+        cd.extend_from_slice(&len.to_le_bytes());
+        cd.extend_from_slice(&nlen.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&local_off.to_le_bytes());
+        cd.extend_from_slice(name.as_bytes());
+    }
+    let cd_off = u32::try_from(zip.len()).map_err(|_| BrushIoError::Overflow("ZIP CD offset"))?;
+    let cd_size = u32::try_from(cd.len()).map_err(|_| BrushIoError::Overflow("ZIP CD size"))?;
+    zip.extend_from_slice(&cd);
+
+    zip.extend_from_slice(b"PK\x05\x06");
+    zip.extend_from_slice(&0u16.to_le_bytes());
+    zip.extend_from_slice(&0u16.to_le_bytes());
+    zip.extend_from_slice(&entry_count.to_le_bytes());
+    zip.extend_from_slice(&entry_count.to_le_bytes());
+    zip.extend_from_slice(&cd_size.to_le_bytes());
+    zip.extend_from_slice(&cd_off.to_le_bytes());
+    zip.extend_from_slice(&0u16.to_le_bytes());
+    Ok(zip)
+}
+
 fn collect_dir_entries(
     dir: &std::path::Path,
     prefix: &str,

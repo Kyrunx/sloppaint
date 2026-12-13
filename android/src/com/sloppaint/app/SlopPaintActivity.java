@@ -30,7 +30,9 @@ public class SlopPaintActivity extends NativeActivity {
     private static final int KIND_OPEN_BRUSH_GRAIN_IMAGE = 19;
     private static final int KIND_OPEN_CANVAS_BG_TEXTURE = 20;
     private static final int KIND_OPEN_FONT_FILE = 21;
-    private static final int MAX_DIALOG_KIND = KIND_OPEN_FONT_FILE;
+    private static final int KIND_SAVE_BRUSH = 22;
+    private static final int KIND_SAVE_BRUSH_PACK = 23;
+    private static final int MAX_DIALOG_KIND = KIND_SAVE_BRUSH_PACK;
     private static final int KIND_PICK_BRUSH_DIR = 1;
     private static final int KIND_OPEN_PSD = 2;
     private static final int KIND_SAVE_PSD = 3;
@@ -128,7 +130,9 @@ public class SlopPaintActivity extends NativeActivity {
                 return i;
             }
             case KIND_SAVE_SLOP:
-            case KIND_SAVE_3DSLOP: {
+            case KIND_SAVE_3DSLOP:
+            case KIND_SAVE_BRUSH:
+            case KIND_SAVE_BRUSH_PACK: {
                 Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
                 i.addCategory(Intent.CATEGORY_OPENABLE);
                 i.setType("application/octet-stream");
@@ -259,7 +263,9 @@ public class SlopPaintActivity extends NativeActivity {
                 || kindId == KIND_EXPORT_LAYERS_ZIP
                 || kindId == KIND_SAVE_PNG
                 || kindId == KIND_SAVE_3D_RENDER_PNG
-                || kindId == KIND_SAVE_GIF) {
+                || kindId == KIND_SAVE_GIF
+                || kindId == KIND_SAVE_BRUSH
+                || kindId == KIND_SAVE_BRUSH_PACK) {
                 int id = importSeq.getAndIncrement();
                 File exportDir = new File(getCacheDir(), "saf_export/" + id);
                 if (!exportDir.mkdirs() && !exportDir.isDirectory()) {
@@ -520,6 +526,9 @@ public class SlopPaintActivity extends NativeActivity {
                 return name + ".obj";
             case KIND_OPEN_FONT_FILE:
                 return name + ".ttf";
+            case KIND_SAVE_BRUSH:
+            case KIND_SAVE_BRUSH_PACK:
+                return name + ".slopbrush";
             default:
                 return name;
         }
@@ -528,7 +537,11 @@ public class SlopPaintActivity extends NativeActivity {
     private static String defaultFileNameForKind(int kindId) {
         switch (kindId) {
             case KIND_OPEN_BRUSH:
-                return "brush.sut";
+                return "brush.slopbrush";
+            case KIND_SAVE_BRUSH:
+                return "brush.slopbrush";
+            case KIND_SAVE_BRUSH_PACK:
+                return "brushes.slopbrush";
             case KIND_OPEN_PSD:
             case KIND_SAVE_PSD:
                 return "artwork.psd";

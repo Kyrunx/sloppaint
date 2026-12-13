@@ -44,15 +44,32 @@ impl Camera2D {
         glam::Vec2::new(v.x * c - v.y * s, v.x * s + v.y * c)
     }
 
-    /// Centers the document within a viewport of `(view_w, view_h)` pixels.
+    /// Centers the document edge-to-edge (`0 px` margin) within `(view_w, view_h)` pixels.
     #[must_use]
     pub fn fit_document(view_w: u32, view_h: u32, doc_w: u32, doc_h: u32) -> Self {
+        Self::fit_document_with_margin(view_w, view_h, doc_w, doc_h, 0)
+    }
+
+    /// Centers the document within `(view_w, view_h)` pixels leaving `margin_px` on each side
+    /// (`0` = full edge-to-edge fit).
+    #[must_use]
+    pub fn fit_document_with_margin(
+        view_w: u32,
+        view_h: u32,
+        doc_w: u32,
+        doc_h: u32,
+        margin_px: u32,
+    ) -> Self {
         let vw = view_w.max(1) as f32;
         let vh = view_h.max(1) as f32;
         let dw = doc_w.max(1) as f32;
         let dh = doc_h.max(1) as f32;
-        let zoom = ((vw * 0.72) / dw).min((vh * 0.80) / dh).clamp(0.1, 8.0);
-        let pan_x = (vw - dw * zoom) * 0.5 + 40.0;
+        let max_margin = (vw.min(vh) * 0.45).max(0.0);
+        let m = (margin_px as f32).min(max_margin);
+        let avail_w = (vw - 2.0 * m).max(1.0);
+        let avail_h = (vh - 2.0 * m).max(1.0);
+        let zoom = (avail_w / dw).min(avail_h / dh).clamp(0.01, 64.0);
+        let pan_x = (vw - dw * zoom) * 0.5;
         let pan_y = (vh - dh * zoom) * 0.5;
         Self {
             pan: [pan_x, pan_y],
@@ -81,7 +98,7 @@ impl Camera2D {
     /// Zooms around a fixed screen-space pivot point `(sx, sy)`.
     pub fn zoom_at(&mut self, sx: f32, sy: f32, factor: f32) {
         let before = self.screen_to_canvas(sx, sy);
-        self.zoom = (self.zoom * factor).clamp(0.08, 32.0);
+        self.zoom = (self.zoom * factor).clamp(0.01, 64.0);
         let rs = Self::rotate_vec(before * self.zoom, self.rotation_rad);
         self.pan[0] = sx - rs.x;
         self.pan[1] = sy - rs.y;
@@ -177,10 +194,10 @@ pub struct CanvasUniforms {
     pub bg_mode: u32,
     pub bg_tile_scale: f32,
     pub bg_paper_tooth: f32,
-    pub _bg_pad0: f32,
+    pub desk_r: f32,
     pub bg_tint: [f32; 4],
     pub bg_tex_size: [f32; 2],
-    pub _bg_pad1: [f32; 2],
+    pub desk_gb: [f32; 2],
 }
 
 /// Background parameters filled from `layer_psd::Document::background` and
@@ -255,16 +272,16 @@ pub struct PaintGpuPipeline {
     composite_bgl: wgpu::BindGroupLayout,
     bg_pipeline: wgpu::RenderPipeline,
     tile_pipeline: wgpu::RenderPipeline,
+    canvas_bgl: wgpu::BindGroupLayout,
     canvas_uniform_buf: wgpu::Buffer,
     canvas_bind_group: wgpu::BindGroup,
     tile_tex_bgl: wgpu::BindGroupLayout,
     tile_push_bgl: wgpu::BindGroupLayout,
-    bg_tex_bgl: wgpu::BindGroupLayout,
     bg_sampler: wgpu::Sampler,
     bg_texture: wgpu::Texture,
     bg_texture_view: wgpu::TextureView,
-    bg_bind_group: wgpu::BindGroup,
     bg_params: CanvasBgParams,
+    desk_color: [f32; 3],
     layer_tiles: HashMap<(LayerId, TileCoord), LayerTileBuffers>,
     composed_tiles: HashMap<TileCoord, ComposedTile>,
     scratch_px: wgpu::Buffer,
@@ -415,11 +432,29 @@ impl PaintGpuPipeline {
 
         let canvas_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("canvas_uniform_bgl"),
-            entries: &[bgl_buffer(
-                0,
-                wgpu::ShaderStages::VERTEX_FRAGMENT,
-                wgpu::BufferBindingType::Uniform,
-            )],
+            entries: &[
+                bgl_buffer(
+                    0,
+                    wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    wgpu::BufferBindingType::Uniform,
+                ),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
         });
 
         let tile_tex_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -457,34 +492,9 @@ impl PaintGpuPipeline {
             )],
         });
 
-        // Background texture + sampler layout (the bg pipeline's group 1).
-        // Exposes only canvas_compose.wgsl's group-1 bindings 2/3, leaving the
-        // tile pipeline's group-1 layout (bindings 0/1) untouched.
-        let bg_tex_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("bg_tex_bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-
         let bg_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("canvas_bg_layout"),
-            bind_group_layouts: &[Some(&canvas_bgl), Some(&bg_tex_bgl)],
+            bind_group_layouts: &[Some(&canvas_bgl)],
             immediate_size: 0,
         });
 
@@ -547,6 +557,7 @@ impl PaintGpuPipeline {
         });
 
         let cam = Camera2D::fit_document(viewport_w, viewport_h, doc_w, doc_h);
+        let default_desk = [0.018f32, 0.020, 0.024];
         let init_uniforms = CanvasUniforms {
             viewport_size: [viewport_w.max(1) as f32, viewport_h.max(1) as f32],
             camera_pan: cam.pan,
@@ -561,25 +572,16 @@ impl PaintGpuPipeline {
             bg_mode: 0,
             bg_tile_scale: 1.0,
             bg_paper_tooth: 0.0,
-            _bg_pad0: 0.0,
+            desk_r: default_desk[0],
             bg_tint: [1.0, 1.0, 1.0, 1.0],
             bg_tex_size: [1.0, 1.0],
-            _bg_pad1: [0.0, 0.0],
+            desk_gb: [default_desk[1], default_desk[2]],
         };
 
         let canvas_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("canvas_uniform_buf"),
             contents: bytemuck::bytes_of(&init_uniforms),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-
-        let canvas_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("canvas_uniform_bg"),
-            layout: &canvas_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: canvas_uniform_buf.as_entire_binding(),
-            }],
         });
 
         let make_scratch = |label: &str| {
@@ -604,16 +606,20 @@ impl PaintGpuPipeline {
         });
         let (bg_texture, bg_texture_view) =
             create_bg_texture(device, queue, "bg_texture_fallback", None);
-        let bg_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bg_bind_group"),
-            layout: &bg_tex_bgl,
+        let canvas_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("canvas_uniform_bg"),
+            layout: &canvas_bgl,
             entries: &[
                 wgpu::BindGroupEntry {
-                    binding: 2,
+                    binding: 0,
+                    resource: canvas_uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
                     resource: wgpu::BindingResource::TextureView(&bg_texture_view),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 3,
+                    binding: 2,
                     resource: wgpu::BindingResource::Sampler(&bg_sampler),
                 },
             ],
@@ -633,16 +639,16 @@ impl PaintGpuPipeline {
             composite_bgl,
             bg_pipeline,
             tile_pipeline,
+            canvas_bgl,
             canvas_uniform_buf,
             canvas_bind_group,
             tile_tex_bgl,
             tile_push_bgl,
-            bg_tex_bgl,
             bg_sampler,
             bg_texture,
             bg_texture_view,
-            bg_bind_group,
             bg_params: CanvasBgParams::default(),
+            desk_color: default_desk,
             layer_tiles: HashMap::new(),
             composed_tiles: HashMap::new(),
             scratch_px: make_scratch("scratch_px"),
@@ -688,12 +694,21 @@ impl PaintGpuPipeline {
             bg_mode: self.bg_params.mode,
             bg_tile_scale: self.bg_params.tile_scale,
             bg_paper_tooth: self.bg_params.paper_tooth,
-            _bg_pad0: 0.0,
+            desk_r: self.desk_color[0],
             bg_tint: self.bg_params.tint,
             bg_tex_size: self.bg_params.tex_size,
-            _bg_pad1: [0.0, 0.0],
+            desk_gb: [self.desk_color[1], self.desk_color[2]],
         };
         queue.write_buffer(&self.canvas_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+    }
+
+    /// Sets the linear-RGB workspace desk surround color rendered outside canvas bounds.
+    pub fn set_desk_color(&mut self, linear_rgb: [f32; 3]) {
+        self.desk_color = [
+            linear_rgb[0].clamp(0.0, 1.0),
+            linear_rgb[1].clamp(0.0, 1.0),
+            linear_rgb[2].clamp(0.0, 1.0),
+        ];
     }
 
     /// Sets the canvas background uniform parameters and (for the tiled mode)
@@ -703,7 +718,7 @@ impl PaintGpuPipeline {
     ///
     /// `texture` is `(srgb_rgba, width, height)` for [`CanvasBackground::TiledTexture`];
     /// pass `None` for the checkerboard/solid modes (which restore the 1x1 white
-    /// fallback so the group-1 binding is never empty).
+    /// fallback so the group-0 binding is never empty).
     pub fn set_canvas_background(
         &mut self,
         device: &wgpu::Device,
@@ -712,23 +727,27 @@ impl PaintGpuPipeline {
         texture: Option<(&[u8], u32, u32)>,
     ) {
         let (bg_texture, bg_texture_view) = create_bg_texture(device, queue, "bg_texture", texture);
-        let bg_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bg_bind_group"),
-            layout: &self.bg_tex_bgl,
+        let canvas_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("canvas_uniform_bg"),
+            layout: &self.canvas_bgl,
             entries: &[
                 wgpu::BindGroupEntry {
-                    binding: 2,
+                    binding: 0,
+                    resource: self.canvas_uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
                     resource: wgpu::BindingResource::TextureView(&bg_texture_view),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 3,
+                    binding: 2,
                     resource: wgpu::BindingResource::Sampler(&self.bg_sampler),
                 },
             ],
         });
         self.bg_texture = bg_texture;
         self.bg_texture_view = bg_texture_view;
-        self.bg_bind_group = bg_bind_group;
+        self.canvas_bind_group = canvas_bind_group;
         self.bg_params = params;
     }
 
@@ -1896,7 +1915,6 @@ impl PaintGpuPipeline {
     pub fn render_canvas<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
         pass.set_pipeline(&self.bg_pipeline);
         pass.set_bind_group(0, &self.canvas_bind_group, &[]);
-        pass.set_bind_group(1, &self.bg_bind_group, &[]);
         pass.draw(0..3, 0..1);
 
         if !self.composed_tiles.is_empty() {
@@ -2263,10 +2281,10 @@ pub(crate) mod tests {
         assert_eq!(std::mem::offset_of!(CanvasUniforms, bg_mode), 48);
         assert_eq!(std::mem::offset_of!(CanvasUniforms, bg_tile_scale), 52);
         assert_eq!(std::mem::offset_of!(CanvasUniforms, bg_paper_tooth), 56);
-        assert_eq!(std::mem::offset_of!(CanvasUniforms, _bg_pad0), 60);
+        assert_eq!(std::mem::offset_of!(CanvasUniforms, desk_r), 60);
         assert_eq!(std::mem::offset_of!(CanvasUniforms, bg_tint), 64);
         assert_eq!(std::mem::offset_of!(CanvasUniforms, bg_tex_size), 80);
-        assert_eq!(std::mem::offset_of!(CanvasUniforms, _bg_pad1), 88);
+        assert_eq!(std::mem::offset_of!(CanvasUniforms, desk_gb), 88);
         assert_eq!(
             parse_wgsl_struct_fields(CANVAS_COMPOSE_SHADER, "CanvasUniforms"),
             [
@@ -2283,10 +2301,10 @@ pub(crate) mod tests {
                 "bg_mode",
                 "bg_tile_scale",
                 "bg_paper_tooth",
-                "_bg_pad0",
+                "desk_r",
                 "bg_tint",
                 "bg_tex_size",
-                "_bg_pad1",
+                "desk_gb",
             ]
         );
 
@@ -2315,6 +2333,28 @@ pub(crate) mod tests {
         assert_eq!(std::mem::offset_of!(SurfaceMedium, impasto), 4);
         assert_eq!(std::mem::offset_of!(SurfaceMedium, pigment_load), 8);
         assert_eq!(std::mem::offset_of!(SurfaceMedium, _pad), 12);
+    }
+
+    #[test]
+    fn fit_document_full_and_margin_modes_reach_exact_screen_edges() {
+        // 1) Full fit (0 px margin): 1920x1080 canvas in 1920x1080 viewport reaches all 4 edges.
+        let full_exact = Camera2D::fit_document(1920, 1080, 1920, 1080);
+        assert!((full_exact.zoom - 1.0).abs() < 1e-6);
+        assert_eq!(full_exact.pan, [0.0, 0.0]);
+
+        // Aspect-mismatched full fit: 1000x500 canvas in 2000x1200 viewport touches left/right edges (0..2000)
+        // and centers vertically at y = 100..1100.
+        let full_wide = Camera2D::fit_document_with_margin(2000, 1200, 1000, 500, 0);
+        assert!((full_wide.zoom - 2.0).abs() < 1e-6);
+        assert!((full_wide.pan[0] - 0.0).abs() < 1e-5);
+        assert!((full_wide.pan[1] - 100.0).abs() < 1e-5);
+
+        // 2) Margin (N = 40 px): 1000x500 canvas in 2000x1200 viewport fits inside 1920x1120 -> zoom 1.92, pan_x = 40.
+        let margin_cam = Camera2D::fit_document_with_margin(2000, 1200, 1000, 500, 40);
+        assert!((margin_cam.zoom - 1.92).abs() < 1e-6);
+        assert!((margin_cam.pan[0] - 40.0).abs() < 1e-4);
+        let right_edge = margin_cam.canvas_to_screen(glam::Vec2::new(1000.0, 0.0))[0];
+        assert!((right_edge - 1960.0).abs() < 1e-3);
     }
 
     #[test]
@@ -2738,6 +2778,98 @@ pub(crate) mod tests {
                 "expected red tiled bg at ({x},{y}), got ({r},{g},{b})"
             );
         }
+    }
+
+    #[test]
+    fn headless_gpu_background_texture_heightmap_shades_impasto() {
+        let Some((_gpu_guard, device, queue)) = create_headless_gpu() else {
+            return;
+        };
+
+        let mut pipe = PaintGpuPipeline::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            256,
+            256,
+            256,
+            256,
+        );
+        // Build a 16x16 vertical ridge texture: dark on x < 8, bright on x >= 8.
+        // At x = 7 -> 8 (falling to rising transition), dh_dx = b_c - b_r < 0;
+        // at x = 15 -> 0 (wrap transition), dh_dx = b_c - b_r > 0.
+        // Since light_dir.x < 0 (-0.5), negative dh_dx catches light and positive dh_dx falls into shadow.
+        let mut bg_rgba = vec![0u8; 16 * 16 * 4];
+        for y in 0..16 {
+            for x in 0..16 {
+                let v = if x >= 8 { 245u8 } else { 25u8 };
+                let off = (y * 16 + x) * 4;
+                bg_rgba[off..off + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+
+        // Upload a completely flat, opaque mid-gray raster layer (zero medium height)
+        // so ANY shading variation comes strictly from the background height-map solver.
+        let mut doc = Document::new_clamped(64, 64);
+        let active_id = doc.active_layer;
+        if let Some(layer) = doc.find_layer_mut(active_id)
+            && let LayerKind::Raster(grid) = &mut layer.kind
+        {
+            for y in 0..64 {
+                for x in 0..64 {
+                    grid.set_pixel(x, y, [0.35, 0.35, 0.35, 1.0]);
+                }
+            }
+        }
+        pipe.recomposite_document(&device, &queue, &mut doc, None);
+
+        let cam = Camera2D {
+            pan: [0.0, 0.0],
+            zoom: 1.0,
+            rotation_rad: 0.0,
+        };
+
+        // 1) With paper_tooth = 0.0, the painted surface must render completely uniform.
+        pipe.set_canvas_background(
+            &device,
+            &queue,
+            CanvasBgParams {
+                mode: 2,
+                tile_scale: 16.0,
+                paper_tooth: 0.0,
+                tint: [1.0, 1.0, 1.0, 1.0],
+                tex_size: [16.0, 16.0],
+            },
+            Some((&bg_rgba, 16, 16)),
+        );
+        pipe.update_uniforms(&queue, [256, 256], cam, [64, 64], 0.65);
+        let (staging0, rx0) = render_canvas_to_rgba8(&device, &queue, &pipe);
+        assert!(matches!(rx0.recv(), Ok(Ok(()))));
+        let view0 = staging0.slice(..).get_mapped_range().unwrap();
+        let flat_lit = view0[(16 * 256 + 7) * 4];
+        let flat_shd = view0[(16 * 256 + 15) * 4];
+        assert_eq!(flat_lit, flat_shd, "tooth=0 must not modulate flat paint");
+        drop(view0);
+
+        // 2) With paper_tooth = 1.2, the rising height edge (x=7) catches light while
+        // the falling wrap edge (x=15) is shadowed.
+        pipe.update_canvas_bg_params(CanvasBgParams {
+            mode: 2,
+            tile_scale: 16.0,
+            paper_tooth: 1.2,
+            tint: [1.0, 1.0, 1.0, 1.0],
+            tex_size: [16.0, 16.0],
+        });
+        pipe.update_uniforms(&queue, [256, 256], cam, [64, 64], 0.65);
+        let (staging1, rx1) = render_canvas_to_rgba8(&device, &queue, &pipe);
+        assert!(matches!(rx1.recv(), Ok(Ok(()))));
+        let view1 = staging1.slice(..).get_mapped_range().unwrap();
+        let tooth_lit = view1[(16 * 256 + 7) * 4];
+        let tooth_shd = view1[(16 * 256 + 15) * 4];
+        assert!(
+            tooth_lit > tooth_shd + 12,
+            "expected height-map impasto highlight > shadow, got lit={tooth_lit}, shd={tooth_shd}"
+        );
     }
 
     #[test]

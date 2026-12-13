@@ -86,6 +86,163 @@ pub enum LauncherTab {
     TexturePaint3D,
 }
 
+/// Active section inside the Preferences window.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum PreferencesTab {
+    #[default]
+    Appearance,
+    CanvasView,
+    InputStylus,
+    FilesSystem,
+}
+
+/// How "Fit Canvas to Screen" frames the document inside the viewport.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum FitScreenMode {
+    /// Edge-to-edge fit (`0 px` margin): brings the canvas all the way to the touching screen edges.
+    #[default]
+    Full,
+    /// Leaves a uniform `N`-pixel margin around the fitted canvas edges.
+    Margin,
+}
+
+/// Built-in curated theme color presets keeping the studio glass aesthetic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemePreset {
+    SloppaintViolet,
+    MidnightCharcoal,
+    OceanTeal,
+    WarmEmber,
+    RoseQuartz,
+}
+
+/// User-customizable basic studio theme colors persisted in workspace preferences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StudioTheme {
+    /// Primary accent color (active toggles, selection, right CTA gradient, dock pill).
+    pub accent_primary: [u8; 3],
+    /// Secondary accent color (left CTA gradient, info toasts, slider start).
+    pub accent_secondary: [u8; 3],
+    /// Base floating card & panel background surface color.
+    pub surface_card: [u8; 3],
+    /// Primary UI body and label text color.
+    pub text_primary: [u8; 3],
+    /// Infinite workspace desk background color surrounding the canvas bounds.
+    pub workspace_desk: [u8; 3],
+    /// Floating glass card alpha (`180..=255`).
+    pub card_opacity: u8,
+}
+
+impl Default for StudioTheme {
+    fn default() -> Self {
+        Self::from_preset(ThemePreset::SloppaintViolet)
+    }
+}
+
+impl StudioTheme {
+    /// Constructs a [`StudioTheme`] from one of the curated studio presets.
+    #[must_use]
+    pub const fn from_preset(preset: ThemePreset) -> Self {
+        match preset {
+            ThemePreset::SloppaintViolet => Self {
+                accent_primary: [138, 108, 255],
+                accent_secondary: [104, 126, 255],
+                surface_card: [24, 29, 46],
+                text_primary: [234, 238, 249],
+                workspace_desk: [37, 39, 43],
+                card_opacity: 244,
+            },
+            ThemePreset::MidnightCharcoal => Self {
+                accent_primary: [130, 172, 255],
+                accent_secondary: [92, 136, 235],
+                surface_card: [24, 26, 31],
+                text_primary: [238, 240, 245],
+                workspace_desk: [28, 30, 34],
+                card_opacity: 246,
+            },
+            ThemePreset::OceanTeal => Self {
+                accent_primary: [68, 212, 196],
+                accent_secondary: [62, 156, 234],
+                surface_card: [18, 30, 42],
+                text_primary: [232, 244, 248],
+                workspace_desk: [24, 34, 42],
+                card_opacity: 244,
+            },
+            ThemePreset::WarmEmber => Self {
+                accent_primary: [244, 154, 94],
+                accent_secondary: [232, 114, 104],
+                surface_card: [34, 26, 28],
+                text_primary: [248, 240, 234],
+                workspace_desk: [38, 30, 30],
+                card_opacity: 244,
+            },
+            ThemePreset::RoseQuartz => Self {
+                accent_primary: [236, 132, 188],
+                accent_secondary: [168, 114, 242],
+                surface_card: [32, 24, 40],
+                text_primary: [246, 236, 246],
+                workspace_desk: [36, 28, 40],
+                card_opacity: 244,
+            },
+        }
+    }
+
+    /// Converts `workspace_desk` sRGB bytes into linear RGB `[f32; 3]` for `canvas_compose.wgsl`.
+    #[must_use]
+    pub fn desk_linear_rgb(&self) -> [f32; 3] {
+        let lin = LinearRgba::from_srgb_u8(
+            self.workspace_desk[0],
+            self.workspace_desk[1],
+            self.workspace_desk[2],
+            255,
+        );
+        [lin.r, lin.g, lin.b]
+    }
+}
+
+/// User-configurable studio preferences persisted across sessions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StudioPreferences {
+    pub theme: StudioTheme,
+    pub fit_mode: FitScreenMode,
+    pub fit_margin_px: u32,
+    pub auto_fit_on_open: bool,
+    pub ui_font_scale: f32,
+    pub show_brush_cursor_ring: bool,
+    pub show_top_bar_tool_shortcuts: bool,
+    pub wheel_zoom_speed: f32,
+    pub touch_undo_redo_gestures: bool,
+    pub undo_memory_limit_mb: u32,
+}
+
+impl Default for StudioPreferences {
+    fn default() -> Self {
+        Self {
+            theme: StudioTheme::default(),
+            fit_mode: FitScreenMode::Full,
+            fit_margin_px: 32,
+            auto_fit_on_open: true,
+            ui_font_scale: 1.0,
+            show_brush_cursor_ring: true,
+            show_top_bar_tool_shortcuts: true,
+            wheel_zoom_speed: 1.0,
+            touch_undo_redo_gestures: true,
+            undo_memory_limit_mb: 256,
+        }
+    }
+}
+
+impl StudioPreferences {
+    /// Effective pixel margin used when fitting the canvas to the screen (`0` in `Full` mode).
+    #[must_use]
+    pub fn effective_fit_margin_px(&self) -> u32 {
+        match self.fit_mode {
+            FitScreenMode::Full => 0,
+            FitScreenMode::Margin => self.fit_margin_px.min(512),
+        }
+    }
+}
+
 /// Top-level studio workspace separation: standard 2D canvas/animation vs 3D `.3dslop` texture paint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StudioMode {
@@ -298,6 +455,10 @@ pub struct ViewChrome {
     pub layer_adj_drag: Option<(LayerId, ValueCorrection)>,
     pub launcher_tab: LauncherTab,
     pub show_3d_scene_panel: bool,
+    pub show_preferences_window: bool,
+    pub preferences_tab: PreferencesTab,
+    /// When `true`, the Home Launcher's "Screen" size preset tracks live rotated screen dimensions.
+    pub home_use_screen_size: bool,
     /// UI-owned text box draft on Home Launcher for importing a brush by path.
     pub brush_import_draft: String,
 }
@@ -333,6 +494,9 @@ impl Default for ViewChrome {
             layer_adj_drag: None,
             launcher_tab: LauncherTab::Canvas2D,
             show_3d_scene_panel: false,
+            show_preferences_window: false,
+            preferences_tab: PreferencesTab::Appearance,
+            home_use_screen_size: false,
             brush_import_draft: String::new(),
         }
     }
@@ -730,6 +894,7 @@ impl PaletteState {
 pub struct DocumentReadback {
     active_tool: ToolKind,
     document_size: [u32; 2],
+    viewport_size: [u32; 2],
     total_strokes: u64,
     brush_path: String,
     psd_path: String,
@@ -757,6 +922,7 @@ impl Default for DocumentReadback {
         Self {
             active_tool: ToolKind::Brush,
             document_size: [1920, 1080],
+            viewport_size: [1920, 1080],
             total_strokes: 0,
             brush_path: String::new(),
             psd_path: "artwork.psd".to_string(),
@@ -792,6 +958,11 @@ impl DocumentReadback {
     #[must_use]
     pub const fn document_size(&self) -> [u32; 2] {
         self.document_size
+    }
+
+    #[must_use]
+    pub const fn viewport_size(&self) -> [u32; 2] {
+        self.viewport_size
     }
 
     #[must_use]
@@ -921,6 +1092,10 @@ impl DocumentReadback {
 
     pub(crate) fn set_document_size(&mut self, size: [u32; 2]) {
         self.document_size = size;
+    }
+
+    pub(crate) fn set_viewport_size(&mut self, size: [u32; 2]) {
+        self.viewport_size = [size[0].max(1), size[1].max(1)];
     }
 
     pub(crate) fn bump_total_strokes(&mut self) {
@@ -1059,6 +1234,8 @@ fn record_recent_entry(list: &mut Vec<String>, path: &str) {
 pub struct StudioState {
     /// UI-owned toggles, tabs, dock modes, and transient chrome modals.
     pub view: ViewChrome,
+    /// User-configurable studio preferences (theme colors, fit-to-screen mode, UI scale, input/history).
+    pub preferences: StudioPreferences,
     /// UI-owned color swatch decks and swatch selection/gradient state.
     pub palettes: PaletteState,
     /// Renderer-owned read-only snapshot (document size, paths, text session, active tool, status).
@@ -1255,14 +1432,35 @@ pub fn decode_palettes_file(text: &str) -> Vec<ColorPalette> {
     palettes
 }
 
-/// Encodes workspace panel visibility, layout preference, and autosave/stylus settings for persistence.
+fn encode_rgb_triplet(rgb: [u8; 3]) -> String {
+    format!("{},{},{}", rgb[0], rgb[1], rgb[2])
+}
+
+fn parse_rgb_triplet(raw: &str) -> Option<[u8; 3]> {
+    let mut parts = raw.split(',').map(str::trim);
+    let r = parts.next()?.parse::<u8>().ok()?;
+    let g = parts.next()?.parse::<u8>().ok()?;
+    let b = parts.next()?.parse::<u8>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some([r, g, b])
+}
+
+/// Encodes workspace panel visibility, layout preference, theme colors, and studio preferences for persistence.
 #[must_use]
 pub fn encode_workspace_layout(state: &StudioState) -> String {
     let v = &state.view;
+    let p = &state.preferences;
+    let t = &p.theme;
     let compact_mode = match v.mobile_compact_ui {
         None => "auto",
         Some(true) => "compact",
         Some(false) => "desktop",
+    };
+    let fit_mode = match p.fit_mode {
+        FitScreenMode::Full => "full",
+        FitScreenMode::Margin => "margin",
     };
     format!(
         "SLOPWS1\n\
@@ -1280,7 +1478,23 @@ pub fn encode_workspace_layout(state: &StudioState) -> String {
          color_panel_mode={}\n\
          layers_panel_mode={}\n\
          active_palette={}\n\
-         mobile_compact_ui={}\n",
+         mobile_compact_ui={}\n\
+         fit_screen_mode={}\n\
+         fit_screen_margin_px={}\n\
+         auto_fit_on_open={}\n\
+         ui_font_scale={:.3}\n\
+         show_brush_cursor_ring={}\n\
+         show_top_bar_tool_shortcuts={}\n\
+         wheel_zoom_speed={:.3}\n\
+         touch_undo_redo_gestures={}\n\
+         undo_memory_limit_mb={}\n\
+         impasto_strength={:.3}\n\
+         theme_accent_primary={}\n\
+         theme_accent_secondary={}\n\
+         theme_surface_card={}\n\
+         theme_text_primary={}\n\
+         theme_workspace_desk={}\n\
+         theme_card_opacity={}\n",
         v.show_tools_hud,
         v.show_brush_editor,
         v.show_timeline_bar,
@@ -1296,6 +1510,22 @@ pub fn encode_workspace_layout(state: &StudioState) -> String {
         encode_right_panel_mode(v.layers_panel_mode),
         state.palettes.active,
         compact_mode,
+        fit_mode,
+        p.fit_margin_px.min(512),
+        p.auto_fit_on_open,
+        p.ui_font_scale.clamp(0.85, 1.35),
+        p.show_brush_cursor_ring,
+        p.show_top_bar_tool_shortcuts,
+        p.wheel_zoom_speed.clamp(0.4, 2.5),
+        p.touch_undo_redo_gestures,
+        p.undo_memory_limit_mb.clamp(64, 2048),
+        state.impasto_strength.clamp(0.0, 2.0),
+        encode_rgb_triplet(t.accent_primary),
+        encode_rgb_triplet(t.accent_secondary),
+        encode_rgb_triplet(t.surface_card),
+        encode_rgb_triplet(t.text_primary),
+        encode_rgb_triplet(t.workspace_desk),
+        t.card_opacity.clamp(180, 255),
     )
 }
 
@@ -1392,6 +1622,93 @@ pub fn apply_workspace_layout(state: &mut StudioState, text: &str) {
                     "desktop" | "false" => Some(false),
                     _ => None,
                 };
+            }
+            "fit_screen_mode" => {
+                state.preferences.fit_mode = match v {
+                    "margin" => FitScreenMode::Margin,
+                    _ => FitScreenMode::Full,
+                };
+            }
+            "fit_screen_margin_px" => {
+                if let Ok(px) = v.parse::<u32>() {
+                    state.preferences.fit_margin_px = px.min(512);
+                }
+            }
+            "auto_fit_on_open" => {
+                if let Some(b) = parse_bool(v) {
+                    state.preferences.auto_fit_on_open = b;
+                }
+            }
+            "ui_font_scale" => {
+                if let Ok(scale) = v.parse::<f32>()
+                    && scale.is_finite()
+                {
+                    state.preferences.ui_font_scale = scale.clamp(0.85, 1.35);
+                }
+            }
+            "show_brush_cursor_ring" => {
+                if let Some(b) = parse_bool(v) {
+                    state.preferences.show_brush_cursor_ring = b;
+                }
+            }
+            "show_top_bar_tool_shortcuts" => {
+                if let Some(b) = parse_bool(v) {
+                    state.preferences.show_top_bar_tool_shortcuts = b;
+                }
+            }
+            "wheel_zoom_speed" => {
+                if let Ok(spd) = v.parse::<f32>()
+                    && spd.is_finite()
+                {
+                    state.preferences.wheel_zoom_speed = spd.clamp(0.4, 2.5);
+                }
+            }
+            "touch_undo_redo_gestures" => {
+                if let Some(b) = parse_bool(v) {
+                    state.preferences.touch_undo_redo_gestures = b;
+                }
+            }
+            "undo_memory_limit_mb" => {
+                if let Ok(mb) = v.parse::<u32>() {
+                    state.preferences.undo_memory_limit_mb = mb.clamp(64, 2048);
+                }
+            }
+            "impasto_strength" => {
+                if let Ok(val) = v.parse::<f32>()
+                    && val.is_finite()
+                {
+                    state.impasto_strength = val.clamp(0.0, 2.0);
+                }
+            }
+            "theme_accent_primary" => {
+                if let Some(rgb) = parse_rgb_triplet(v) {
+                    state.preferences.theme.accent_primary = rgb;
+                }
+            }
+            "theme_accent_secondary" => {
+                if let Some(rgb) = parse_rgb_triplet(v) {
+                    state.preferences.theme.accent_secondary = rgb;
+                }
+            }
+            "theme_surface_card" => {
+                if let Some(rgb) = parse_rgb_triplet(v) {
+                    state.preferences.theme.surface_card = rgb;
+                }
+            }
+            "theme_text_primary" => {
+                if let Some(rgb) = parse_rgb_triplet(v) {
+                    state.preferences.theme.text_primary = rgb;
+                }
+            }
+            "theme_workspace_desk" => {
+                if let Some(rgb) = parse_rgb_triplet(v) {
+                    state.preferences.theme.workspace_desk = rgb;
+                }
+            }
+            "theme_card_opacity" => {
+                if let Ok(alpha) = v.parse::<u8>() {
+                    state.preferences.theme.card_opacity = alpha.clamp(180, 255);
+                }
             }
             _ => {}
         }
@@ -1993,6 +2310,7 @@ impl Default for StudioState {
         let brush_dynamics = presets[0].dynamics.clone();
         Self {
             view: ViewChrome::default(),
+            preferences: StudioPreferences::default(),
             palettes: PaletteState::default(),
             readback: DocumentReadback::default(),
             tool_params: ToolParams::default(),
@@ -2127,6 +2445,10 @@ pub struct UiActions {
     pub delete_brush_preset: Option<usize>,
     pub delete_brush_pack: Option<String>,
     pub import_brush: Option<String>,
+    pub export_brush: Option<String>,
+    pub export_brush_pack: Option<String>,
+    pub save_brush_dialog: bool,
+    pub save_brush_pack_dialog: bool,
     pub save_brush_settings: bool,
     pub duplicate_brush_preset: bool,
     pub open_brush_tip_image_dialog: bool,
@@ -2428,5 +2750,44 @@ impl StudioState {
     #[cfg(test)]
     pub(crate) fn double_tap_palette_slot(&mut self, slot: usize) -> Option<(usize, usize)> {
         self.palettes.double_tap_slot(slot, &self.picker).0
+    }
+}
+
+#[cfg(test)]
+mod preferences_persistence_tests {
+    use super::*;
+
+    #[test]
+    fn workspace_layout_round_trips_preferences_and_theme_colors() {
+        let mut s = StudioState::default();
+        s.preferences.fit_mode = FitScreenMode::Margin;
+        s.preferences.fit_margin_px = 48;
+        s.preferences.auto_fit_on_open = false;
+        s.preferences.ui_font_scale = 1.15;
+        s.preferences.show_brush_cursor_ring = false;
+        s.preferences.show_top_bar_tool_shortcuts = false;
+        s.preferences.wheel_zoom_speed = 1.4;
+        s.preferences.touch_undo_redo_gestures = false;
+        s.preferences.undo_memory_limit_mb = 512;
+        s.preferences.theme = StudioTheme::from_preset(ThemePreset::OceanTeal);
+        s.preferences.theme.card_opacity = 220;
+        s.impasto_strength = 1.25;
+
+        let encoded = encode_workspace_layout(&s);
+        let mut loaded = StudioState::default();
+        apply_workspace_layout(&mut loaded, &encoded);
+
+        assert_eq!(loaded.preferences.fit_mode, FitScreenMode::Margin);
+        assert_eq!(loaded.preferences.fit_margin_px, 48);
+        assert_eq!(loaded.preferences.effective_fit_margin_px(), 48);
+        assert!(!loaded.preferences.auto_fit_on_open);
+        assert!((loaded.preferences.ui_font_scale - 1.15).abs() < 1e-3);
+        assert!(!loaded.preferences.show_brush_cursor_ring);
+        assert!(!loaded.preferences.show_top_bar_tool_shortcuts);
+        assert!((loaded.preferences.wheel_zoom_speed - 1.4).abs() < 1e-3);
+        assert!(!loaded.preferences.touch_undo_redo_gestures);
+        assert_eq!(loaded.preferences.undo_memory_limit_mb, 512);
+        assert_eq!(loaded.preferences.theme, s.preferences.theme);
+        assert!((loaded.impasto_strength - 1.25).abs() < 1e-3);
     }
 }

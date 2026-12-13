@@ -108,6 +108,14 @@ impl StudioHistory {
         self.redo_stack.len()
     }
 
+    /// Updates the maximum retained undo/redo byte budget, trimming oldest steps if needed.
+    pub fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes.max(1);
+        while self.undo_stack.len() > 1 && self.total_bytes() > self.max_bytes {
+            self.undo_stack.remove(0);
+        }
+    }
+
     /// Pushes a tile-level edit entry onto the stack if non-empty.
     pub fn push(&mut self, entry: HistoryEntry) {
         if entry.patches.is_empty() {

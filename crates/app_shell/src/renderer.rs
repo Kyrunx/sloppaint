@@ -116,9 +116,33 @@ impl Renderer {
         Ok(())
     }
 
-    /// Updates swapchain size after window resize.
+    /// Updates swapchain size after window resize (including screen rotation).
     pub fn resize(&mut self, width: u32, height: u32) {
         self.gpu.resize(width, height);
+        self.editor
+            .sync_viewport_size([self.gpu.width, self.gpu.height]);
+    }
+
+    /// Toggles the Studio Preferences window (`Ctrl+,`).
+    pub fn toggle_preferences_window(&mut self) {
+        self.editor.studio.view.show_preferences_window =
+            !self.editor.studio.view.show_preferences_window;
+    }
+
+    /// Mouse wheel / trackpad zoom speed multiplier from user preferences.
+    #[must_use]
+    pub fn wheel_zoom_speed(&self) -> f32 {
+        self.editor
+            .studio
+            .preferences
+            .wheel_zoom_speed
+            .clamp(0.4, 2.5)
+    }
+
+    /// Whether 2-finger tap undo and 3-finger tap redo touch gestures are enabled in preferences.
+    #[must_use]
+    pub fn touch_undo_redo_enabled(&self) -> bool {
+        self.editor.studio.preferences.touch_undo_redo_gestures
     }
 
     /// Switches active tool, committing any open stroke/session or beginning transform when needed.
@@ -540,6 +564,8 @@ impl Renderer {
         }
 
         self.editor.last_ppp = (window.scale_factor() as f32).max(0.5);
+        self.editor
+            .sync_viewport_size([self.gpu.width, self.gpu.height]);
         let overlay = self.editor.build_overlay();
         let raw_input = egui_state.take_egui_input(window);
         let mut ui_actions = UiActions::default();
@@ -566,6 +592,9 @@ impl Renderer {
         }
 
         let [doc_w, doc_h] = self.editor.studio.readback().document_size();
+        self.gpu
+            .paint_gpu
+            .set_desk_color(self.editor.studio.preferences.theme.desk_linear_rgb());
         self.gpu.paint_gpu.update_uniforms(
             &self.gpu.queue,
             [self.gpu.width, self.gpu.height],

@@ -55,10 +55,14 @@ pub enum DialogKind {
     SaveGif,
     /// Save a rendered 3D viewport frame as `.png`.
     Save3dRenderPng,
+    /// Export a single brush preset file (`.slopbrush`, `.brush`, `.brushset`, `.slopb`).
+    SaveBrush,
+    /// Export a multi-brush pack file (`.slopbrush`, `.brushset`, `.slopb`).
+    SaveBrushPack,
 }
 
 /// Complete list of every [`DialogKind`] variant for exhaustive parity checks and spec lookup.
-pub const ALL_DIALOG_KINDS: [DialogKind; 22] = [
+pub const ALL_DIALOG_KINDS: [DialogKind; 24] = [
     DialogKind::OpenBrush,
     DialogKind::PickBrushDir,
     DialogKind::OpenPsd,
@@ -81,6 +85,8 @@ pub const ALL_DIALOG_KINDS: [DialogKind; 22] = [
     DialogKind::OpenBrushGrainImage,
     DialogKind::OpenCanvasBgTexture,
     DialogKind::OpenFontFile,
+    DialogKind::SaveBrush,
+    DialogKind::SaveBrushPack,
 ];
 
 /// Picker interaction mode encoded in [`DialogSpec`].
@@ -105,7 +111,9 @@ pub struct DialogSpec {
     pub java_const: &'static str,
 }
 
-const EXT_BRUSH: &[&str] = &["abr", "sut", "brush", "brushset"];
+const EXT_BRUSH: &[&str] = &["slopbrush", "slopb", "abr", "sut", "brush", "brushset"];
+const EXT_SAVE_BRUSH: &[&str] = &["slopbrush", "brush", "brushset", "slopb"];
+const EXT_SAVE_BRUSH_PACK: &[&str] = &["slopbrush", "brushset", "slopb"];
 const EXT_IMAGE: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp"];
 const EXT_PSD: &[&str] = &["psd"];
 const EXT_PNG: &[&str] = &["png"];
@@ -121,10 +129,10 @@ const EXT_NONE: &[&str] = &[];
 const SPEC_OPEN_BRUSH: DialogSpec = DialogSpec {
     kind: DialogKind::OpenBrush,
     mode: DialogMode::OpenFile,
-    title: "Import Brush (.abr, .sut, .brush, .brushset)",
+    title: "Import Brush (.slopbrush, .abr, .sut, .brush, .brushset)",
     filter_label: "Brush Files",
     extensions: EXT_BRUSH,
-    default_name: "brush.sut",
+    default_name: "brush.slopbrush",
     android_id: 0,
     java_const: "KIND_OPEN_BRUSH",
 };
@@ -338,6 +346,26 @@ const SPEC_OPEN_FONT_FILE: DialogSpec = DialogSpec {
     android_id: 21,
     java_const: "KIND_OPEN_FONT_FILE",
 };
+const SPEC_SAVE_BRUSH: DialogSpec = DialogSpec {
+    kind: DialogKind::SaveBrush,
+    mode: DialogMode::SaveFile,
+    title: "Export Brush (.slopbrush, .brush)",
+    filter_label: "Brush Export",
+    extensions: EXT_SAVE_BRUSH,
+    default_name: "brush.slopbrush",
+    android_id: 22,
+    java_const: "KIND_SAVE_BRUSH",
+};
+const SPEC_SAVE_BRUSH_PACK: DialogSpec = DialogSpec {
+    kind: DialogKind::SaveBrushPack,
+    mode: DialogMode::SaveFile,
+    title: "Export Brush Pack (.slopbrush, .brushset)",
+    filter_label: "Brush Pack Export",
+    extensions: EXT_SAVE_BRUSH_PACK,
+    default_name: "brushes.slopbrush",
+    android_id: 23,
+    java_const: "KIND_SAVE_BRUSH_PACK",
+};
 
 /// Validation error returned when a picked file/directory fails the [`DialogSpec`] contract.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -412,6 +440,8 @@ impl DialogKind {
             Self::OpenBrushGrainImage => &SPEC_OPEN_BRUSH_GRAIN_IMAGE,
             Self::OpenCanvasBgTexture => &SPEC_OPEN_CANVAS_BG_TEXTURE,
             Self::OpenFontFile => &SPEC_OPEN_FONT_FILE,
+            Self::SaveBrush => &SPEC_SAVE_BRUSH,
+            Self::SaveBrushPack => &SPEC_SAVE_BRUSH_PACK,
         }
     }
 
@@ -1064,7 +1094,7 @@ mod tests {
             .unwrap_or(0);
         assert!(
             java_src.contains(&format!("MAX_DIALOG_KIND = {max_expected}"))
-                || java_src.contains("MAX_DIALOG_KIND = KIND_OPEN_FONT_FILE"),
+                || java_src.contains("MAX_DIALOG_KIND = KIND_SAVE_BRUSH_PACK"),
             "SlopPaintActivity.java MAX_DIALOG_KIND must match max android_id ({max_expected})"
         );
 

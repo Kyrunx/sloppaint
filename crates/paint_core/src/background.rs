@@ -5,6 +5,9 @@
 //! seamless texture tiled across the canvas. Pure data only — no `wgpu` or UI
 //! types — so it stays headless-testable and serializable by `.slop` codecs.
 
+/// Maximum background texture height-map impasto strength (`paper_tooth`).
+pub const MAX_PAPER_TOOTH: f32 = 2.0;
+
 /// Background painted beneath the document's Layer 0 (the workspace canvas).
 ///
 /// The renderer maps each variant onto the `fs_bg` mode in
@@ -33,7 +36,7 @@ pub enum CanvasBackground {
         tile_scale: f32,
         /// Linear-RGBA tint multiplied over the sampled texture.
         tint: [f32; 4],
-        /// Paper-tooth strength `[0.0, 1.0]` coupled into impasto shading.
+        /// Height-map impasto coupling strength `[0.0, MAX_PAPER_TOOTH]` solved from texture values.
         paper_tooth: f32,
     },
 }
@@ -68,16 +71,16 @@ impl CanvasBackground {
         }
     }
 
-    /// Paper-tooth strength coupled into impasto shading (tiled mode only).
+    /// Paper-tooth height-map strength coupled into impasto shading (tiled mode only).
     #[must_use]
     pub fn paper_tooth(&self) -> f32 {
         match self {
-            Self::TiledTexture { paper_tooth, .. } => paper_tooth.clamp(0.0, 1.0),
+            Self::TiledTexture { paper_tooth, .. } => paper_tooth.clamp(0.0, MAX_PAPER_TOOTH),
             _ => 0.0,
         }
     }
 
-    /// Returns `self` with `tile_scale` (`>= 1.0`) and `paper_tooth` (`0.0..=1.0`) clamped.
+    /// Returns `self` with `tile_scale` (`>= 1.0`) and `paper_tooth` (`0.0..=MAX_PAPER_TOOTH`) clamped.
     #[must_use]
     pub fn sanitized(mut self) -> Self {
         if let Self::TiledTexture {
@@ -92,7 +95,7 @@ impl CanvasBackground {
                 1.0
             };
             *paper_tooth = if paper_tooth.is_finite() {
-                paper_tooth.clamp(0.0, 1.0)
+                paper_tooth.clamp(0.0, MAX_PAPER_TOOTH)
             } else {
                 0.0
             };
@@ -174,7 +177,7 @@ mod tests {
             paper_tooth: 5.0,
         }
         .sanitized();
-        assert!((tiled.paper_tooth() - 1.0).abs() < 1e-6);
+        assert!((tiled.paper_tooth() - MAX_PAPER_TOOTH).abs() < 1e-6);
         assert!((tiled.tile_scale() - 1.0).abs() < 1e-6);
         let nan_bg = CanvasBackground::TiledTexture {
             rgba: vec![0; 4],

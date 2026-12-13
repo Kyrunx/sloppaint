@@ -43,7 +43,6 @@ const BORDER_CARD: egui::Color32 = egui::Color32::from_rgba_premultiplied(64, 75
 const ACCENT_VIOLET: egui::Color32 = egui::Color32::from_rgb(138, 108, 255);
 const ACCENT_VIOLET_BRIGHT: egui::Color32 = egui::Color32::from_rgb(164, 128, 255);
 const ACCENT_VIOLET_DEEP: egui::Color32 = egui::Color32::from_rgb(142, 106, 255);
-const ACCENT_GLOW_BG: egui::Color32 = egui::Color32::from_rgb(154, 114, 255);
 const ACCENT_INDIGO: egui::Color32 = egui::Color32::from_rgb(104, 126, 255);
 const ACCENT_SOFT: egui::Color32 = egui::Color32::from_rgba_premultiplied(128, 106, 255, 58);
 const BUTTON_BORDER_GLOW: egui::Color32 = egui::Color32::from_rgba_premultiplied(220, 210, 255, 70);
@@ -51,7 +50,6 @@ const DOCK_ACTIVE_BORDER: egui::Color32 =
     egui::Color32::from_rgba_premultiplied(240, 232, 255, 110);
 const TEXT_PRIMARY: egui::Color32 = egui::Color32::from_rgb(234, 238, 249);
 const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(142, 152, 180);
-const INK_LIGHT_ALT: egui::Color32 = egui::Color32::from_rgb(232, 230, 245);
 const DIM_SLATE: egui::Color32 = egui::Color32::from_rgb(86, 94, 122);
 
 /// Single hover fill for every widget role (theme, icon buttons, dock tiles).
@@ -71,6 +69,139 @@ const STATUS_ERR_SOFT: egui::Color32 = egui::Color32::from_rgb(245, 115, 115);
 const STATUS_WARN: egui::Color32 = egui::Color32::from_rgb(245, 110, 110);
 const STATUS_OK: egui::Color32 = egui::Color32::from_rgb(100, 220, 155);
 const TOAST_FILL: egui::Color32 = egui::Color32::from_rgba_premultiplied(20, 24, 38, 240);
+
+/// Live resolved color palette derived from [`StudioTheme`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResolvedTheme {
+    bg_top_bar: egui::Color32,
+    bg_card: egui::Color32,
+    bg_card_alt: egui::Color32,
+    bg_well: egui::Color32,
+    border_card: egui::Color32,
+    hover_fill: egui::Color32,
+    accent_primary: egui::Color32,
+    accent_bright: egui::Color32,
+    accent_deep: egui::Color32,
+    accent_secondary: egui::Color32,
+    text_primary: egui::Color32,
+    text_muted: egui::Color32,
+    brand_wordmark: egui::Color32,
+    ink_on_accent: egui::Color32,
+    toast_fill: egui::Color32,
+}
+
+fn color_rel_luminance(c: egui::Color32) -> f32 {
+    let [r, g, b, _] = c.to_srgba_unmultiplied();
+    0.2126 * paint_pigment::srgb_to_linear(f32::from(r) / 255.0)
+        + 0.7152 * paint_pigment::srgb_to_linear(f32::from(g) / 255.0)
+        + 0.0722 * paint_pigment::srgb_to_linear(f32::from(b) / 255.0)
+}
+
+fn resolve_studio_theme(theme: &StudioTheme) -> ResolvedTheme {
+    if *theme == StudioTheme::default() {
+        return ResolvedTheme {
+            bg_top_bar: BG_TOP_BAR,
+            bg_card: BG_CARD,
+            bg_card_alt: BG_CARD_ALT,
+            bg_well: BG_WELL,
+            border_card: BORDER_CARD,
+            hover_fill: HOVER_FILL,
+            accent_primary: ACCENT_VIOLET,
+            accent_bright: ACCENT_VIOLET_BRIGHT,
+            accent_deep: ACCENT_VIOLET_DEEP,
+            accent_secondary: ACCENT_INDIGO,
+            text_primary: TEXT_PRIMARY,
+            text_muted: TEXT_MUTED,
+            brand_wordmark: BRAND_WORDMARK,
+            ink_on_accent: INK_ON_ACCENT,
+            toast_fill: TOAST_FILL,
+        };
+    }
+    let sc = egui::Color32::from_rgb(
+        theme.surface_card[0],
+        theme.surface_card[1],
+        theme.surface_card[2],
+    );
+    let ap = egui::Color32::from_rgb(
+        theme.accent_primary[0],
+        theme.accent_primary[1],
+        theme.accent_primary[2],
+    );
+    let as_col = egui::Color32::from_rgb(
+        theme.accent_secondary[0],
+        theme.accent_secondary[1],
+        theme.accent_secondary[2],
+    );
+    let tp = egui::Color32::from_rgb(
+        theme.text_primary[0],
+        theme.text_primary[1],
+        theme.text_primary[2],
+    );
+    let bg_top_bar = shift_color_brightness(sc, -5);
+    let alpha = theme.card_opacity.clamp(180, 255);
+    let bg_card = egui::Color32::from_rgba_unmultiplied(
+        theme.surface_card[0],
+        theme.surface_card[1],
+        theme.surface_card[2],
+        alpha,
+    );
+    let bg_card_alt = shift_color_brightness(sc, 9);
+    let bg_well = shift_color_brightness(sc, -9);
+    let hover_fill = shift_color_brightness(sc, 24).lerp_to_gamma(ap, 0.14);
+    let border_rgb = shift_color_brightness(sc, 38).lerp_to_gamma(ap, 0.22);
+    let border_card =
+        egui::Color32::from_rgba_unmultiplied(border_rgb.r(), border_rgb.g(), border_rgb.b(), 145);
+    let accent_bright = shift_color_brightness(ap, 24);
+    let accent_deep = shift_color_brightness(ap, -6);
+    let text_muted = tp.lerp_to_gamma(sc, 0.42);
+    let brand_wordmark = tp.lerp_to_gamma(accent_bright, 0.52);
+    // Pick dark or crisp white ink against the accent gradient midpoint to preserve >= 4.5:1 contrast.
+    let mid_accent = as_col.lerp_to_gamma(ap, 0.5);
+    let lum_mid = color_rel_luminance(mid_accent);
+    let lum_dark = color_rel_luminance(INK_ON_ACCENT);
+    let contrast_dark = (lum_mid.max(lum_dark) + 0.05) / (lum_mid.min(lum_dark) + 0.05);
+    let contrast_white = (1.0 + 0.05) / (lum_mid + 0.05);
+    let ink_on_accent = if contrast_dark >= contrast_white {
+        INK_ON_ACCENT
+    } else {
+        egui::Color32::WHITE
+    };
+    let toast_fill =
+        egui::Color32::from_rgba_unmultiplied(bg_top_bar.r(), bg_top_bar.g(), bg_top_bar.b(), 242);
+
+    ResolvedTheme {
+        bg_top_bar,
+        bg_card,
+        bg_card_alt,
+        bg_well,
+        border_card,
+        hover_fill,
+        accent_primary: ap,
+        accent_bright,
+        accent_deep,
+        accent_secondary: as_col,
+        text_primary: tp,
+        text_muted,
+        brand_wordmark,
+        ink_on_accent,
+        toast_fill,
+    }
+}
+
+thread_local! {
+    static ACTIVE_THEME: std::cell::Cell<ResolvedTheme> =
+        std::cell::Cell::new(resolve_studio_theme(&StudioTheme::default()));
+}
+
+#[inline]
+fn active_theme() -> ResolvedTheme {
+    ACTIVE_THEME.with(std::cell::Cell::get)
+}
+
+fn set_active_theme(theme: &StudioTheme) {
+    let resolved = resolve_studio_theme(theme);
+    ACTIVE_THEME.with(|cell| cell.set(resolved));
+}
 
 #[inline]
 fn drop_highlight_fill() -> egui::Color32 {
@@ -138,11 +269,15 @@ pub fn draw_studio_ui(
         .view
         .mobile_compact_ui
         .unwrap_or_else(|| ctx.content_rect().width() < 900.0);
-    apply_sloppaint_theme(&ctx, compact_ui);
+    set_active_theme(&state.preferences.theme);
+    apply_sloppaint_theme(&ctx, compact_ui, &state.preferences);
 
     let mut actions = UiActions::default();
     if state.view.show_home_screen {
         draw_home_launcher(&ctx, state, &mut actions);
+        if state.view.show_preferences_window {
+            draw_preferences_window(&ctx, state, compact_ui, &mut actions);
+        }
         if state.view.file_browser.is_some() {
             draw_file_browser_modal(&ctx, state, &mut actions);
         }
@@ -194,6 +329,9 @@ pub fn draw_studio_ui(
     if state.view.show_shortcuts_help {
         draw_shortcuts_window(&ctx, state);
     }
+    if state.view.show_preferences_window {
+        draw_preferences_window(&ctx, state, compact_ui, &mut actions);
+    }
     if state.view.layer_context_menu.is_some() {
         draw_layer_context_menu(&ctx, state, doc, &mut actions);
     }
@@ -222,67 +360,104 @@ pub fn draw_studio_ui(
 
 // ── Styling Helpers ──────────────────────────────────────────────────────────────────────────────
 
-fn apply_sloppaint_theme(ctx: &egui::Context, compact_ui: bool) {
-    let applied_id = egui::Id::unique("sloppaint_theme_mode");
-    let prev: Option<bool> = ctx.data(|d| d.get_temp(applied_id));
-    if prev == Some(compact_ui) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AppliedThemeKey {
+    compact_ui: bool,
+    theme: StudioTheme,
+    font_scale_milli: u32,
+}
+
+fn apply_sloppaint_theme(ctx: &egui::Context, compact_ui: bool, prefs: &StudioPreferences) {
+    let font_scale = prefs.ui_font_scale.clamp(0.85, 1.35);
+    let key = AppliedThemeKey {
+        compact_ui,
+        theme: prefs.theme,
+        font_scale_milli: (font_scale * 1000.0).round() as u32,
+    };
+    let applied_id = egui::Id::unique("sloppaint_theme_mode_v2");
+    let prev: Option<AppliedThemeKey> = ctx.data(|d| d.get_temp(applied_id));
+    if prev == Some(key) {
         return;
     }
-    ctx.data_mut(|d| d.insert_temp(applied_id, compact_ui));
+    ctx.data_mut(|d| d.insert_temp(applied_id, key));
 
+    let t = active_theme();
     let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
+    style.text_styles.insert(
+        egui::TextStyle::Body,
+        egui::FontId::proportional(13.5 * font_scale),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Button,
+        egui::FontId::proportional(13.0 * font_scale),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Small,
+        egui::FontId::proportional(11.5 * font_scale),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Monospace,
+        egui::FontId::monospace(12.2 * font_scale),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Heading,
+        egui::FontId::new(16.5 * font_scale, brand_font()),
+    );
+
     if compact_ui {
-        style.spacing.item_spacing = egui::vec2(4.0, 4.0);
-        style.spacing.button_padding = egui::vec2(5.0, 3.0);
-        style.spacing.interact_size = egui::vec2(24.0, 20.0);
-        style.spacing.slider_width = 92.0;
+        style.spacing.item_spacing = egui::vec2(4.5, 4.5);
+        style.spacing.button_padding = egui::vec2(6.0, 3.5);
+        style.spacing.interact_size = egui::vec2(26.0, 22.0);
+        style.spacing.slider_width = 96.0;
         style.spacing.scroll.bar_width = 10.0;
         style.spacing.scroll.bar_outer_margin = 3.0;
     } else {
-        style.spacing.item_spacing = egui::vec2(6.0, 6.0);
-        style.spacing.button_padding = egui::vec2(8.0, 4.0);
-        style.spacing.slider_width = 132.0;
+        style.spacing.item_spacing = egui::vec2(6.5, 6.0);
+        style.spacing.button_padding = egui::vec2(9.0, 4.5);
+        style.spacing.interact_size = egui::vec2(30.0, 22.0);
+        style.spacing.slider_width = 136.0;
     }
 
     let mut v = egui::Visuals::dark();
-    v.panel_fill = BG_TOP_BAR;
-    v.window_fill = BG_CARD;
-    v.window_stroke = egui::Stroke::new(1.0, BORDER_CARD);
+    v.panel_fill = t.bg_top_bar;
+    v.window_fill = t.bg_card;
+    v.window_stroke = egui::Stroke::new(1.0, t.border_card);
     // Concentric with the RADIUS_INNER widgets + CARD_PADDING (RADIUS_CARD == RADIUS_INNER + CARD_PADDING).
     v.window_corner_radius = egui::CornerRadius::same(RADIUS_CARD);
     v.window_shadow = CARD_SHADOW;
     v.menu_corner_radius = egui::CornerRadius::same(RADIUS_INNER);
     v.popup_shadow = v.window_shadow;
-    v.selection.bg_fill = ACCENT_VIOLET;
-    v.selection.stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+    v.selection.bg_fill = t.accent_primary;
+    v.selection.stroke = egui::Stroke::new(1.0, t.ink_on_accent);
+    v.extreme_bg_color = t.bg_well;
 
-    v.widgets.noninteractive.bg_fill = BG_CARD;
-    v.widgets.noninteractive.weak_bg_fill = BG_CARD_ALT;
-    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, BORDER_CARD);
-    v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, TEXT_PRIMARY);
+    v.widgets.noninteractive.bg_fill = t.bg_card;
+    v.widgets.noninteractive.weak_bg_fill = t.bg_card_alt;
+    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, t.border_card);
+    v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, t.text_primary);
     v.widgets.noninteractive.corner_radius = egui::CornerRadius::same(RADIUS_INNER);
 
-    v.widgets.inactive.bg_fill = BG_CARD_ALT;
-    v.widgets.inactive.weak_bg_fill = BG_CARD_ALT;
-    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, BORDER_CARD);
-    v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, TEXT_PRIMARY);
+    v.widgets.inactive.bg_fill = t.bg_card_alt;
+    v.widgets.inactive.weak_bg_fill = t.bg_card_alt;
+    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, t.border_card);
+    v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, t.text_primary);
     v.widgets.inactive.corner_radius = egui::CornerRadius::same(RADIUS_INNER);
 
-    v.widgets.hovered.bg_fill = HOVER_FILL;
-    v.widgets.hovered.weak_bg_fill = HOVER_FILL;
-    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, ACCENT_VIOLET);
+    v.widgets.hovered.bg_fill = t.hover_fill;
+    v.widgets.hovered.weak_bg_fill = t.hover_fill;
+    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, t.accent_primary);
     v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
     v.widgets.hovered.corner_radius = egui::CornerRadius::same(RADIUS_INNER);
 
-    v.widgets.active.bg_fill = ACCENT_VIOLET;
-    v.widgets.active.weak_bg_fill = ACCENT_VIOLET;
-    // No white outline: selected toggles/tabs read as calm violet pills instead
+    v.widgets.active.bg_fill = t.accent_primary;
+    v.widgets.active.weak_bg_fill = t.accent_primary;
+    // No white outline: selected toggles/tabs read as calm accent pills instead
     // of a wall of outlined blocks next to the single gradient primary action.
     v.widgets.active.bg_stroke = egui::Stroke::NONE;
-    v.widgets.active.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+    v.widgets.active.fg_stroke = egui::Stroke::new(1.0, t.ink_on_accent);
     v.widgets.active.corner_radius = egui::CornerRadius::same(RADIUS_INNER);
 
-    v.override_text_color = Some(TEXT_PRIMARY);
+    v.override_text_color = Some(t.text_primary);
     style.visuals = v;
     ctx.set_style_of(egui::Theme::Dark, style);
 }
@@ -310,12 +485,22 @@ fn add_h_gradient_quad(
 }
 
 fn glass_card_frame() -> egui::Frame {
+    let t = active_theme();
     egui::Frame::new()
-        .fill(BG_CARD)
-        .stroke(egui::Stroke::new(1.0, BORDER_CARD))
+        .fill(t.bg_card)
+        .stroke(egui::Stroke::new(1.0, t.border_card))
         .corner_radius(egui::CornerRadius::same(RADIUS_CARD))
         .inner_margin(egui::Margin::same(CARD_PADDING))
         .shadow(CARD_SHADOW)
+}
+
+fn inset_well_frame() -> egui::Frame {
+    let t = active_theme();
+    egui::Frame::new()
+        .fill(t.bg_well)
+        .stroke(egui::Stroke::new(1.0, t.border_card))
+        .corner_radius(egui::CornerRadius::same(RADIUS_INNER))
+        .inner_margin(egui::Margin::symmetric(8, 6))
 }
 
 fn dock_card_frame(margin_x: i8, margin_y: i8) -> egui::Frame {
@@ -407,6 +592,7 @@ fn draw_gradient_button(
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     if ui.is_rect_visible(rect) {
+        let t = active_theme();
         let p = ui.painter();
         // Hover brightens, press darkens — gives the CTA a pressed state.
         let bright = if resp.is_pointer_button_down_on() {
@@ -416,8 +602,8 @@ fn draw_gradient_button(
         } else {
             0
         };
-        let left_c = shift_color_brightness(ACCENT_INDIGO, bright);
-        let right_c = shift_color_brightness(ACCENT_VIOLET, bright);
+        let left_c = shift_color_brightness(t.accent_secondary, bright);
+        let right_c = shift_color_brightness(t.accent_primary, bright);
         let cr = egui::CornerRadius::same(rounding);
         p.rect_filled(rect, cr, left_c.lerp_to_gamma(right_c, 0.5));
         add_h_gradient_quad(p, rect.shrink(1.0), left_c, right_c);
@@ -427,14 +613,12 @@ fn draw_gradient_button(
             egui::Stroke::new(1.0, BUTTON_BORDER_GLOW),
             egui::StrokeKind::Inside,
         );
-        // Dark ink on the bright violet gradient: ~5:1 contrast, matching the
-        // dock's active-tile ink. White on this gradient measured ~3.7:1 (fails AA).
         p.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
             label,
-            egui::FontId::proportional(12.5),
-            INK_ON_ACCENT,
+            egui::FontId::proportional(12.8),
+            t.ink_on_accent,
         );
     }
     resp
@@ -702,7 +886,7 @@ fn draw_file_menu_contents(ui: &mut egui::Ui, state: &mut StudioState, actions: 
     }
     ui.separator();
     if ui
-        .button("Import Brush File (.abr/.sut/.brush)...")
+        .button("Import Brush File (.slopbrush/.abr/.sut/.brush)...")
         .clicked()
     {
         actions.open_brush_dialog = true;
@@ -710,6 +894,22 @@ fn draw_file_menu_contents(ui: &mut egui::Ui, state: &mut StudioState, actions: 
     }
     if ui.button("Import Procreate Folder...").clicked() {
         actions.open_brush_dir_dialog = true;
+        ui.close();
+    }
+    if ui
+        .button("Export Active Brush (.slopbrush/.brush)...")
+        .on_hover_text("Export active brush as lossless .slopbrush or Procreate .brush")
+        .clicked()
+    {
+        actions.save_brush_dialog = true;
+        ui.close();
+    }
+    if ui
+        .button("Export Brush Pack (.slopbrush/.brushset)...")
+        .on_hover_text("Export all loaded brushes into a portable .slopbrush or .brushset archive")
+        .clicked()
+    {
+        actions.save_brush_pack_dialog = true;
         ui.close();
     }
     ui.separator();
@@ -727,7 +927,12 @@ fn draw_file_menu_contents(ui: &mut egui::Ui, state: &mut StudioState, actions: 
     }
 }
 
-fn draw_edit_menu_contents(ui: &mut egui::Ui, overlay: &CanvasOverlay, actions: &mut UiActions) {
+fn draw_edit_menu_contents(
+    ui: &mut egui::Ui,
+    state: &mut StudioState,
+    overlay: &CanvasOverlay,
+    actions: &mut UiActions,
+) {
     if ui
         .add_enabled(
             overlay.undo_count > 0,
@@ -780,6 +985,11 @@ fn draw_edit_menu_contents(ui: &mut egui::Ui, overlay: &CanvasOverlay, actions: 
     ui.separator();
     if ui.button("Clear Active Layer").clicked() {
         actions.clear_canvas = true;
+        ui.close();
+    }
+    ui.separator();
+    if ui.button("Preferences...  Ctrl+,").clicked() {
+        state.view.show_preferences_window = true;
         ui.close();
     }
 }
@@ -883,6 +1093,11 @@ fn draw_options_menu_contents(
         state.view.export_menu_anim_open = true;
         ui.close();
     }
+    ui.separator();
+    if ui.button("Preferences...  Ctrl+,").clicked() {
+        state.view.show_preferences_window = true;
+        ui.close();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -906,9 +1121,10 @@ fn draw_top_bar(
     } else {
         egui::Margin::symmetric(12, 6)
     };
+    let t = active_theme();
     let frame = egui::Frame::new()
-        .fill(BG_TOP_BAR)
-        .stroke(egui::Stroke::new(1.0, BORDER_CARD))
+        .fill(t.bg_top_bar)
+        .stroke(egui::Stroke::new(1.0, t.border_card))
         .inner_margin(margin);
 
     egui::Panel::top("sloppaint_top_bar")
@@ -919,13 +1135,15 @@ fn draw_top_bar(
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let menu_resp =
                         icon_action_button(ui, true, egui::vec2(30.0, 30.0), draw_hamburger_glyph)
-                            .on_hover_text("Studio Menu (File, Edit, View, 3D, Options)");
+                            .on_hover_text(
+                                "Studio Menu (File, Edit, View, 3D, Options, Preferences)",
+                            );
                     egui::Popup::menu(&menu_resp).show(|ui| {
                         ui.menu_button("File", |ui| {
                             draw_file_menu_contents(ui, state, actions);
                         });
                         ui.menu_button("Edit", |ui| {
-                            draw_edit_menu_contents(ui, overlay, actions);
+                            draw_edit_menu_contents(ui, state, overlay, actions);
                         });
                         ui.menu_button("View", |ui| {
                             draw_view_menu_contents(ui, state, compact_ui, actions);
@@ -937,6 +1155,10 @@ fn draw_top_bar(
                             draw_options_menu_contents(ui, state, timeline, actions);
                         });
                         ui.separator();
+                        if ui.button("Preferences...").clicked() {
+                            state.view.show_preferences_window = true;
+                            ui.close();
+                        }
                         if ui.button("Home / Launcher...").clicked() {
                             state.view.show_home_screen = true;
                             ui.close();
@@ -1011,12 +1233,12 @@ fn draw_top_bar(
             }
             ui.horizontal(|ui| {
                 if portrait_non_mobile {
-                    ui.label(brand_rich("slop", 15.0).color(BRAND_WORDMARK));
+                    ui.label(brand_rich("slop", 15.0).color(t.brand_wordmark));
                     let (star_r, _) =
                         ui.allocate_exact_size(egui::vec2(14.0, 16.0), egui::Sense::hover());
                     draw_brand_star(ui.painter(), star_r.center(), 5.5, STAR_GOLD);
                 } else {
-                    ui.label(brand_rich("sloppaint", 16.0).color(BRAND_WORDMARK));
+                    ui.label(brand_rich("sloppaint", 16.0).color(t.brand_wordmark));
                     let (star_r, _) =
                         ui.allocate_exact_size(egui::vec2(16.0, 18.0), egui::Sense::hover());
                     draw_brand_star(ui.painter(), star_r.center(), 6.0, STAR_GOLD);
@@ -1028,7 +1250,7 @@ fn draw_top_bar(
                 });
 
                 ui.menu_button("Edit", |ui| {
-                    draw_edit_menu_contents(ui, overlay, actions);
+                    draw_edit_menu_contents(ui, state, overlay, actions);
                 });
 
                 ui.menu_button("View", |ui| {
@@ -1043,7 +1265,29 @@ fn draw_top_bar(
                     draw_options_menu_contents(ui, state, timeline, actions);
                 });
 
+                if ui
+                    .selectable_label(
+                        state.view.show_preferences_window,
+                        if tight { "Prefs" } else { "Preferences" },
+                    )
+                    .on_hover_text(
+                        "Open Studio Preferences (Theme, Fit-to-Screen, UI Scale, Input)  Ctrl+,",
+                    )
+                    .clicked()
+                {
+                    state.view.show_preferences_window = !state.view.show_preferences_window;
+                }
+
                 ui.menu_button(if portrait_non_mobile { "?" } else { "Help" }, |ui| {
+                    if ui.button("Home / Launcher...").clicked() {
+                        state.view.show_home_screen = true;
+                        ui.close();
+                    }
+                    if ui.button("Preferences...  Ctrl+,").clicked() {
+                        state.view.show_preferences_window = true;
+                        ui.close();
+                    }
+                    ui.separator();
                     if ui.button("Shortcuts & Controls").clicked() {
                         state.view.show_shortcuts_help = true;
                         ui.close();
@@ -1263,11 +1507,11 @@ fn draw_top_bar(
                             actions.undo = true;
                         }
                         ui.separator();
-                        if ui
-                            .small_button("Fit")
-                            .on_hover_text("Fit canvas to window")
-                            .clicked()
-                        {
+                        let fit_tip = match state.preferences.fit_mode {
+                            FitScreenMode::Full => "Fit canvas edge-to-edge to screen",
+                            FitScreenMode::Margin => "Fit canvas to screen with configured margin",
+                        };
+                        if ui.small_button("Fit").on_hover_text(fit_tip).clicked() {
                             actions.reset_view = true;
                         }
                         if !selection.is_empty() {
@@ -1286,36 +1530,49 @@ fn draw_top_bar(
                                 actions.fill_selection = true;
                             }
                         }
-                        if ui
-                            .selectable_label(
-                                state.readback().active_tool() == ToolKind::Transform,
-                                "Transform",
-                            )
-                            .clicked()
-                        {
-                            actions.set_tool = Some(ToolKind::Transform);
+                        if state.preferences.show_top_bar_tool_shortcuts {
+                            if ui
+                                .selectable_label(
+                                    state.readback().active_tool() == ToolKind::Transform,
+                                    "Transform",
+                                )
+                                .clicked()
+                            {
+                                actions.set_tool = Some(ToolKind::Transform);
+                            }
+                            if ui
+                                .selectable_label(
+                                    state.readback().active_tool() == ToolKind::Text,
+                                    "Text",
+                                )
+                                .clicked()
+                            {
+                                actions.set_tool = Some(ToolKind::Text);
+                            }
+                            if ui
+                                .selectable_label(
+                                    state.readback().active_tool() == ToolKind::Select,
+                                    "Select",
+                                )
+                                .clicked()
+                            {
+                                actions.set_tool = Some(ToolKind::Select);
+                            }
                         }
-                        if ui
-                            .selectable_label(
-                                state.readback().active_tool() == ToolKind::Text,
-                                "Text",
-                            )
-                            .clicked()
-                        {
-                            actions.set_tool = Some(ToolKind::Text);
-                        }
-                        if ui
-                            .selectable_label(
-                                state.readback().active_tool() == ToolKind::Select,
-                                "Select",
-                            )
-                            .clicked()
-                        {
-                            actions.set_tool = Some(ToolKind::Select);
-                        }
+                        let [dw, dh] = state.readback().document_size();
+                        ui.label(
+                            egui::RichText::new(format!("{dw}×{dh}"))
+                                .small()
+                                .color(t.text_muted),
+                        );
                         if let Some(msg) = state.readback().toast().current() {
                             ui.separator();
-                            ui.label(egui::RichText::new(msg).small().color(TEXT_MUTED));
+                            let msg_col = if state.readback().toast().is_error() {
+                                ERROR_TEXT
+                            } else {
+                                t.text_muted
+                            };
+                            ui.label(egui::RichText::new(msg).small().color(msg_col));
                         }
                     });
                 }
@@ -1426,15 +1683,11 @@ fn dock_icon_button(
     let size = egui::vec2(34.0, 34.0);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     if ui.is_rect_visible(rect) {
+        let t = active_theme();
         let p = ui.painter();
         if active {
-            p.rect_filled(rect, 9.0, ACCENT_GLOW_BG);
-            add_h_gradient_quad(
-                p,
-                rect.shrink(1.0),
-                ACCENT_VIOLET_BRIGHT,
-                ACCENT_VIOLET_DEEP,
-            );
+            p.rect_filled(rect, 9.0, t.accent_bright);
+            add_h_gradient_quad(p, rect.shrink(1.0), t.accent_bright, t.accent_deep);
             p.rect_stroke(
                 rect,
                 9.0,
@@ -1442,15 +1695,14 @@ fn dock_icon_button(
                 egui::StrokeKind::Inside,
             );
         } else if resp.hovered() {
-            p.rect_filled(rect, 9.0, HOVER_FILL);
+            p.rect_filled(rect, 9.0, t.hover_fill);
         }
-        // Active tiles use crisp dark ink silhouette over lavender pill; inactive use cozy cream/lavender silhouette.
         let fg = if active {
-            INK_ON_ACCENT
+            t.ink_on_accent
         } else if resp.hovered() {
             egui::Color32::WHITE
         } else {
-            INK_LIGHT_ALT
+            t.text_primary
         };
         draw_glyph(p, rect, fg);
     }
@@ -4846,24 +5098,25 @@ fn draw_status_toast(
     } else {
         -16.0
     };
+    let t = active_theme();
     let max_w = (ctx.content_rect().width() - 32.0).clamp(180.0, 480.0);
-    let stroke_col = if is_err { ERROR_STROKE } else { BORDER_CARD };
-    let text_col = if is_err { ERROR_TEXT } else { TEXT_PRIMARY };
+    let stroke_col = if is_err { ERROR_STROKE } else { t.border_card };
+    let text_col = if is_err { ERROR_TEXT } else { t.text_primary };
 
     egui::Area::new(egui::Id::unique("sloppaint_status_toast_area"))
         .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, y_off))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             egui::Frame::new()
-                .fill(TOAST_FILL)
+                .fill(t.toast_fill)
                 .stroke(egui::Stroke::new(1.2, stroke_col))
                 .corner_radius(egui::CornerRadius::same(RADIUS_TOAST))
-                .inner_margin(egui::Margin::symmetric(10, 5))
+                .inner_margin(egui::Margin::symmetric(12, 6))
                 .show(ui, |ui| {
                     ui.set_max_width(max_w);
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(&msg).small().color(text_col));
-                        if ui.small_button("x").clicked() {
+                        if ui.small_button("×").on_hover_text("Dismiss").clicked() {
                             actions.dismiss_toast();
                         }
                     });
@@ -4961,7 +5214,7 @@ fn draw_brush_editor_contents(
     ui.horizontal(|ui| {
         let mut selected_opt = None;
         egui::ComboBox::from_id_salt("brush_editor_preset_combo")
-            .width((panel_w - 142.0).max(74.0))
+            .width((panel_w - 172.0).max(68.0))
             .selected_text(active_name)
             .show_ui(ui, |ui| {
                 for (idx, preset) in state.presets.iter().enumerate() {
@@ -4992,10 +5245,17 @@ fn draw_brush_editor_contents(
         }
         if ui
             .small_button("Imp")
-            .on_hover_text("Import .abr/.sut/.brush")
+            .on_hover_text("Import .slopbrush/.abr/.sut/.brush")
             .clicked()
         {
             actions.open_brush_dialog = true;
+        }
+        if ui
+            .small_button("Exp")
+            .on_hover_text("Export active brush (.slopbrush or .brush)")
+            .clicked()
+        {
+            actions.save_brush_dialog = true;
         }
         if let Some(idx) = state.active_preset
             && ui
@@ -6103,7 +6363,13 @@ fn draw_canvas_background_window(
                 }
                 let mut tooth = doc.background.paper_tooth();
                 if ui
-                    .add(egui::Slider::new(&mut tooth, 0.0..=1.0).text("Paper Tooth"))
+                    .add(
+                        egui::Slider::new(&mut tooth, 0.0..=paint_core::MAX_PAPER_TOOTH)
+                            .text("Impasto Height"),
+                    )
+                    .on_hover_text(
+                        "Solves background texture luminance as a 3D height map affecting impasto lighting on paint",
+                    )
                     .changed()
                 {
                     actions.set_canvas_bg_paper_tooth = Some(tooth);
@@ -6115,11 +6381,447 @@ fn draw_canvas_background_window(
 
             if mode == 0 {
                 ui.add_space(6.0);
-                ui.small("Checkerboard ignores tint, tile scale, and paper tooth.");
+                ui.small("Checkerboard ignores tint, tile scale, and impasto height.");
             }
         },
     );
     state.view.show_canvas_bg_window = open;
+}
+
+fn draw_pref_section_heading(ui: &mut egui::Ui, title: &str, subtitle: &str) {
+    let t = active_theme();
+    ui.label(brand_rich(title, 14.0).color(t.brand_wordmark));
+    if !subtitle.is_empty() {
+        ui.label(egui::RichText::new(subtitle).small().color(t.text_muted));
+    }
+    ui.add_space(3.0);
+}
+
+fn draw_preferences_window(
+    ctx: &egui::Context,
+    state: &mut StudioState,
+    compact_ui: bool,
+    actions: &mut UiActions,
+) {
+    let screen = ctx.content_rect();
+    let narrow = screen.width() < 600.0;
+    let panel_w = (screen.width() - 20.0).clamp(260.0, 440.0);
+    let max_h = (screen.height() * 0.72).clamp(240.0, 480.0);
+    let default_pos = [
+        ((screen.width() - panel_w) * 0.5).max(10.0),
+        ((screen.height() - max_h) * 0.35).clamp(36.0, 140.0),
+    ];
+    let mut open = state.view.show_preferences_window;
+    studio_window(
+        ctx,
+        StudioWindowSpec {
+            title: "Preferences",
+            width: panel_w,
+            max_width: panel_w,
+            default_pos: Some(default_pos),
+            resizable: !narrow,
+            scroll_salt_and_height: Some(("sloppaint_preferences_scroll", max_h)),
+        },
+        Some(&mut open),
+        |ui| {
+            let t = active_theme();
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(
+                    &mut state.view.preferences_tab,
+                    PreferencesTab::Appearance,
+                    "Appearance",
+                );
+                ui.selectable_value(
+                    &mut state.view.preferences_tab,
+                    PreferencesTab::CanvasView,
+                    "Canvas & View",
+                );
+                ui.selectable_value(
+                    &mut state.view.preferences_tab,
+                    PreferencesTab::InputStylus,
+                    "Input & Stylus",
+                );
+                ui.selectable_value(
+                    &mut state.view.preferences_tab,
+                    PreferencesTab::FilesSystem,
+                    "Files & System",
+                );
+            });
+            ui.separator();
+
+            match state.view.preferences_tab {
+                PreferencesTab::Appearance => {
+                    draw_pref_section_heading(
+                        ui,
+                        "Theme Presets",
+                        "One-click studio palettes keeping glass depth and fonts intact.",
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        for (preset, label) in [
+                            (ThemePreset::SloppaintViolet, "Sloppaint Violet"),
+                            (ThemePreset::MidnightCharcoal, "Midnight Charcoal"),
+                            (ThemePreset::OceanTeal, "Ocean Teal"),
+                            (ThemePreset::WarmEmber, "Warm Ember"),
+                            (ThemePreset::RoseQuartz, "Rose Quartz"),
+                        ] {
+                            let target = StudioTheme::from_preset(preset);
+                            let selected = state.preferences.theme.accent_primary
+                                == target.accent_primary
+                                && state.preferences.theme.surface_card == target.surface_card;
+                            if ui.selectable_label(selected, label).clicked() {
+                                state.preferences.theme = target;
+                            }
+                        }
+                    });
+
+                    ui.add_space(6.0);
+                    inset_well_frame().show(ui, |ui| {
+                        draw_pref_section_heading(
+                            ui,
+                            "Basic Theme Colors",
+                            "Customize studio accents, card surfaces, text, and canvas desk surround.",
+                        );
+                        egui::Grid::new("sloppaint_pref_theme_grid")
+                            .num_columns(2)
+                            .spacing([14.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label("Primary Accent");
+                                ui.color_edit_button_srgb(
+                                    &mut state.preferences.theme.accent_primary,
+                                );
+                                ui.end_row();
+
+                                ui.label("Secondary Accent");
+                                ui.color_edit_button_srgb(
+                                    &mut state.preferences.theme.accent_secondary,
+                                );
+                                ui.end_row();
+
+                                ui.label("Panel / Card Surface");
+                                ui.color_edit_button_srgb(
+                                    &mut state.preferences.theme.surface_card,
+                                );
+                                ui.end_row();
+
+                                ui.label("Primary Text");
+                                ui.color_edit_button_srgb(
+                                    &mut state.preferences.theme.text_primary,
+                                );
+                                ui.end_row();
+
+                                ui.label("Workspace Desk");
+                                ui.color_edit_button_srgb(
+                                    &mut state.preferences.theme.workspace_desk,
+                                );
+                                ui.end_row();
+                            });
+
+                        ui.add_space(4.0);
+                        let mut opacity_pct =
+                            (f32::from(state.preferences.theme.card_opacity) / 255.0 * 100.0)
+                                .round();
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut opacity_pct, 71.0..=100.0)
+                                    .text("Glass Opacity")
+                                    .custom_formatter(|v, _| format!("{v:.0}%")),
+                            )
+                            .changed()
+                        {
+                            state.preferences.theme.card_opacity =
+                                ((opacity_pct / 100.0) * 255.0).round().clamp(180.0, 255.0) as u8;
+                        }
+                        if ui.small_button("Reset Theme Colors").clicked() {
+                            state.preferences.theme = StudioTheme::default();
+                        }
+                    });
+
+                    ui.add_space(6.0);
+                    draw_pref_section_heading(
+                        ui,
+                        "Typography & Layout",
+                        "Adjust control text scale for comfort and high-DPI readability.",
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("UI Text Scale:");
+                        for (scale, lbl) in [
+                            (0.90f32, "90%"),
+                            (1.00, "100%"),
+                            (1.10, "110%"),
+                            (1.25, "125%"),
+                        ] {
+                            let sel = (state.preferences.ui_font_scale - scale).abs() < 0.02;
+                            if ui.selectable_label(sel, lbl).clicked() {
+                                state.preferences.ui_font_scale = scale;
+                            }
+                        }
+                    });
+                    ui.add(
+                        egui::Slider::new(&mut state.preferences.ui_font_scale, 0.85..=1.35)
+                            .text("Custom Scale")
+                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                    );
+
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Interface Layout:");
+                        if ui
+                            .selectable_label(state.view.mobile_compact_ui.is_none(), "Auto")
+                            .clicked()
+                        {
+                            state.view.mobile_compact_ui = None;
+                        }
+                        if ui
+                            .selectable_label(
+                                state.view.mobile_compact_ui == Some(false),
+                                "Desktop",
+                            )
+                            .clicked()
+                        {
+                            state.view.mobile_compact_ui = Some(false);
+                        }
+                        if ui
+                            .selectable_label(
+                                state.view.mobile_compact_ui == Some(true),
+                                "Compact / Mobile",
+                            )
+                            .clicked()
+                        {
+                            state.view.mobile_compact_ui = Some(true);
+                        }
+                    });
+                    if !compact_ui {
+                        ui.checkbox(
+                            &mut state.preferences.show_top_bar_tool_shortcuts,
+                            "Show Select / Text / Transform shortcuts in Top Bar",
+                        );
+                    }
+                }
+
+                PreferencesTab::CanvasView => {
+                    inset_well_frame().show(ui, |ui| {
+                        draw_pref_section_heading(
+                            ui,
+                            "Fit to Screen",
+                            "Controls whether Fit brings the canvas edge-to-edge or keeps an N-pixel margin.",
+                        );
+                        let mut fit_changed = false;
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .selectable_label(
+                                    state.preferences.fit_mode == FitScreenMode::Full,
+                                    "Full (Edge-to-Edge)",
+                                )
+                                .on_hover_text(
+                                    "Brings the canvas all the way to the touching edges of the screen (0 px margin)",
+                                )
+                                .clicked()
+                                && state.preferences.fit_mode != FitScreenMode::Full
+                            {
+                                state.preferences.fit_mode = FitScreenMode::Full;
+                                fit_changed = true;
+                            }
+                            let margin_lbl =
+                                format!("Margin ({} px)", state.preferences.fit_margin_px);
+                            if ui
+                                .selectable_label(
+                                    state.preferences.fit_mode == FitScreenMode::Margin,
+                                    margin_lbl,
+                                )
+                                .on_hover_text(
+                                    "Leaves a uniform N-pixel margin around the canvas when fitting to screen",
+                                )
+                                .clicked()
+                                && state.preferences.fit_mode != FitScreenMode::Margin
+                            {
+                                state.preferences.fit_mode = FitScreenMode::Margin;
+                                fit_changed = true;
+                            }
+                        });
+
+                        ui.add_enabled_ui(
+                            state.preferences.fit_mode == FitScreenMode::Margin,
+                            |ui| {
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut state.preferences.fit_margin_px,
+                                            0..=256,
+                                        )
+                                        .text("Margin (N)")
+                                        .suffix(" px"),
+                                    )
+                                    .changed()
+                                {
+                                    fit_changed = true;
+                                }
+                            },
+                        );
+
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button("Apply Fit Now")
+                                .on_hover_text("Reframe the active canvas using this Fit setting")
+                                .clicked()
+                                || fit_changed
+                            {
+                                actions.reset_view = true;
+                            }
+                            ui.checkbox(
+                                &mut state.preferences.auto_fit_on_open,
+                                "Auto-fit when opening/creating canvas",
+                            );
+                        });
+                    });
+
+                    ui.add_space(6.0);
+                    draw_pref_section_heading(
+                        ui,
+                        "Viewport & Surface Shading",
+                        "Cursor feedback and studio impasto surface lighting.",
+                    );
+                    ui.checkbox(
+                        &mut state.preferences.show_brush_cursor_ring,
+                        "Show Brush Radius Cursor Ring",
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut state.impasto_strength, 0.0..=2.0)
+                            .text("Impasto Lighting"),
+                    );
+                    if ui
+                        .small_button("Open Canvas Background & Texture Impasto...")
+                        .clicked()
+                    {
+                        state.view.show_canvas_bg_window = true;
+                    }
+                }
+
+                PreferencesTab::InputStylus => {
+                    draw_pref_section_heading(
+                        ui,
+                        "Stylus & Multi-Touch",
+                        "Configure pen-only drawing and multi-finger canvas shortcuts.",
+                    );
+                    ui.checkbox(
+                        &mut state.palm_rejection,
+                        "Palm Rejection (Stylus-Only Drawing)",
+                    )
+                    .on_hover_text(
+                        "Ignores single-finger/palm drawing contacts while still allowing pinch/pan gestures.",
+                    );
+                    ui.checkbox(
+                        &mut state.preferences.touch_undo_redo_gestures,
+                        "2-Finger Tap Undo & 3-Finger Tap Redo",
+                    )
+                    .on_hover_text(
+                        "Quick multi-finger tap history shortcuts on touchscreens and pen displays.",
+                    );
+
+                    ui.add_space(6.0);
+                    draw_pref_section_heading(
+                        ui,
+                        "Navigation Sensitivity",
+                        "Adjust scroll wheel and trackpad zoom speed.",
+                    );
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Slider::new(&mut state.preferences.wheel_zoom_speed, 0.4..=2.5)
+                                .text("Wheel Zoom Speed")
+                                .custom_formatter(|v, _| format!("{v:.2}×")),
+                        );
+                        if ui.small_button("1.0×").clicked() {
+                            state.preferences.wheel_zoom_speed = 1.0;
+                        }
+                    });
+                }
+
+                PreferencesTab::FilesSystem => {
+                    draw_pref_section_heading(
+                        ui,
+                        "Autosave Recovery",
+                        "Periodically saves recovery snapshots when the document has unsaved edits.",
+                    );
+                    ui.checkbox(&mut state.autosave_enabled, "Enable Periodic Autosave");
+                    ui.add_enabled_ui(state.autosave_enabled, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Interval:");
+                            for (label, secs) in [("30s", 30), ("1m", 60), ("2m", 120), ("5m", 300)]
+                            {
+                                if ui
+                                    .selectable_label(state.autosave_interval_secs == secs, label)
+                                    .clicked()
+                                {
+                                    state.autosave_interval_secs = secs;
+                                }
+                            }
+                            ui.add(
+                                egui::DragValue::new(&mut state.autosave_interval_secs)
+                                    .range(15..=1800)
+                                    .suffix("s"),
+                            );
+                            if ui.small_button("Autosave Now").clicked() {
+                                actions.autosave_now = true;
+                            }
+                        });
+                    });
+
+                    ui.add_space(6.0);
+                    draw_pref_section_heading(
+                        ui,
+                        "Undo Memory & Diagnostics",
+                        "Cap RAM retained by tile undo snapshots and inspect live GPU frame timings.",
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Undo Budget:");
+                        for mb in [128u32, 256, 512, 1024] {
+                            if ui
+                                .selectable_label(
+                                    state.preferences.undo_memory_limit_mb == mb,
+                                    format!("{mb} MB"),
+                                )
+                                .clicked()
+                            {
+                                state.preferences.undo_memory_limit_mb = mb;
+                            }
+                        }
+                    });
+                    ui.add(
+                        egui::Slider::new(&mut state.preferences.undo_memory_limit_mb, 64..=2048)
+                            .text("Custom Limit")
+                            .suffix(" MB"),
+                    );
+                    ui.checkbox(
+                        &mut state.view.show_profiler_hud,
+                        "Show Frame & GPU Profiler HUD",
+                    );
+                    ui.label(
+                        egui::RichText::new("All preferences save automatically across sessions.")
+                            .small()
+                            .color(t.text_muted),
+                    );
+                }
+            }
+        },
+    );
+    state.view.show_preferences_window = open;
+}
+
+fn draw_shortcut_row(ui: &mut egui::Ui, keys: &str, desc: &str) {
+    let t = active_theme();
+    egui::Frame::new()
+        .fill(t.bg_card_alt)
+        .stroke(egui::Stroke::new(1.0, t.border_card))
+        .corner_radius(egui::CornerRadius::same(5))
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(keys)
+                    .monospace()
+                    .color(t.brand_wordmark),
+            );
+        });
+    ui.label(egui::RichText::new(desc).color(t.text_primary));
+    ui.end_row();
 }
 
 fn draw_shortcuts_window(ctx: &egui::Context, state: &mut StudioState) {
@@ -6127,28 +6829,53 @@ fn draw_shortcuts_window(ctx: &egui::Context, state: &mut StudioState) {
     studio_window(
         ctx,
         StudioWindowSpec {
-            title: "sloppaint Shortcuts",
-            width: 340.0,
-            max_width: 420.0,
-            default_pos: Some([340.0, 120.0]),
+            title: "Shortcuts & Controls",
+            width: 390.0,
+            max_width: 440.0,
+            default_pos: Some([320.0, 96.0]),
             resizable: false,
-            scroll_salt_and_height: None,
+            scroll_salt_and_height: Some(("sloppaint_shortcuts_scroll", 420.0)),
         },
         Some(&mut open),
         |ui| {
-            ui.monospace("Ctrl+Z / Ctrl+Y       Undo / Redo");
-            ui.monospace("Ctrl+S / Ctrl+Shift+S Save / Save As (.slop)");
-            ui.monospace("Ctrl+O                Open (.slop)");
-            ui.monospace("Ctrl+C / Ctrl+X       Copy / Cut");
-            ui.monospace("Ctrl+V / Ctrl+Shift+V Paste / Paste in Place");
-            ui.monospace("Ctrl+A / Ctrl+D       Select All / Deselect");
-            ui.monospace("Space + Drag          Pan Canvas");
-            ui.monospace("Mouse Wheel / Pinch   Zoom Canvas");
-            ui.monospace("[ / ]                 Decrease / Increase Size");
-            ui.monospace("T                    Text Tool (click canvas to place)");
-            ui.monospace("Enter / Shift+Enter  Apply Text / New Line (text editing)");
-            ui.monospace("Ctrl+T               Transform Tool");
-            ui.monospace("Drag & Drop           .abr .sut .brush .psd");
+            draw_pref_section_heading(ui, "File & History", "");
+            egui::Grid::new("shortcuts_grid_file")
+                .num_columns(2)
+                .spacing([12.0, 6.0])
+                .show(ui, |ui| {
+                    draw_shortcut_row(ui, "Ctrl+Z / Ctrl+Y", "Undo / Redo");
+                    draw_shortcut_row(ui, "2-Tap / 3-Tap", "Touch Undo / Redo");
+                    draw_shortcut_row(ui, "Ctrl+S / Ctrl+Shift+S", "Save / Save As (.slop)");
+                    draw_shortcut_row(ui, "Ctrl+O", "Open Project (.slop)");
+                    draw_shortcut_row(ui, "Ctrl+,", "Open Preferences");
+                });
+            ui.add_space(6.0);
+            draw_pref_section_heading(ui, "Canvas & Selection", "");
+            egui::Grid::new("shortcuts_grid_canvas")
+                .num_columns(2)
+                .spacing([12.0, 6.0])
+                .show(ui, |ui| {
+                    draw_shortcut_row(ui, "Space + Drag", "Pan Canvas");
+                    draw_shortcut_row(ui, "Wheel / Pinch", "Zoom Canvas");
+                    draw_shortcut_row(ui, "Ctrl+A / Ctrl+D", "Select All / Deselect");
+                    draw_shortcut_row(ui, "Ctrl+Shift+I", "Invert Selection");
+                    draw_shortcut_row(ui, "Ctrl+C / X / V", "Copy / Cut / Paste");
+                });
+            ui.add_space(6.0);
+            draw_pref_section_heading(ui, "Tools", "");
+            egui::Grid::new("shortcuts_grid_tools")
+                .num_columns(2)
+                .spacing([12.0, 6.0])
+                .show(ui, |ui| {
+                    draw_shortcut_row(
+                        ui,
+                        "B / E / S / U / Q",
+                        "Brush / Erase / Smudge / Blur / Liquify",
+                    );
+                    draw_shortcut_row(ui, "L / G / M / I", "Lasso Fill / Bucket / Select / Pick");
+                    draw_shortcut_row(ui, "T / Ctrl+T", "Text Tool / Transform Tool");
+                    draw_shortcut_row(ui, "[  /  ]", "Decrease / Increase Brush Size");
+                });
         },
     );
     state.view.show_shortcuts_help = open;
@@ -7799,6 +8526,8 @@ fn draw_file_browser_modal(ctx: &egui::Context, state: &mut StudioState, actions
             DialogKind::OpenBrush | DialogKind::PickBrushDir => {
                 actions.import_brush = Some(p_str);
             }
+            DialogKind::SaveBrush => actions.export_brush = Some(p_str),
+            DialogKind::SaveBrushPack => actions.export_brush_pack = Some(p_str),
             DialogKind::OpenBrushTipImage => actions.load_brush_tip_image = Some(p_str),
             DialogKind::OpenBrushGrainImage => actions.load_brush_grain_image = Some(p_str),
             DialogKind::OpenPsd => actions.load_psd = Some(p_str),
@@ -7929,21 +8658,22 @@ fn draw_recent_project_row(ui: &mut egui::Ui, row_w: f32, fname: &str, path: &st
     if !ui.is_rect_visible(row_rect) {
         return (false, false);
     }
+    let t = active_theme();
     {
         let p = ui.painter();
         p.rect_filled(
             row_rect,
             8.0,
             if row_resp.hovered() {
-                HOVER_FILL
+                t.hover_fill
             } else {
-                BG_CARD_ALT
+                t.bg_card_alt
             },
         );
         p.rect_stroke(
             row_rect,
             8.0,
-            egui::Stroke::new(1.0, BORDER_CARD),
+            egui::Stroke::new(1.0, t.border_card),
             egui::StrokeKind::Inside,
         );
     }
@@ -7960,10 +8690,11 @@ fn draw_recent_project_row(ui: &mut egui::Ui, row_w: f32, fname: &str, path: &st
                 egui::RichText::new(fname)
                     .strong()
                     .size(12.5)
-                    .color(TEXT_PRIMARY),
+                    .color(t.text_primary),
             );
             ui.add(
-                egui::Label::new(egui::RichText::new(path).size(10.5).color(TEXT_MUTED)).truncate(),
+                egui::Label::new(egui::RichText::new(path).size(10.5).color(t.text_muted))
+                    .truncate(),
             )
             .on_hover_text(path);
         });
@@ -8005,15 +8736,42 @@ fn draw_recent_project_row(ui: &mut egui::Ui, row_w: f32, fname: &str, path: &st
     (open_resp.clicked(), rm_resp.clicked())
 }
 
+/// Computes the live physical screen/viewport pixel dimensions `[w, h]` for the Home Launcher,
+/// automatically reflecting rotated portrait (`h > w`) or landscape (`w >= h`) displays.
+#[must_use]
+fn resolve_launcher_screen_size(ctx: &egui::Context, state: &StudioState) -> [u32; 2] {
+    let rect = ctx.content_rect();
+    let ppp = ctx.pixels_per_point().max(1.0);
+    if rect.width() >= 64.0
+        && rect.height() >= 64.0
+        && rect.width().is_finite()
+        && rect.height().is_finite()
+    {
+        let w = (rect.width() * ppp).round() as u32;
+        let h = (rect.height() * ppp).round() as u32;
+        [w.clamp(64, 8192), h.clamp(64, 8192)]
+    } else {
+        let [vw, vh] = state.readback().viewport_size();
+        [vw.clamp(64, 8192), vh.clamp(64, 8192)]
+    }
+}
+
 fn draw_home_launcher(ctx: &egui::Context, state: &mut StudioState, actions: &mut UiActions) {
+    let t = active_theme();
     let screen = ctx.content_rect();
+    let [live_screen_w, live_screen_h] = resolve_launcher_screen_size(ctx, state);
+    if state.view.home_use_screen_size {
+        state.home_preset_w = live_screen_w;
+        state.home_preset_h = live_screen_h;
+    }
+
     let is_narrow = screen.height() > screen.width() || screen.width() < 640.0;
     let max_w = if is_narrow {
-        (screen.width() - 28.0).clamp(260.0, 500.0)
+        (screen.width() - 28.0).clamp(260.0, 520.0)
     } else {
-        (screen.width() - 32.0).clamp(320.0, 780.0)
+        (screen.width() - 32.0).clamp(340.0, 820.0)
     };
-    let max_h = (screen.height() - 36.0).clamp(280.0, 580.0);
+    let max_h = (screen.height() - 32.0).clamp(280.0, 620.0);
 
     egui::Area::new(egui::Id::unique("sloppaint_home_backdrop"))
         .fixed_pos(screen.min)
@@ -8033,7 +8791,7 @@ fn draw_home_launcher(ctx: &egui::Context, state: &mut StudioState, actions: &mu
         .frame(glass_card_frame())
         .show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(brand_rich("sloppaint", 24.0).color(BRAND_WORDMARK));
+                ui.label(brand_rich("sloppaint", 24.0).color(t.brand_wordmark));
                 let (star_r, _) =
                     ui.allocate_exact_size(egui::vec2(18.0, 22.0), egui::Sense::hover());
                 draw_brand_star(ui.painter(), star_r.center(), 7.0, STAR_GOLD);
@@ -8042,13 +8800,20 @@ fn draw_home_launcher(ctx: &egui::Context, state: &mut StudioState, actions: &mu
                     ui.label(
                         egui::RichText::new("Project Launcher & Brush Studio")
                             .size(13.0)
-                            .color(TEXT_MUTED),
+                            .color(t.text_muted),
                     );
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if draw_gradient_button(ui, "Enter Canvas", egui::vec2(108.0, 30.0), 8).clicked()
+                    if draw_gradient_button(ui, "Enter Canvas", egui::vec2(110.0, 30.0), 8).clicked()
                     {
                         state.view.show_home_screen = false;
+                    }
+                    if ui
+                        .selectable_label(state.view.show_preferences_window, "Preferences")
+                        .on_hover_text("Open Studio Preferences (Theme Colors, Fit-to-Screen, UI Scale)")
+                        .clicked()
+                    {
+                        state.view.show_preferences_window = !state.view.show_preferences_window;
                     }
                 });
             });
@@ -8165,36 +8930,95 @@ fn draw_home_launcher(ctx: &egui::Context, state: &mut StudioState, actions: &mu
 
                 ui.label(brand_rich("New & Recent .slop Projects", 14.0));
                 ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    for (w, h, lbl) in [
-                        (1920u32, 1080u32, "1080p"),
-                        (2560, 1440, "1440p"),
-                        (3000, 3000, "3K Sq"),
-                        (4096, 4096, "4K Sq"),
-                    ] {
-                        let sel = state.home_preset_w == w && state.home_preset_h == h;
-                        if ui.selectable_label(sel, lbl).clicked() {
-                            state.home_preset_w = w;
-                            state.home_preset_h = h;
+                inset_well_frame().show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let screen_lbl = format!("Screen ({live_screen_w}×{live_screen_h})");
+                        let screen_tip = if live_screen_h > live_screen_w {
+                            "Matches current rotated Portrait screen size (auto-adjusts on screen rotation)"
+                        } else {
+                            "Matches current Landscape screen size (auto-adjusts on screen rotation)"
+                        };
+                        if ui
+                            .selectable_label(state.view.home_use_screen_size, screen_lbl)
+                            .on_hover_text(screen_tip)
+                            .clicked()
+                        {
+                            state.view.home_use_screen_size = true;
+                            state.home_preset_w = live_screen_w;
+                            state.home_preset_h = live_screen_h;
                         }
-                    }
+                        for (w, h, lbl) in [
+                            (1920u32, 1080u32, "1080p"),
+                            (2560, 1440, "1440p"),
+                            (3000, 3000, "3K Sq"),
+                            (4096, 4096, "4K Sq"),
+                        ] {
+                            let ( target_w, target_h ) = if live_screen_h > live_screen_w && w != h {
+                                (h, w)
+                            } else {
+                                (w, h)
+                            };
+                            let sel = !state.view.home_use_screen_size
+                                && state.home_preset_w == target_w
+                                && state.home_preset_h == target_h;
+                            if ui
+                                .selectable_label(sel, lbl)
+                                .on_hover_text(format!("{target_w}×{target_h} px"))
+                                .clicked()
+                            {
+                                state.view.home_use_screen_size = false;
+                                state.home_preset_w = target_w;
+                                state.home_preset_h = target_h;
+                            }
+                        }
+                    });
+                    ui.add_space(2.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut state.home_preset_w)
+                                    .range(64..=8192)
+                                    .prefix("W: "),
+                            )
+                            .changed()
+                        {
+                            state.view.home_use_screen_size = false;
+                        }
+                        if ui
+                            .small_button("⇄")
+                            .on_hover_text("Swap Width & Height (Portrait / Landscape)")
+                            .clicked()
+                        {
+                            state.view.home_use_screen_size = false;
+                            std::mem::swap(&mut state.home_preset_w, &mut state.home_preset_h);
+                        }
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut state.home_preset_h)
+                                    .range(64..=8192)
+                                    .prefix("H: "),
+                            )
+                            .changed()
+                        {
+                            state.view.home_use_screen_size = false;
+                        }
+                        let orient = if state.home_preset_w == state.home_preset_h {
+                            "Square"
+                        } else if state.home_preset_h > state.home_preset_w {
+                            "Portrait"
+                        } else {
+                            "Landscape"
+                        };
+                        ui.small(egui::RichText::new(orient).color(t.text_muted));
+                        if draw_gradient_button(ui, "New Canvas", egui::vec2(104.0, 28.0), 8)
+                            .clicked()
+                        {
+                            actions.new_canvas =
+                                Some([state.home_preset_w.max(64), state.home_preset_h.max(64)]);
+                        }
+                    });
                 });
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::DragValue::new(&mut state.home_preset_w)
-                            .range(64..=8192)
-                            .prefix("W:"),
-                    );
-                    ui.add(
-                        egui::DragValue::new(&mut state.home_preset_h)
-                            .range(64..=8192)
-                            .prefix("H:"),
-                    );
-                    if draw_gradient_button(ui, "New Canvas", egui::vec2(104.0, 28.0), 8).clicked() {
-                        actions.new_canvas =
-                            Some([state.home_preset_w.max(64), state.home_preset_h.max(64)]);
-                    }
-                });
+                ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Open .slop File...").clicked() {
                         actions.open_slop_dialog = true;
@@ -8293,9 +9117,23 @@ fn draw_home_launcher(ctx: &egui::Context, state: &mut StudioState, actions: &mu
                         actions.import_brush = Some(state.view.brush_import_draft.clone());
                     }
                 });
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.small_button("Save Brush Library").clicked() {
                         actions.save_brush_settings = true;
+                    }
+                    if ui
+                        .small_button("Export Brush...")
+                        .on_hover_text("Export selected brush (.slopbrush or .brush)")
+                        .clicked()
+                    {
+                        actions.save_brush_dialog = true;
+                    }
+                    if ui
+                        .small_button("Export Pack...")
+                        .on_hover_text("Export all loaded brushes (.slopbrush or .brushset)")
+                        .clicked()
+                    {
+                        actions.save_brush_pack_dialog = true;
                     }
                     if let Some(src) = state
                         .active_preset
@@ -9059,5 +9897,126 @@ mod tests {
         }
         assert!(textured_tips >= 8);
         assert!(textured_grains >= 5);
+    }
+
+    #[test]
+    fn launcher_screen_size_option_adjusts_to_rotated_screens() {
+        let ctx = crate::sloppaint_egui_context();
+        let mut state = StudioState::default();
+        state.view.show_home_screen = true;
+        state.view.home_use_screen_size = true;
+        let mut doc = Document::new_clamped(64, 64);
+        let mut timeline = Timeline::new_clamped(2, 12.0);
+        let mut mesh_3d = rulers_3d::builtin_mannequin();
+        let selection = SelectionMask::default();
+        let overlay = CanvasOverlay::default();
+
+        // 1) Landscape viewport 1600x900 -> Screen preset sets 1600x900.
+        let raw_landscape = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1600.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let mut out_l = ctx.run_ui(raw_landscape, |ui| {
+            let _ = draw_studio_ui(
+                ui,
+                &mut state,
+                &mut doc,
+                &mut timeline,
+                &mut mesh_3d,
+                &selection,
+                &overlay,
+            );
+        });
+        out_l.textures_delta.clear();
+        assert_eq!((state.home_preset_w, state.home_preset_h), (1600, 900));
+
+        // 2) Rotated portrait viewport 900x1600 -> Screen preset auto-rotates to 900x1600.
+        let raw_portrait = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 1600.0),
+            )),
+            ..Default::default()
+        };
+        let mut out_p = ctx.run_ui(raw_portrait, |ui| {
+            let _ = draw_studio_ui(
+                ui,
+                &mut state,
+                &mut doc,
+                &mut timeline,
+                &mut mesh_3d,
+                &selection,
+                &overlay,
+            );
+        });
+        out_p.textures_delta.clear();
+        assert_eq!((state.home_preset_w, state.home_preset_h), (900, 1600));
+    }
+
+    #[test]
+    fn preferences_window_and_theme_presets_render_and_preserve_contrast() {
+        for preset in [
+            ThemePreset::SloppaintViolet,
+            ThemePreset::MidnightCharcoal,
+            ThemePreset::OceanTeal,
+            ThemePreset::WarmEmber,
+            ThemePreset::RoseQuartz,
+        ] {
+            let theme = StudioTheme::from_preset(preset);
+            let resolved = resolve_studio_theme(&theme);
+            let mid = resolved
+                .accent_secondary
+                .lerp_to_gamma(resolved.accent_primary, 0.5);
+            let la = color_rel_luminance(mid);
+            let lb = color_rel_luminance(resolved.ink_on_accent);
+            let contrast = (la.max(lb) + 0.05) / (la.min(lb) + 0.05);
+            assert!(
+                contrast >= 4.2,
+                "preset {preset:?} CTA ink contrast {contrast} too low"
+            );
+        }
+
+        let ctx = crate::sloppaint_egui_context();
+        let mut state = StudioState::default();
+        state.view.show_home_screen = false;
+        state.view.show_preferences_window = true;
+        state.preferences.theme = StudioTheme::from_preset(ThemePreset::OceanTeal);
+        let mut doc = Document::new_clamped(64, 64);
+        let mut timeline = Timeline::new_clamped(2, 12.0);
+        let mut mesh_3d = rulers_3d::builtin_mannequin();
+        let selection = SelectionMask::default();
+        let overlay = CanvasOverlay::default();
+
+        for tab in [
+            PreferencesTab::Appearance,
+            PreferencesTab::CanvasView,
+            PreferencesTab::InputStylus,
+            PreferencesTab::FilesSystem,
+        ] {
+            state.view.preferences_tab = tab;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let _ = draw_studio_ui(
+                    ui,
+                    &mut state,
+                    &mut doc,
+                    &mut timeline,
+                    &mut mesh_3d,
+                    &selection,
+                    &overlay,
+                );
+            });
+            assert!(!out.shapes.is_empty());
+            out.textures_delta.clear();
+        }
     }
 }

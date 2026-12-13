@@ -19,22 +19,22 @@ struct CanvasUniforms {
     // `CanvasUniforms` repr(C) layout exactly).
     bg_mode: u32,        // 0 = checkerboard paper, 1 = solid tint, 2 = tiled texture
     bg_tile_scale: f32,  // canvas pixels per texture repeat (tiled mode)
-    bg_paper_tooth: f32, // impasto tooth coupling strength (tiled mode)
-    _bg_pad0: f32,       // align bg_tint to a 16-byte boundary
+    bg_paper_tooth: f32, // background texture height-map impasto strength (tiled mode)
+    desk_r: f32,         // workspace desk linear red channel (aligns bg_tint to 16B)
     bg_tint: vec4<f32>,  // linear-RGBA solid tint / texture tint
     bg_tex_size: vec2<f32>, // tiled texture pixel dimensions
-    _bg_pad1: vec2<f32>, // round the block up to 96 bytes
+    desk_gb: vec2<f32>,  // workspace desk linear green/blue channels (rounds block to 96B)
 }
 
 @group(0) @binding(0) var<uniform> uniforms: CanvasUniforms;
+// Background texture + sampler live in group 0 alongside `uniforms` so both
+// `fs_bg` and `fs_tile` (height-map impasto solver) can sample the repeating
+// substrate texture without adding per-tile bind-group churn. A 1x1 white
+// fallback is always bound when no tiled texture is active.
+@group(0) @binding(1) var bg_texture: texture_2d<f32>;
+@group(0) @binding(2) var bg_sampler: sampler;
 @group(1) @binding(0) var tile_pixels: texture_2d<f32>;
 @group(1) @binding(1) var tile_medium: texture_2d<f32>;
-// Background texture + sampler (tiled mode). Declared in group 1 at bindings
-// 2/3 so the tile pipeline's group-1 layout (bindings 0/1) is untouched; the
-// bg pipeline binds a dedicated layout exposing only these two bindings and
-// always binds a 1x1 white fallback so the binding is never empty.
-@group(1) @binding(2) var bg_texture: texture_2d<f32>;
-@group(1) @binding(3) var bg_sampler: sampler;
 
 struct TilePush {
     tile_origin_x: f32,
@@ -98,7 +98,7 @@ fn fs_bg(in: VertexOut) -> @location(0) vec4<f32> {
         && canvas_px.y < uniforms.document_height;
 
     if !in_doc {
-        let desk = vec3<f32>(0.018, 0.020, 0.024);
+        let desk = vec3<f32>(uniforms.desk_r, uniforms.desk_gb.x, uniforms.desk_gb.y);
         return vec4<f32>(encode_output(desk), 1.0);
     }
 
@@ -163,6 +163,11 @@ fn vs_tile(@builtin(vertex_index) vertex_index: u32) -> TileVertexOut {
     return out;
 }
 
+fn sample_bg_height(canvas_pos: vec2<f32>, scale: f32) -> f32 {
+    let tex = textureSampleLevel(bg_texture, bg_sampler, canvas_pos / scale, 0.0);
+    return dot(tex.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)) * tex.a;
+}
+
 @fragment
 fn fs_tile(in: TileVertexOut) -> @location(0) vec4<f32> {
     if in.canvas_px.x < 0.0
@@ -180,21 +185,42 @@ fn fs_tile(in: TileVertexOut) -> @location(0) vec4<f32> {
     }
 
     var rgb = rgba.rgb;
-    if uniforms.impasto_strength > 0.0 {
+    let bg_strength = select(
+        0.0,
+        clamp(uniforms.bg_paper_tooth, 0.0, 2.0),
+        uniforms.bg_mode == 2u
+    );
+    if uniforms.impasto_strength > 0.0 || bg_strength > 0.0 {
         let right = clamp(coord + vec2<i32>(1, 0), vec2<i32>(0), vec2<i32>(ts - 1));
         let down = clamp(coord + vec2<i32>(0, 1), vec2<i32>(0), vec2<i32>(ts - 1));
         let h_c = textureLoad(tile_medium, coord, 0).y;
         let h_r = textureLoad(tile_medium, right, 0).y;
         let h_d = textureLoad(tile_medium, down, 0).y;
-        let normal = normalize(vec3<f32>((h_c - h_r) * uniforms.impasto_strength, (h_c - h_d) * uniforms.impasto_strength, 1.0));
+        var dh_dx = (h_c - h_r) * uniforms.impasto_strength;
+        var dh_dy = (h_c - h_d) * uniforms.impasto_strength;
+        var bg_relief = 0.0;
+        if bg_strength > 0.0 {
+            let scale = max(uniforms.bg_tile_scale, 1.0);
+            let b_c = sample_bg_height(in.canvas_px, scale);
+            let b_l = sample_bg_height(in.canvas_px - vec2<f32>(1.0, 0.0), scale);
+            let b_r = sample_bg_height(in.canvas_px + vec2<f32>(1.0, 0.0), scale);
+            let b_u = sample_bg_height(in.canvas_px - vec2<f32>(0.0, 1.0), scale);
+            let b_d = sample_bg_height(in.canvas_px + vec2<f32>(0.0, 1.0), scale);
+            // Thick wet paint slightly cushions fine substrate pores while riding the canvas weave.
+            let cushion = 1.0 / (1.0 + 0.35 * max(h_c, 0.0));
+            let gx = (b_l - b_r) * 0.5;
+            let gy = (b_u - b_d) * 0.5;
+            let bg_gain = bg_strength * 3.6 * cushion;
+            dh_dx = dh_dx + gx * bg_gain;
+            dh_dy = dh_dy + gy * bg_gain;
+            let bg_n = normalize(vec3<f32>(gx * 4.0, gy * 4.0, 1.0));
+            let slope_light = (bg_n.x * -0.51 + bg_n.y * -0.61) * 0.24 * min(bg_strength, 2.0);
+            let cavity = (b_c - 0.5) * 0.14 * min(bg_strength, 1.6);
+            bg_relief = (slope_light + cavity) * cushion;
+        }
+        let normal = normalize(vec3<f32>(dh_dx, dh_dy, 1.0));
         let light_dir = normalize(vec3<f32>(-0.5, -0.6, 0.62));
-        var shade = clamp(0.85 + dot(normal, light_dir) * 0.25, 0.65, 1.25);
-        // Optional paper-tooth coupling: a toothy tiled-paper background
-        // expands impasto contrast around the mid pivot so paint reads as
-        // sitting on textured paper. `bg_paper_tooth == 0` (the checkerboard
-        // and solid modes) leaves the shade an exact no-op.
-        let tooth = clamp(uniforms.bg_paper_tooth, 0.0, 1.0);
-        shade = mix(shade, clamp(0.5 + (shade - 0.5) * (1.0 + 0.6 * tooth), 0.6, 1.3), tooth);
+        let shade = clamp(0.85 + dot(normal, light_dir) * 0.25 + bg_relief, 0.52, 1.42);
         rgb = rgb * shade;
     }
 

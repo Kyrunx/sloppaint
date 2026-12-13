@@ -740,6 +740,8 @@ impl EditorState {
         self.studio
             .readback_mut()
             .set_autosave_path(default_autosave_slop_path().display().to_string());
+        self.sync_viewport_size(viewport);
+        self.sync_history_memory_budget();
         let [doc_w, doc_h] = self.studio.readback().document_size();
         if [self.doc.width, self.doc.height] != [doc_w, doc_h] {
             let doc = Document::new_clamped(doc_w, doc_h);
@@ -748,7 +750,35 @@ impl EditorState {
             let _ = timeline.add_cel(track_id, 0, 1, Some(doc.active_layer));
             self.doc = doc;
             self.timeline = timeline;
-            self.camera = Camera2D::fit_document(viewport[0], viewport[1], doc_w, doc_h);
+        }
+        self.fit_camera_to_viewport(viewport);
+    }
+
+    /// Updates the physical viewport size on readback and auto-rotates/resizes the
+    /// Home Launcher's "Screen" canvas preset whenever `home_use_screen_size` is active.
+    pub fn sync_viewport_size(&mut self, viewport: [u32; 2]) {
+        let w = viewport[0].max(1);
+        let h = viewport[1].max(1);
+        self.studio.readback_mut().set_viewport_size([w, h]);
+        if self.studio.view.home_use_screen_size {
+            self.studio.home_preset_w = w.clamp(64, 8192);
+            self.studio.home_preset_h = h.clamp(64, 8192);
+        }
+    }
+
+    /// Fits `self.camera` to `viewport` honoring `preferences.fit_mode` (`Full` vs `Margin (N)`).
+    pub fn fit_camera_to_viewport(&mut self, viewport: [u32; 2]) {
+        let [dw, dh] = self.studio.readback().document_size();
+        let margin = self.studio.preferences.effective_fit_margin_px();
+        self.camera = Camera2D::fit_document_with_margin(viewport[0], viewport[1], dw, dh, margin);
+    }
+
+    fn sync_history_memory_budget(&mut self) {
+        let max_bytes = (self.studio.preferences.undo_memory_limit_mb.clamp(64, 2048) as usize)
+            .saturating_mul(1024 * 1024);
+        self.history.set_max_bytes(max_bytes);
+        for hist in self.frame_histories.values_mut() {
+            hist.set_max_bytes(max_bytes);
         }
     }
 
@@ -1974,6 +2004,10 @@ impl EditorState {
             self.studio.view.show_shortcuts_help = false;
             return true;
         }
+        if self.studio.view.show_preferences_window {
+            self.studio.view.show_preferences_window = false;
+            return true;
+        }
         if self.studio.view.show_adjustments_window {
             self.studio.view.show_adjustments_window = false;
             return true;
@@ -2098,14 +2132,15 @@ impl EditorState {
             (None, None, false, [0.0, 0.0], [1.0, 1.0], 0.0)
         };
 
-        let show_brush_ring = matches!(
-            self.studio.readback().active_tool(),
-            ToolKind::Brush
-                | ToolKind::Eraser
-                | ToolKind::Smudge
-                | ToolKind::Blur
-                | ToolKind::Liquify
-        );
+        let show_brush_ring = self.studio.preferences.show_brush_cursor_ring
+            && matches!(
+                self.studio.readback().active_tool(),
+                ToolKind::Brush
+                    | ToolKind::Eraser
+                    | ToolKind::Smudge
+                    | ToolKind::Blur
+                    | ToolKind::Liquify
+            );
         let raw_r = if self.studio.readback().active_tool() == ToolKind::Brush {
             self.studio.brush.radius_px
         } else {
@@ -2543,6 +2578,19 @@ impl EditorState {
             let p = self.studio.readback().brush_path().to_string();
             self.open_file_dialog_or_browser(DialogKind::PickBrushDir, &p);
         }
+        if actions.save_brush_dialog && self.pending_dialog.is_none() {
+            let default_name = self.default_active_brush_export_name();
+            self.open_file_dialog_or_browser(DialogKind::SaveBrush, &default_name);
+        }
+        if actions.save_brush_pack_dialog && self.pending_dialog.is_none() {
+            self.open_file_dialog_or_browser(DialogKind::SaveBrushPack, "brushes.slopbrush");
+        }
+        if let Some(ref path_str) = actions.export_brush {
+            self.export_active_brush_path(std::path::Path::new(path_str));
+        }
+        if let Some(ref path_str) = actions.export_brush_pack {
+            self.export_brush_pack_path(std::path::Path::new(path_str));
+        }
         if actions.open_psd_dialog && self.pending_dialog.is_none() {
             let p = self.studio.readback().psd_path().to_string();
             self.open_file_dialog_or_browser(DialogKind::OpenPsd, &p);
@@ -2784,9 +2832,13 @@ impl EditorState {
             self.export_anim_sprite_sheet();
         }
 
+        self.sync_viewport_size(ctx.viewport);
+        self.sync_history_memory_budget();
+        ctx.paint_gpu
+            .set_desk_color(self.studio.preferences.theme.desk_linear_rgb());
+
         if actions.reset_view {
-            let [dw, dh] = self.studio.readback().document_size();
-            self.camera = Camera2D::fit_document(ctx.viewport[0], ctx.viewport[1], dw, dh);
+            self.fit_camera_to_viewport(ctx.viewport);
         }
 
         if need_recomposite {
@@ -3197,6 +3249,12 @@ impl EditorState {
             DialogKind::OpenBrush | DialogKind::PickBrushDir => {
                 self.import_brush_path(path, ctx);
             }
+            DialogKind::SaveBrush => {
+                self.export_active_brush_path(path);
+            }
+            DialogKind::SaveBrushPack => {
+                self.export_brush_pack_path(path);
+            }
             DialogKind::OpenBrushTipImage => {
                 self.load_custom_brush_tip_path(path, ctx);
             }
@@ -3346,13 +3404,16 @@ impl EditorState {
         self.frame_docs = frame_docs;
         self.frame_histories.clear();
         self.history = StudioHistory::default();
+        self.sync_history_memory_budget();
         self.project_fonts = project_fonts;
         self.clear_transient_edit_sessions();
         ctx.paint_gpu.clear_gpu_tiles();
         self.apply_canvas_background(ctx);
         self.autosave_dirty = false;
         self.last_autosave_at = Instant::now();
-        self.camera = Camera2D::fit_document(ctx.viewport[0], ctx.viewport[1], doc_w, doc_h);
+        if self.studio.preferences.auto_fit_on_open {
+            self.fit_camera_to_viewport(ctx.viewport);
+        }
     }
 
     pub fn switch_anim_frame(&mut self, target_frame: u32, ctx: &mut EditorGpuCtx<'_>) {
@@ -3689,6 +3750,104 @@ impl EditorState {
         idx
     }
 
+    fn default_active_brush_export_name(&self) -> String {
+        let raw = self
+            .studio
+            .active_preset
+            .and_then(|i| self.studio.presets.get(i))
+            .map(|p| p.name.as_str())
+            .unwrap_or("brush");
+        let stem: String = raw
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let trimmed = stem.trim_matches('_');
+        let clean = if trimmed.is_empty() { "brush" } else { trimmed };
+        format!("{clean}.slopbrush")
+    }
+
+    /// Exports the active brush preset (synchronizing current live sliders first)
+    /// to `.slopbrush`, `.brush`, `.brushset`, or `.slopb`.
+    pub fn export_active_brush_path(&mut self, path: &std::path::Path) {
+        let target = if path.extension().is_none() {
+            path.with_extension("slopbrush")
+        } else {
+            path.to_path_buf()
+        };
+        let idx = self.ensure_active_preset_idx();
+        self.studio.sync_active_brush_preset();
+        let brush = self.studio.presets[idx].clone();
+        match brush_io::export_brush_file(&brush, &target) {
+            Ok(()) => match crate::mobile_stubs::sync_android_saved_file(&target) {
+                Ok(true) => {
+                    let name = target
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("brush.slopbrush");
+                    self.set_status(format!("Exported brush '{name}' to Android storage"));
+                }
+                Ok(false) => {
+                    self.set_status(format!(
+                        "Exported brush '{}' to {}",
+                        brush.name,
+                        target.display()
+                    ));
+                }
+                Err(err) => {
+                    self.set_status(format!("Exported locally, Android write error: {err}"));
+                }
+            },
+            Err(err) => {
+                self.set_status(format!("Brush export error: {err}"));
+            }
+        }
+    }
+
+    /// Exports all loaded brush presets into a single `.slopbrush` or `.brushset` pack file.
+    pub fn export_brush_pack_path(&mut self, path: &std::path::Path) {
+        let target = if path.extension().is_none() {
+            path.with_extension("slopbrush")
+        } else {
+            path.to_path_buf()
+        };
+        let _ = self.ensure_active_preset_idx();
+        self.studio.sync_active_brush_preset();
+        let count = self.studio.presets.len();
+        let pack_name = target
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("sloppaint Brushes");
+        match brush_io::export_brush_pack_file(pack_name, &self.studio.presets, &target) {
+            Ok(()) => match crate::mobile_stubs::sync_android_saved_file(&target) {
+                Ok(true) => {
+                    let name = target
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("brushes.slopbrush");
+                    self.set_status(format!(
+                        "Exported {count} brushes ({name}) to Android storage"
+                    ));
+                }
+                Ok(false) => {
+                    self.set_status(format!("Exported {count} brushes to {}", target.display()));
+                }
+                Err(err) => {
+                    self.set_status(format!("Exported locally, Android write error: {err}"));
+                }
+            },
+            Err(err) => {
+                self.set_status(format!("Brush pack export error: {err}"));
+            }
+        }
+    }
+
     fn read_tip_bitmap_from_path(
         &self,
         path: &std::path::Path,
@@ -3826,11 +3985,11 @@ impl EditorState {
         self.apply_canvas_bg_params(ctx);
     }
 
-    /// Sets the paper-tooth strength `[0.0, 1.0]` coupled into impasto shading
-    /// for the tiled background mode.
+    /// Sets the height-map impasto strength `[0.0, MAX_PAPER_TOOTH]` solved from
+    /// background texture values for the tiled background mode.
     pub fn set_canvas_bg_paper_tooth(&mut self, tooth: f32, ctx: &mut EditorGpuCtx<'_>) {
         if let CanvasBackground::TiledTexture { paper_tooth, .. } = &mut self.doc.background {
-            *paper_tooth = tooth.clamp(0.0, 1.0);
+            *paper_tooth = tooth.clamp(0.0, paint_core::MAX_PAPER_TOOTH);
         }
         self.apply_canvas_bg_params(ctx);
     }
@@ -3852,7 +4011,7 @@ impl EditorState {
                         paper_tooth,
                         ..
                     } => (*tile_scale, *tint, *paper_tooth),
-                    _ => (256.0, [1.0, 1.0, 1.0, 1.0], 0.0),
+                    _ => (256.0, [1.0, 1.0, 1.0, 1.0], 0.6),
                 };
                 self.doc.background = CanvasBackground::TiledTexture {
                     rgba: img.srgb,

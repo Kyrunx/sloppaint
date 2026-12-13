@@ -548,6 +548,9 @@ impl ApplicationHandler for App {
                         {
                             renderer.invert_selection();
                         }
+                        Key::Character(s) if ctrl && s.as_str() == "," => {
+                            renderer.toggle_preferences_window();
+                        }
                         Key::Character(s) if s.as_str() == "[" => {
                             renderer.adjust_brush_size(1.0 / 1.15);
                         }
@@ -680,7 +683,8 @@ impl ApplicationHandler for App {
                     MouseScrollDelta::LineDelta(_, y) => y * 40.0,
                     MouseScrollDelta::PixelDelta(pos) => pos.y as f32,
                 };
-                let factor = (1.0 + scroll_y * 0.0035).clamp(0.35, 2.5);
+                let factor =
+                    (1.0 + scroll_y * 0.0035 * renderer.wheel_zoom_speed()).clamp(0.35, 2.5);
                 if renderer.is_3d_paint_viewport_active() {
                     renderer.zoom_3d(factor);
                 } else {
@@ -747,7 +751,9 @@ impl ApplicationHandler for App {
                             self.painting = false;
                             renderer.cancel_stroke();
                         }
-                        if should_allow_touch_history_shortcut(renderer.is_editing()) {
+                        if renderer.touch_undo_redo_enabled()
+                            && should_allow_touch_history_shortcut(renderer.is_editing())
+                        {
                             renderer.undo();
                             renderer.set_status("2-Finger Tap: Undo".to_string());
                         }
@@ -757,7 +763,9 @@ impl ApplicationHandler for App {
                             self.painting = false;
                             renderer.cancel_stroke();
                         }
-                        if should_allow_touch_history_shortcut(renderer.is_editing()) {
+                        if renderer.touch_undo_redo_enabled()
+                            && should_allow_touch_history_shortcut(renderer.is_editing())
+                        {
                             renderer.redo();
                             renderer.set_status("3-Finger Tap: Redo".to_string());
                         }

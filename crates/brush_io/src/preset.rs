@@ -246,6 +246,39 @@ impl TipBitmap {
         self
     }
 
+    /// Encodes this single-channel mask as an 8-bit grayscale PNG byte vector.
+    pub fn encode_grayscale_png(&self) -> Result<Vec<u8>, BrushIoError> {
+        let pixels = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .ok_or(BrushIoError::Overflow("PNG encode pixel count"))?;
+        if self.width == 0 || self.height == 0 || self.alpha.len() != pixels {
+            return Err(BrushIoError::ImageDecode(format!(
+                "invalid tip dimensions {}x{} ({} samples) for PNG encode",
+                self.width,
+                self.height,
+                self.alpha.len()
+            )));
+        }
+        let gray: Vec<u8> = self
+            .alpha
+            .iter()
+            .map(|&a| (a.clamp(0.0, 1.0) * 255.0).round() as u8)
+            .collect();
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, self.width, self.height);
+            enc.set_color(ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc
+                .write_header()
+                .map_err(|err| BrushIoError::ImageDecode(err.to_string()))?;
+            writer
+                .write_image_data(&gray)
+                .map_err(|err| BrushIoError::ImageDecode(err.to_string()))?;
+        }
+        Ok(out)
+    }
+
     /// Decodes an embedded PNG byte slice into a normalized single-channel [`TipBitmap`].
     pub fn decode_png(png_bytes: &[u8]) -> Result<Self, BrushIoError> {
         let mut decoder = Decoder::new(std::io::Cursor::new(png_bytes));
