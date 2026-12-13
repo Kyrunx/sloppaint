@@ -1,6 +1,6 @@
 //! Owns `wgpu` instance/adapter/device/queue/swapchain surface and GPU pipelines.
 //!
-//! Separated from document/editing state (`EditorState`) so window lifecycle,
+//! Separated from document/editing state ([`crate::editor_state::EditorState`]) so window lifecycle,
 //! so window lifecycle, swapchain recreation, and device recovery stay isolated
 //! from canvas editing logic.
 
