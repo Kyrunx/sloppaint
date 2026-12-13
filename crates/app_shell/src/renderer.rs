@@ -232,14 +232,7 @@ fn mark_document_tiles_dirty(doc: &mut Document) {
 
 fn mark_layer_tiles_dirty(layer: &mut Layer) {
     match &mut layer.kind {
-        LayerKind::Raster(grid) => {
-            for tile in grid.tiles_mut().values_mut() {
-                // Bulk accessors flip `dirty = true` (and bump the version);
-                // no pixel data changes.
-                let _ = tile.pixels_mut();
-                let _ = tile.medium_mut();
-            }
-        }
+        LayerKind::Raster(grid) => grid.mark_all_dirty(),
         LayerKind::Group { children } => {
             for child in children.iter_mut() {
                 mark_layer_tiles_dirty(child);

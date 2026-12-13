@@ -318,7 +318,7 @@ pub fn apply_eraser_dab(grid: &mut TileGrid, center: Vec2, params: &ToolParams) 
     for ty in min_y.div_euclid(ts)..=(max_y - 1).div_euclid(ts) {
         for tx in min_x.div_euclid(ts)..=(max_x - 1).div_euclid(ts) {
             let coord = TileCoord { x: tx, y: ty };
-            let Some(tile) = grid.tiles_mut().get_mut(&coord) else {
+            let Some(tile) = grid.get_tile_mut(coord) else {
                 continue;
             };
             let ox = tx * ts;

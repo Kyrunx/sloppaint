@@ -187,6 +187,11 @@ impl CanvasTile {
         &mut self.medium
     }
 
+    /// Marks the tile dirty for GPU re-upload without incrementing `version`.
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
     /// Clears the dirty flag on this tile.
     pub fn mark_clean(&mut self) {
         self.dirty = false;
@@ -230,6 +235,23 @@ impl TileGrid {
         self.tiles.get(&coord)
     }
 
+    /// Returns a mutable reference to an existing tile at `coord`, if present.
+    pub fn get_tile_mut(&mut self, coord: TileCoord) -> Option<&mut CanvasTile> {
+        self.tiles.get_mut(&coord)
+    }
+
+    /// Inserts or replaces the tile at `coord`, marking it dirty so GPU caches
+    /// always re-upload restored snapshots.
+    pub fn insert_tile(&mut self, coord: TileCoord, mut tile: CanvasTile) {
+        tile.mark_dirty();
+        self.tiles.insert(coord, tile);
+    }
+
+    /// Removes and returns the tile at `coord`, if present.
+    pub fn remove_tile(&mut self, coord: TileCoord) -> Option<CanvasTile> {
+        self.tiles.remove(&coord)
+    }
+
     /// Returns a mutable reference to the tile at `coord`, creating a fresh
     /// transparent-black tile if it does not exist yet.
     pub fn get_or_create_tile(&mut self, coord: TileCoord) -> &mut CanvasTile {
@@ -264,10 +286,19 @@ impl TileGrid {
             .collect()
     }
 
-    /// Clears the dirty flag on every tile.
-    pub fn clear_dirty_flags(&mut self) {
+    /// Marks every existing tile at `coords` dirty for GPU re-upload without bumping versions.
+    pub fn mark_coords_dirty(&mut self, coords: &[TileCoord]) {
+        for coord in coords {
+            if let Some(tile) = self.tiles.get_mut(coord) {
+                tile.mark_dirty();
+            }
+        }
+    }
+
+    /// Marks every tile in the grid dirty for GPU re-upload without bumping versions.
+    pub fn mark_all_dirty(&mut self) {
         for tile in self.tiles.values_mut() {
-            tile.dirty = false;
+            tile.mark_dirty();
         }
     }
 
@@ -277,9 +308,11 @@ impl TileGrid {
         &self.tiles
     }
 
-    /// Mutable view of all allocated tiles.
-    pub fn tiles_mut(&mut self) -> &mut HashMap<TileCoord, CanvasTile> {
-        &mut self.tiles
+    /// Applies `f` to every `(TileCoord, &mut CanvasTile)` in the grid.
+    pub fn for_each_tile_mut(&mut self, mut f: impl FnMut(TileCoord, &mut CanvasTile)) {
+        for (&coord, tile) in &mut self.tiles {
+            f(coord, tile);
+        }
     }
 
     /// Removes all tiles from the grid.
@@ -371,7 +404,10 @@ mod tests {
             vec![TileCoord { x: 0, y: 0 }, TileCoord { x: 1, y: -1 }]
         );
 
-        grid.clear_dirty_flags();
+        grid.get_or_create_tile(TileCoord { x: 0, y: 0 })
+            .mark_clean();
+        grid.get_or_create_tile(TileCoord { x: 1, y: -1 })
+            .mark_clean();
         assert!(grid.dirty_tiles().is_empty());
         assert!(!grid.get_tile(TileCoord { x: 0, y: 0 }).unwrap().is_dirty());
 
@@ -388,8 +424,7 @@ mod tests {
     fn bulk_accessors_mark_dirty_and_bump_version_for_gpu_resync() {
         let mut grid = TileGrid::new();
         let coord = TileCoord { x: 0, y: 0 };
-        grid.get_or_create_tile(coord);
-        grid.clear_dirty_flags();
+        grid.get_or_create_tile(coord).mark_clean();
         let v0 = grid.get_tile(coord).unwrap().version();
         assert!(!grid.get_tile(coord).unwrap().is_dirty());
 
@@ -405,7 +440,7 @@ mod tests {
             "pixels_mut must dirty the tile for GPU re-upload"
         );
         assert_eq!(tile.version(), v0 + 1);
-        grid.clear_dirty_flags();
+        grid.get_or_create_tile(coord).mark_clean();
 
         {
             let tile = grid.get_or_create_tile(coord);
@@ -501,5 +536,75 @@ mod tests {
         assert_eq!(read, Some(medium));
         // Negative coords map into the neighboring tile via Euclidean math.
         assert_eq!(grid.get_medium_at(266, 10), None);
+    }
+
+    #[test]
+    fn insert_tile_marks_clean_snapshot_dirty_including_negative_and_boundary_coords() {
+        let mut grid = TileGrid::new();
+        for &(px, py) in &[(-1, -1), (-256, -256), (0, 0), (255, 255), (256, 0)] {
+            let (coord, lx, ly) = TileGrid::canvas_to_tile(px, py);
+            let mut snapshot = CanvasTile::new();
+            snapshot.set_pixel(lx, ly, [0.25, 0.5, 0.75, 1.0]).unwrap();
+            let v_snap = snapshot.version();
+            snapshot.mark_clean();
+            assert!(!snapshot.is_dirty());
+
+            grid.insert_tile(coord, snapshot);
+            let inserted = grid.get_tile(coord).unwrap();
+            assert!(
+                inserted.is_dirty(),
+                "insert_tile must re-mark clean snapshots dirty at {coord:?}"
+            );
+            assert_eq!(inserted.version(), v_snap);
+            assert_eq!(inserted.get_pixel(lx, ly).unwrap(), [0.25, 0.5, 0.75, 1.0]);
+        }
+    }
+
+    #[test]
+    fn remove_tile_and_get_tile_mut_lifecycle_consistency() {
+        let mut grid = TileGrid::new();
+        let neg = TileCoord { x: -1, y: -2 };
+        let pos = TileCoord { x: 2, y: 1 };
+
+        // `get_tile_mut` does not allocate absent tiles.
+        assert!(grid.get_tile_mut(neg).is_none());
+        assert!(grid.tiles().is_empty());
+
+        grid.set_pixel(-1, -257, [0.8, 0.1, 0.2, 1.0]);
+        assert!(grid.get_tile_mut(neg).is_some());
+        assert!(grid.get_tile_mut(pos).is_none());
+
+        let removed = grid.remove_tile(neg).expect("existing tile removed");
+        assert_eq!(removed.get_pixel(255, 255).unwrap(), [0.8, 0.1, 0.2, 1.0]);
+        assert!(grid.get_tile(neg).is_none());
+        assert!(grid.remove_tile(neg).is_none());
+    }
+
+    #[test]
+    fn mark_coords_dirty_and_mark_all_dirty_preserve_versions() {
+        let mut grid = TileGrid::new();
+        let a = TileCoord { x: 0, y: 0 };
+        let b = TileCoord { x: -1, y: 1 };
+        let absent = TileCoord { x: 9, y: 9 };
+
+        grid.set_pixel(1, 1, [1.0, 0.0, 0.0, 1.0]);
+        grid.set_pixel(-1, 256, [0.0, 1.0, 0.0, 1.0]);
+        let va = grid.get_tile(a).unwrap().version();
+        let vb = grid.get_tile(b).unwrap().version();
+        grid.get_tile_mut(a).unwrap().mark_clean();
+        grid.get_tile_mut(b).unwrap().mark_clean();
+
+        grid.mark_coords_dirty(&[a, absent]);
+        assert!(grid.get_tile(a).unwrap().is_dirty());
+        assert!(!grid.get_tile(b).unwrap().is_dirty());
+        assert!(grid.get_tile(absent).is_none());
+        assert_eq!(grid.get_tile(a).unwrap().version(), va);
+
+        grid.get_tile_mut(a).unwrap().mark_clean();
+        grid.mark_all_dirty();
+        assert!(grid.get_tile(a).unwrap().is_dirty());
+        assert!(grid.get_tile(b).unwrap().is_dirty());
+        assert_eq!(grid.get_tile(a).unwrap().version(), va);
+        assert_eq!(grid.get_tile(b).unwrap().version(), vb);
     }
 }

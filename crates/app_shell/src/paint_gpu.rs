@@ -3220,7 +3220,7 @@ pub(crate) mod tests {
 
         // Undo removes the tile from CPU `TileGrid` (`before == None`).
         if let Some(grid) = doc.active_raster_mut() {
-            grid.tiles_mut().remove(&coord);
+            grid.remove_tile(coord);
         }
         pipe.recomposite_document(&device, &queue, &mut doc, Some(&[coord]));
         assert!(!pipe.layer_tiles.contains_key(&(layer_id, coord)));
@@ -3404,5 +3404,88 @@ pub(crate) mod tests {
         pipe.recomposite_document(&device, &queue, &mut doc, Some(&coords));
         assert!(pipe.gpu_tile_count() <= 32);
         assert!(pipe.gpu_vram_bytes() > 0);
+    }
+
+    #[test]
+    fn headless_gpu_text_restore_reuploads_clean_tile_and_clears_preview() {
+        let Some((_gpu_guard, device, queue)) = create_headless_gpu() else {
+            return;
+        };
+        let mut pipe = PaintGpuPipeline::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            256,
+            256,
+            256,
+            256,
+        );
+        let mut doc = Document::new(256, 256).unwrap();
+        let layer_id = doc.active_layer;
+        let coord = TileCoord { x: 0, y: 0 };
+
+        // Paint a single anchor pixel on tile (0, 0) and sync to GPU so the tile
+        // transitions to `dirty == false` before starting text editing.
+        doc.active_raster_mut()
+            .unwrap()
+            .set_pixel(10, 10, [0.2, 0.6, 0.9, 1.0]);
+        pipe.recomposite_document(&device, &queue, &mut doc, Some(&[coord]));
+        assert!(
+            !doc.active_raster_mut()
+                .unwrap()
+                .get_tile(coord)
+                .unwrap()
+                .is_dirty()
+        );
+
+        let rasterizer =
+            tools_engine::TextRasterizer::from_font_bytes(include_bytes!("fonts/DejaVuSans.ttf"))
+                .unwrap();
+        let spec = tools_engine::TextBoxSpec {
+            origin_px: [40.0, 40.0],
+            font_size_px: 32.0,
+            color: [1.0, 0.0, 0.0, 1.0],
+            ..Default::default()
+        };
+        let mut session = crate::text_session::ActiveTextSession::new(
+            rasterizer,
+            None,
+            layer_id,
+            spec,
+            tools_engine::HistoryBuilder::new("Text", layer_id.0),
+        );
+
+        let touched = {
+            let grid = doc.active_raster_mut().unwrap();
+            session.insert_str(grid, "M")
+        };
+        assert!(!touched.is_empty());
+        pipe.recomposite_document(&device, &queue, &mut doc, Some(&touched));
+
+        // Locate a rasterized text pixel away from (10, 10) to prove preview hit GPU.
+        let text_px_pos = (35u32..100)
+            .flat_map(|y| (35u32..100).map(move |x| (x, y)))
+            .find(|&(x, y)| {
+                pipe.readback_composed_tile_pixel(&device, &queue, coord, x, y)
+                    .is_some_and(|p| p[3] > 0.1)
+            })
+            .expect("expected visible preview pixel on GPU");
+
+        // Cancel/restore preview and recomposite: restored clean tile must re-upload.
+        let restored = {
+            let grid = doc.active_raster_mut().unwrap();
+            let coords = session.restore_preview(grid);
+            assert!(grid.get_tile(coord).unwrap().is_dirty());
+            coords
+        };
+        pipe.recomposite_document(&device, &queue, &mut doc, Some(&restored));
+
+        let cleared_px = pipe
+            .readback_composed_tile_pixel(&device, &queue, coord, text_px_pos.0, text_px_pos.1)
+            .expect("composed tile must exist");
+        assert!(
+            cleared_px[3] <= 1e-5,
+            "ghost text preview remained on GPU after cancel: {cleared_px:?}"
+        );
     }
 }

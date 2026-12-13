@@ -224,7 +224,7 @@ fn apply_patches(grid: &mut TileGrid, patches: &[TilePatch], use_before: bool) {
                 target.medium_mut().copy_from_slice(tile_copy.medium());
             }
             None => {
-                grid.tiles_mut().remove(&patch.coord);
+                grid.remove_tile(patch.coord);
             }
         }
     }

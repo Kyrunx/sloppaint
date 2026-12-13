@@ -438,7 +438,7 @@ impl SelectionMask {
                     continue;
                 }
                 let (coord, lx, ly) = TileGrid::canvas_to_tile(px, py);
-                let Some(tile) = grid.tiles_mut().get_mut(&coord) else {
+                let Some(tile) = grid.get_tile_mut(coord) else {
                     continue;
                 };
                 let Ok(mut val) = tile.get_pixel(lx, ly) else {

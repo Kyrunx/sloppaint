@@ -129,13 +129,13 @@ pub fn apply_correction(correction: &ValueCorrection, rgba: [f32; 4]) -> [f32; 4
 
 /// Applies a [`ValueCorrection`] destructively across all pixels in `grid`.
 pub fn apply_correction_to_grid(correction: &ValueCorrection, grid: &mut TileGrid) {
-    for tile in grid.tiles_mut().values_mut() {
+    grid.for_each_tile_mut(|_, tile| {
         for px in tile.pixels_mut() {
             if px[3] > 0.0 {
                 *px = apply_correction(correction, *px);
             }
         }
-    }
+    });
 }
 
 fn eval_tone_curve(points: &[[f32; 2]], x: f32) -> f32 {

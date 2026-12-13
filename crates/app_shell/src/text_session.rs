@@ -283,10 +283,10 @@ impl ActiveTextSession {
         for (coord, tile) in &self.originals {
             match tile {
                 Some(tile) => {
-                    grid.tiles_mut().insert(*coord, tile.clone());
+                    grid.insert_tile(*coord, tile.clone());
                 }
                 None => {
-                    grid.tiles_mut().remove(coord);
+                    grid.remove_tile(*coord);
                 }
             }
         }
@@ -473,5 +473,29 @@ mod tests {
         assert!(!touched.is_empty());
         assert_eq!(session.font_asset_id(), Some(1234));
         assert!(session.box_bbox()[2] - session.box_bbox()[0] > before[2] - before[0]);
+    }
+
+    #[test]
+    fn restore_of_pristine_clean_tile_marks_tile_dirty_for_gpu_upload() {
+        let mut grid = TileGrid::new();
+        grid.set_pixel(45, 45, [0.1, 0.4, 0.8, 1.0]);
+        let coord = TileCoord { x: 0, y: 0 };
+        grid.get_tile_mut(coord)
+            .expect("tile must exist")
+            .mark_clean();
+        assert!(!grid.get_tile(coord).unwrap().is_dirty());
+
+        let mut session = test_session(LayerId(1));
+        let touched = session.insert_str(&mut grid, "Text");
+        assert!(touched.contains(&coord));
+
+        let restored = session.restore_preview(&mut grid);
+        assert!(restored.contains(&coord));
+        let tile = grid.get_tile(coord).expect("restored tile must exist");
+        assert!(
+            tile.is_dirty(),
+            "restored clean tile must be dirty so GpuTileCache re-uploads it"
+        );
+        assert_eq!(tile.get_pixel(45, 45).unwrap(), [0.1, 0.4, 0.8, 1.0]);
     }
 }

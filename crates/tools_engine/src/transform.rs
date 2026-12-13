@@ -350,7 +350,7 @@ impl FloatingTransform {
                     let cy1 = ry1.min(oy + ts);
 
                     let base_pixels = self.base_grid.get_tile(coord).map(|t| t.pixels());
-                    let Some(dst_tile) = grid.tiles_mut().get_mut(&coord) else {
+                    let Some(dst_tile) = grid.get_tile_mut(coord) else {
                         // Only allocate missing tile if base_grid has non-zero pixels in rect.
                         if let Some(bp) = base_pixels {
                             let mut any = false;
