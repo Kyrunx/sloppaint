@@ -236,6 +236,17 @@ struct ComposedTile {
     push_bind_group: wgpu::BindGroup,
 }
 
+/// Errors returned when reading GPU tile buffers back to CPU storage.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ReadbackError {
+    #[error("GPU readback buffer map failed: {0}")]
+    BufferMap(String),
+    #[error("GPU readback channel closed unexpectedly")]
+    ChannelClosed,
+    #[error("GPU readback staging buffer size overflow")]
+    BufferOverflow,
+}
+
 /// Owns all GPU compute and render pipelines for tiled multi-layer wet painting.
 pub struct PaintGpuPipeline {
     compute_pipeline: wgpu::ComputePipeline,
@@ -1747,7 +1758,7 @@ impl PaintGpuPipeline {
         cpass.dispatch_workgroups(wg, wg, 1);
     }
 
-    /// Reads back GPU tile pixel and medium buffers into a CPU [`TileGrid`].
+    /// Reads back GPU tile pixel and medium buffers into a CPU [`TileGrid`] in one batched GPU transfer.
     pub fn readback_layer_tiles(
         &self,
         device: &wgpu::Device,
@@ -1755,69 +1766,84 @@ impl PaintGpuPipeline {
         layer_id: LayerId,
         grid: &mut TileGrid,
         coords: &[TileCoord],
-    ) {
+    ) -> Result<(), ReadbackError> {
+        let mut resident: Vec<(TileCoord, &LayerTileBuffers)> = Vec::new();
         for &coord in coords {
-            let Some(gpu_tile) = self.layer_tiles.get(&(layer_id, coord)) else {
-                continue;
-            };
-            let staging_px = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("readback_px"),
-                size: TILE_BUFFER_BYTES,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let staging_med = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("readback_med"),
-                size: TILE_BUFFER_BYTES,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            if let Some(gpu_tile) = self.layer_tiles.get(&(layer_id, coord))
+                && !resident.iter().any(|(c, _)| *c == coord)
+            {
+                resident.push((coord, gpu_tile));
+            }
+        }
+        if resident.is_empty() {
+            return Ok(());
+        }
 
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("readback_encoder"),
-            });
+        let per_tile_bytes = TILE_BUFFER_BYTES
+            .checked_mul(2)
+            .ok_or(ReadbackError::BufferOverflow)?;
+        let total_bytes = (resident.len() as u64)
+            .checked_mul(per_tile_bytes)
+            .ok_or(ReadbackError::BufferOverflow)?;
+
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback_batched_staging"),
+            size: total_bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("readback_batched_encoder"),
+        });
+        for (idx, (_, gpu_tile)) in resident.iter().enumerate() {
+            let base = (idx as u64) * per_tile_bytes;
             encoder.copy_buffer_to_buffer(
                 &gpu_tile.pixel_buf,
                 0,
-                &staging_px,
-                0,
+                &staging,
+                base,
                 TILE_BUFFER_BYTES,
             );
             encoder.copy_buffer_to_buffer(
                 &gpu_tile.medium_buf,
                 0,
-                &staging_med,
-                0,
+                &staging,
+                base + TILE_BUFFER_BYTES,
                 TILE_BUFFER_BYTES,
             );
-            queue.submit([encoder.finish()]);
-
-            let slice_px = staging_px.slice(..);
-            let slice_med = staging_med.slice(..);
-            let (tx_px, rx_px) = std::sync::mpsc::channel();
-            let (tx_med, rx_med) = std::sync::mpsc::channel();
-            slice_px.map_async(wgpu::MapMode::Read, move |res| {
-                let _ = tx_px.send(res);
-            });
-            slice_med.map_async(wgpu::MapMode::Read, move |res| {
-                let _ = tx_med.send(res);
-            });
-            let _ = device.poll(wgpu::PollType::wait_indefinitely());
-
-            if matches!(rx_px.recv(), Ok(Ok(())))
-                && matches!(rx_med.recv(), Ok(Ok(())))
-                && let (Ok(px_view), Ok(med_view)) =
-                    (slice_px.get_mapped_range(), slice_med.get_mapped_range())
-            {
-                let px_slice: &[[f32; 4]] = bytemuck::cast_slice(&px_view);
-                let med_slice: &[SurfaceMedium] = bytemuck::cast_slice(&med_view);
-
-                let cpu_tile = grid.get_or_create_tile(coord);
-                cpu_tile.pixels_mut().copy_from_slice(px_slice);
-                cpu_tile.medium_mut().copy_from_slice(med_slice);
-                cpu_tile.mark_clean();
-            }
         }
+        queue.submit([encoder.finish()]);
+
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+
+        match rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(ReadbackError::BufferMap(err.to_string())),
+            Err(_) => return Err(ReadbackError::ChannelClosed),
+        }
+
+        let view = slice
+            .get_mapped_range()
+            .map_err(|err| ReadbackError::BufferMap(err.to_string()))?;
+        let tile_usize = TILE_BUFFER_BYTES as usize;
+        for (idx, (coord, _)) in resident.into_iter().enumerate() {
+            let base = idx * tile_usize * 2;
+            let px_slice: &[[f32; 4]] = bytemuck::cast_slice(&view[base..base + tile_usize]);
+            let med_slice: &[SurfaceMedium] =
+                bytemuck::cast_slice(&view[base + tile_usize..base + tile_usize * 2]);
+
+            let cpu_tile = grid.get_or_create_tile(coord);
+            cpu_tile.pixels_mut().copy_from_slice(px_slice);
+            cpu_tile.medium_mut().copy_from_slice(med_slice);
+            cpu_tile.mark_clean();
+        }
+        Ok(())
     }
 
     /// Compatibility readback helper for single-layer tests (`LayerId(0)`).
@@ -1827,8 +1853,8 @@ impl PaintGpuPipeline {
         queue: &wgpu::Queue,
         grid: &mut TileGrid,
         coords: &[TileCoord],
-    ) {
-        self.readback_layer_tiles(device, queue, LayerId(0), grid, coords);
+    ) -> Result<(), ReadbackError> {
+        self.readback_layer_tiles(device, queue, LayerId(0), grid, coords)
     }
 
     /// Copies all composited GPU tiles inside `[0..doc_w, 0..doc_h]` directly into `dst_tex`
@@ -2252,7 +2278,8 @@ pub(crate) mod tests {
 
         let touched = pipe.dispatch_dabs(&device, &queue, &mut grid, &[blue_dab]);
         pipe.dispatch_dabs(&device, &queue, &mut grid, &[yellow_dab]);
-        pipe.readback_tiles(&device, &queue, &mut grid, &touched);
+        pipe.readback_tiles(&device, &queue, &mut grid, &touched)
+            .unwrap();
 
         let tile = grid.get_tile(TileCoord { x: 0, y: 0 }).unwrap();
         let px = tile.get_pixel(64, 64).unwrap();
@@ -2293,7 +2320,8 @@ pub(crate) mod tests {
             pipe.dispatch_dabs(&device, &queue, &mut grid, &[dab]);
         }
 
-        pipe.readback_tiles(&device, &queue, &mut grid, &[TileCoord { x: 0, y: 0 }]);
+        pipe.readback_tiles(&device, &queue, &mut grid, &[TileCoord { x: 0, y: 0 }])
+            .unwrap();
         let tile = grid.get_tile(TileCoord { x: 0, y: 0 }).unwrap();
         for x in [40u32, 90, 140] {
             let px = tile.get_pixel(x, 80).unwrap();
@@ -2639,7 +2667,8 @@ pub(crate) mod tests {
             };
             pipe.dispatch_dabs(&device, &queue, &mut grid, &[dab]);
         }
-        pipe.readback_tiles(&device, &queue, &mut grid, &[TileCoord { x: 0, y: 0 }]);
+        pipe.readback_tiles(&device, &queue, &mut grid, &[TileCoord { x: 0, y: 0 }])
+            .unwrap();
         let tile = grid.get_tile(TileCoord { x: 0, y: 0 }).unwrap();
         let px = tile.get_pixel(100, 100).unwrap();
         assert!(px[0] > 0.75 && px[1] > 0.55 && px[2] < 0.05, "{px:?}");
@@ -2719,7 +2748,8 @@ pub(crate) mod tests {
                 },
             ],
         );
-        pipe.readback_tiles(&device, &queue, &mut grid, &[TileCoord { x: 0, y: 0 }]);
+        pipe.readback_tiles(&device, &queue, &mut grid, &[TileCoord { x: 0, y: 0 }])
+            .unwrap();
         let tile = grid.get_tile(TileCoord { x: 0, y: 0 }).unwrap();
         let no_pickup = tile.get_pixel(40, 60).unwrap();
         let mid_pickup = tile.get_pixel(120, 60).unwrap();
@@ -2832,7 +2862,8 @@ pub(crate) mod tests {
             1.0,
             &[dab],
         );
-        pipe.readback_tiles(&device, &queue, &mut grid, &touched);
+        pipe.readback_tiles(&device, &queue, &mut grid, &touched)
+            .unwrap();
         let tile = grid.get_tile(TileCoord { x: 0, y: 0 }).unwrap();
         let center = tile.get_pixel(64, 64).unwrap();
         let ring = tile.get_pixel(74, 64).unwrap();
@@ -2863,7 +2894,8 @@ pub(crate) mod tests {
             0.25,
             &[oval_dab],
         );
-        pipe.readback_tiles(&device, &queue, &mut grid2, &touched2);
+        pipe.readback_tiles(&device, &queue, &mut grid2, &touched2)
+            .unwrap();
         let tile2 = grid2.get_tile(TileCoord { x: 0, y: 0 }).unwrap();
         let along_x = tile2.get_pixel(72, 64).unwrap();
         let along_y = tile2.get_pixel(64, 72).unwrap();
@@ -3024,7 +3056,8 @@ pub(crate) mod tests {
             &[[0.0, 1.0, 0.0, 0.0]],
             &[dab],
         );
-        pipe.readback_tiles(&device, &queue, &mut grid, &touched);
+        pipe.readback_tiles(&device, &queue, &mut grid, &touched)
+            .unwrap();
         let tile = grid.get_tile(TileCoord { x: 0, y: 0 }).unwrap();
         let p00 = tile.get_pixel(64, 64).unwrap();
         let p10 = tile.get_pixel(65, 64).unwrap();
@@ -3073,7 +3106,8 @@ pub(crate) mod tests {
 
         let touched = pipe.dispatch_dabs(&device, &queue, &mut grid, &[red_dab]);
         pipe.dispatch_dabs(&device, &queue, &mut grid, &[blue_dab]);
-        pipe.readback_tiles(&device, &queue, &mut grid, &touched);
+        pipe.readback_tiles(&device, &queue, &mut grid, &touched)
+            .unwrap();
 
         let tile = grid.get_tile(TileCoord { x: 0, y: 0 }).unwrap();
         let px = tile.get_pixel(64, 64).unwrap();
@@ -3126,7 +3160,8 @@ pub(crate) mod tests {
 
         let touched = pipe.dispatch_dabs(&device, &queue, &mut grid, &[coral_dab]);
         pipe.dispatch_dabs(&device, &queue, &mut grid, &[sky_dab]);
-        pipe.readback_tiles(&device, &queue, &mut grid, &touched);
+        pipe.readback_tiles(&device, &queue, &mut grid, &touched)
+            .unwrap();
 
         let tile = grid.get_tile(TileCoord { x: 0, y: 0 }).unwrap();
         let px = tile.get_pixel(64, 64).unwrap();
@@ -3487,5 +3522,57 @@ pub(crate) mod tests {
             cleared_px[3] <= 1e-5,
             "ghost text preview remained on GPU after cancel: {cleared_px:?}"
         );
+    }
+
+    #[test]
+    fn headless_gpu_batched_readback_handles_multiple_tiles_and_missing_coords() {
+        let Some((_gpu_guard, device, queue)) = create_headless_gpu() else {
+            return;
+        };
+        let mut pipe = PaintGpuPipeline::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            512,
+            512,
+            512,
+            512,
+        );
+        let mut grid = TileGrid::new();
+        let dabs = [
+            BrushDabGpu {
+                pos: [50.5, 50.5],
+                radius: 10.0,
+                hardness: 1.0,
+                color: [1.0, 0.1, 0.1, 1.0],
+                flow: 1.0,
+                wetness: 0.6,
+                impasto: 0.2,
+                pickup_mix: 0.0,
+            },
+            BrushDabGpu {
+                pos: [300.5, 300.5],
+                radius: 10.0,
+                hardness: 1.0,
+                color: [0.1, 0.9, 0.2, 1.0],
+                flow: 1.0,
+                wetness: 0.6,
+                impasto: 0.2,
+                pickup_mix: 0.0,
+            },
+        ];
+        let touched = pipe.dispatch_dabs(&device, &queue, &mut grid, &dabs);
+        let mut query = touched;
+        query.push(TileCoord { x: 99, y: 99 }); // absent on GPU, skipped cleanly
+        query.push(TileCoord { x: 0, y: 0 }); // duplicate coord deduplicated
+        pipe.readback_tiles(&device, &queue, &mut grid, &query)
+            .unwrap();
+
+        let t0 = grid.get_tile(TileCoord { x: 0, y: 0 }).unwrap();
+        let t1 = grid.get_tile(TileCoord { x: 1, y: 1 }).unwrap();
+        assert!(t0.get_pixel(50, 50).unwrap()[0] > 0.8);
+        assert!(t1.get_pixel(44, 44).unwrap()[1] > 0.7);
+        assert!(!t0.is_dirty() && !t1.is_dirty());
+        assert!(grid.get_tile(TileCoord { x: 99, y: 99 }).is_none());
     }
 }
