@@ -2662,37 +2662,63 @@ fn draw_layers_card_contents(
     });
 
     // Active Blend Mode + Opacity row matching mockup header above layer rows.
-    if let Some(layer) = doc.find_layer_mut(doc.active_layer) {
-        let before = layer.blend_mode;
+    if let Some(layer) = doc.find_layer(doc.active_layer) {
+        let mut selected_blend = layer.blend_mode;
         egui::ComboBox::from_id_salt("sloppaint_layer_blend")
             .width(ui.available_width())
-            .selected_text(format!("{:?}", layer.blend_mode))
+            .selected_text(format!("{:?}", selected_blend))
             .show_ui(ui, |ui| {
                 for mode in all_blend_modes() {
-                    ui.selectable_value(&mut layer.blend_mode, mode, format!("{mode:?}"));
+                    ui.selectable_value(&mut selected_blend, mode, format!("{mode:?}"));
                 }
             });
-        if layer.blend_mode != before {
-            actions.recomposite_all = true;
+        if selected_blend != layer.blend_mode {
+            actions.layer_commands.push(LayerCommand::SetBlendMode {
+                id: layer.id,
+                mode: selected_blend,
+            });
         }
 
         let mut op = layer.opacity;
-        if ui
-            .add(
-                egui::Slider::new(&mut op, 0.0..=1.0)
-                    .text("Opacity")
-                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-            )
-            .changed()
+        let op_resp = ui.add(
+            egui::Slider::new(&mut op, 0.0..=1.0)
+                .text("Opacity")
+                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+        );
+        if op_resp.drag_started() {
+            state.view.layer_opacity_drag = Some((layer.id, layer.opacity));
+        }
+        if op_resp.changed() {
+            let before = state
+                .view
+                .layer_opacity_drag
+                .filter(|(id, _)| *id == layer.id)
+                .map_or(layer.opacity, |(_, b)| b);
+            let commit = !op_resp.dragged();
+            if commit {
+                state.view.layer_opacity_drag = None;
+            }
+            actions.layer_commands.push(LayerCommand::SetOpacity {
+                id: layer.id,
+                before,
+                opacity: op,
+                commit,
+            });
+        } else if op_resp.drag_stopped()
+            && let Some((drag_id, before)) = state.view.layer_opacity_drag.take()
+            && drag_id == layer.id
         {
-            layer.opacity = op;
-            actions.recomposite_all = true;
+            actions.layer_commands.push(LayerCommand::SetOpacity {
+                id: layer.id,
+                before,
+                opacity: layer.opacity,
+                commit: true,
+            });
         }
     }
 
     ui.add_space(2.0);
     let mut active = doc.active_layer;
-    let mut changed = false;
     let ctx = ui.ctx().clone();
     let doc_size = state.readback().document_size();
     let ptr_pos = ctx.input(|i| i.pointer.interact_pos());
@@ -2706,6 +2732,7 @@ fn draw_layers_card_contents(
         drag_source: state.view.layer_drag_source,
         pending_drop: None,
         open_context: None,
+        toggle_visible: None,
         compact_ui,
         ptr_pos,
         sec_clicked,
@@ -2721,16 +2748,20 @@ fn draw_layers_card_contents(
                 &ctx,
                 doc_size,
                 ui,
-                &mut doc.layers,
+                &doc.layers,
                 0,
                 &mut active,
                 export_excluded,
                 false,
-                &mut changed,
                 &mut drag_ui,
             );
         });
     doc.active_layer = active;
+    if let Some(vis_id) = drag_ui.toggle_visible {
+        actions
+            .layer_commands
+            .push(LayerCommand::ToggleVisible { id: vis_id });
+    }
     state.view.layer_drag_source = drag_ui.drag_source;
     if let Some((ctx_id, ctx_pos)) = drag_ui.open_context {
         let frame_nr = ctx.cumulative_frame_nr();
@@ -2773,24 +2804,31 @@ fn draw_layers_card_contents(
                 });
         } else {
             if let Some(zone) = drag_ui.pending_drop {
-                let applied = match zone {
+                match zone {
                     LayerDropZone::Above(target_id) => {
-                        doc.move_layer_relative(src_id, target_id, true)
+                        actions.layer_commands.push(LayerCommand::MoveRelative {
+                            source: src_id,
+                            target: target_id,
+                            above: true,
+                        });
                     }
                     LayerDropZone::Below(target_id) => {
-                        doc.move_layer_relative(src_id, target_id, false)
+                        actions.layer_commands.push(LayerCommand::MoveRelative {
+                            source: src_id,
+                            target: target_id,
+                            above: false,
+                        });
                     }
-                    LayerDropZone::GroupOnto(target_id) => doc.group_layers(src_id, target_id),
-                };
-                if applied {
-                    changed = true;
+                    LayerDropZone::GroupOnto(target_id) => {
+                        actions.layer_commands.push(LayerCommand::GroupOnto {
+                            source: src_id,
+                            target: target_id,
+                        });
+                    }
                 }
             }
             state.view.layer_drag_source = None;
         }
-    }
-    if changed {
-        actions.recomposite_all = true;
     }
 
     ui.separator();
@@ -2800,52 +2838,48 @@ fn draw_layers_card_contents(
             .on_hover_text("Add raster layer")
             .clicked()
         {
-            let n = doc.layers.len() + 1;
-            doc.add_raster_layer(format!("Layer {n}"));
-            actions.recomposite_all = true;
+            actions.layer_commands.push(LayerCommand::AddRasterLayer);
         }
         if ui
             .small_button("+Grp")
             .on_hover_text("Add layer group")
             .clicked()
         {
-            let n = doc.layers.len() + 1;
-            let child_id = doc.alloc_id();
-            let child = Layer::new_raster(child_id, format!("Group Layer {n}"));
-            doc.add_group(format!("Group {n}"), vec![child]);
-            doc.active_layer = child_id;
-            actions.recomposite_all = true;
+            actions.layer_commands.push(LayerCommand::AddGroup);
         }
         if ui
             .small_button("+Adj")
             .on_hover_text("Add Brightness/Contrast layer")
             .clicked()
         {
-            doc.add_adjustment_layer(
-                "B/C Adj",
-                ValueCorrection::BrightnessContrast {
-                    brightness: 0.0,
-                    contrast: 0.15,
-                },
-            );
-            actions.recomposite_all = true;
+            actions
+                .layer_commands
+                .push(LayerCommand::AddAdjustmentLayer {
+                    name: "B/C Adj".to_string(),
+                    correction: ValueCorrection::BrightnessContrast {
+                        brightness: 0.0,
+                        contrast: 0.15,
+                    },
+                });
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .small_button("v")
                 .on_hover_text("Move layer down")
                 .clicked()
-                && doc.move_layer_down(doc.active_layer)
             {
-                actions.recomposite_all = true;
+                actions.layer_commands.push(LayerCommand::MoveDown {
+                    id: doc.active_layer,
+                });
             }
             if ui
                 .small_button("^")
                 .on_hover_text("Move layer up")
                 .clicked()
-                && doc.move_layer_up(doc.active_layer)
             {
-                actions.recomposite_all = true;
+                actions.layer_commands.push(LayerCommand::MoveUp {
+                    id: doc.active_layer,
+                });
             }
         });
     });
@@ -2862,6 +2896,7 @@ struct LayerDragUiState {
     drag_source: Option<LayerId>,
     pending_drop: Option<LayerDropZone>,
     open_context: Option<(LayerId, [f32; 2])>,
+    toggle_visible: Option<LayerId>,
     compact_ui: bool,
     ptr_pos: Option<egui::Pos2>,
     sec_clicked: bool,
@@ -2905,15 +2940,14 @@ fn draw_layer_rows(
     ctx: &egui::Context,
     doc_size: [u32; 2],
     ui: &mut egui::Ui,
-    layers: &mut [Layer],
+    layers: &[Layer],
     indent: usize,
     active: &mut LayerId,
     export_excluded: &mut HashSet<LayerId>,
     parent_export_excluded: bool,
-    changed: &mut bool,
     drag_ui: &mut LayerDragUiState,
 ) {
-    for layer in layers.iter_mut().rev() {
+    for layer in layers.iter().rev() {
         let is_selected = layer.id == *active;
         let is_dragging_self = drag_ui.drag_source == Some(layer.id);
         let self_excluded = export_excluded.contains(&layer.id);
@@ -2986,8 +3020,7 @@ fn draw_layer_rows(
                             .on_hover_text("Toggle layer visibility")
                             .clicked()
                         {
-                            layer.visible = !layer.visible;
-                            *changed = true;
+                            drag_ui.toggle_visible = Some(layer.id);
                         }
                         let exp_included = !effectively_excluded;
                         let exp_resp = ui
@@ -3111,7 +3144,7 @@ fn draw_layer_rows(
             }
         }
 
-        if let LayerKind::Group { children } = &mut layer.kind {
+        if let LayerKind::Group { children } = &layer.kind {
             draw_layer_rows(
                 ctx,
                 doc_size,
@@ -3121,7 +3154,6 @@ fn draw_layer_rows(
                 active,
                 export_excluded,
                 effectively_excluded,
-                changed,
                 drag_ui,
             );
         }
@@ -3208,10 +3240,11 @@ fn draw_layer_context_menu(
                     }
                 }
                 if let Some(clean) = commit_name {
-                    if !clean.is_empty()
-                        && let Some(l) = doc.find_layer_mut(target_id)
-                    {
-                        l.name = clean;
+                    if !clean.is_empty() {
+                        actions.layer_commands.push(LayerCommand::Rename {
+                            id: target_id,
+                            new_name: clean,
+                        });
                     }
                     state.view.layer_rename_target = None;
                     close_menu = true;
@@ -3234,10 +3267,9 @@ fn draw_layer_context_menu(
                     .add_sized([ui.available_width(), 24.0], egui::Button::new(clip_label))
                     .clicked()
                 {
-                    if let Some(l) = doc.find_layer_mut(target_id) {
-                        l.clipping_mask = !l.clipping_mask;
-                    }
-                    actions.recomposite_all = true;
+                    actions
+                        .layer_commands
+                        .push(LayerCommand::ToggleClipping { id: target_id });
                     close_menu = true;
                 }
                 let lock_label = if is_locked {
@@ -3249,9 +3281,9 @@ fn draw_layer_context_menu(
                     .add_sized([ui.available_width(), 24.0], egui::Button::new(lock_label))
                     .clicked()
                 {
-                    if let Some(l) = doc.find_layer_mut(target_id) {
-                        l.alpha_lock = !l.alpha_lock;
-                    }
+                    actions
+                        .layer_commands
+                        .push(LayerCommand::ToggleAlphaLock { id: target_id });
                     close_menu = true;
                 }
                 if ui
@@ -3272,10 +3304,9 @@ fn draw_layer_context_menu(
                     )
                     .clicked()
                 {
-                    match doc.remove_layer(target_id) {
-                        Ok(_) => actions.recomposite_all = true,
-                        Err(e) => actions.push_toast(format!("Cannot delete: {e}")),
-                    }
+                    actions
+                        .layer_commands
+                        .push(LayerCommand::DeleteLayer { id: target_id });
                     close_menu = true;
                 }
             }
@@ -5606,24 +5637,28 @@ fn draw_adjustments_window(
         },
         Some(&mut open),
         |ui| {
-            if let Some(layer) = doc.find_layer_mut(doc.active_layer)
-                && let LayerKind::Adjustment(corr) = &mut layer.kind
+            if let Some(layer) = doc.find_layer(doc.active_layer)
+                && let LayerKind::Adjustment(orig_corr) = &layer.kind
             {
+                let mut draft_corr = orig_corr.clone();
+                let mut started = false;
+                let mut changed = false;
+                let mut dragged = false;
+                let mut stopped = false;
+
                 ui.label(egui::RichText::new("Live Adjustment Layer").strong());
-                match corr {
+                match &mut draft_corr {
                     ValueCorrection::BrightnessContrast {
                         brightness,
                         contrast,
                     } => {
-                        if ui
-                            .add(egui::Slider::new(brightness, -0.5..=0.5).text("Brightness"))
-                            .changed()
-                            || ui
-                                .add(egui::Slider::new(contrast, -0.8..=0.8).text("Contrast"))
-                                .changed()
-                        {
-                            actions.recomposite_all = true;
-                        }
+                        let r1 =
+                            ui.add(egui::Slider::new(brightness, -0.5..=0.5).text("Brightness"));
+                        let r2 = ui.add(egui::Slider::new(contrast, -0.8..=0.8).text("Contrast"));
+                        started = r1.drag_started() || r2.drag_started();
+                        changed = r1.changed() || r2.changed();
+                        dragged = r1.dragged() || r2.dragged();
+                        stopped = r1.drag_stopped() || r2.drag_stopped();
                     }
                     ValueCorrection::Levels {
                         in_black,
@@ -5631,20 +5666,47 @@ fn draw_adjustments_window(
                         in_white,
                         ..
                     } => {
-                        if ui
-                            .add(egui::Slider::new(in_black, 0.0..=0.8).text("Black"))
-                            .changed()
-                            || ui
-                                .add(egui::Slider::new(gamma, 0.2..=3.0).text("Gamma"))
-                                .changed()
-                            || ui
-                                .add(egui::Slider::new(in_white, 0.2..=1.0).text("White"))
-                                .changed()
-                        {
-                            actions.recomposite_all = true;
-                        }
+                        let r1 = ui.add(egui::Slider::new(in_black, 0.0..=0.8).text("Black"));
+                        let r2 = ui.add(egui::Slider::new(gamma, 0.2..=3.0).text("Gamma"));
+                        let r3 = ui.add(egui::Slider::new(in_white, 0.2..=1.0).text("White"));
+                        started = r1.drag_started() || r2.drag_started() || r3.drag_started();
+                        changed = r1.changed() || r2.changed() || r3.changed();
+                        dragged = r1.dragged() || r2.dragged() || r3.dragged();
+                        stopped = r1.drag_stopped() || r2.drag_stopped() || r3.drag_stopped();
                     }
                     _ => {}
+                }
+
+                if started {
+                    state.view.layer_adj_drag = Some((layer.id, orig_corr.clone()));
+                }
+                if changed {
+                    let before = state
+                        .view
+                        .layer_adj_drag
+                        .as_ref()
+                        .filter(|(id, _)| *id == layer.id)
+                        .map_or_else(|| orig_corr.clone(), |(_, c)| c.clone());
+                    let commit = !dragged;
+                    if commit {
+                        state.view.layer_adj_drag = None;
+                    }
+                    actions.layer_commands.push(LayerCommand::SetAdjustment {
+                        id: layer.id,
+                        before,
+                        correction: draft_corr,
+                        commit,
+                    });
+                } else if stopped
+                    && let Some((drag_id, before)) = state.view.layer_adj_drag.take()
+                    && drag_id == layer.id
+                {
+                    actions.layer_commands.push(LayerCommand::SetAdjustment {
+                        id: layer.id,
+                        before,
+                        correction: orig_corr.clone(),
+                        commit: true,
+                    });
                 }
                 ui.separator();
             }

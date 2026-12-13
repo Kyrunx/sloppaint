@@ -43,7 +43,66 @@ pub struct Layer {
     pub kind: LayerKind,
 }
 
+/// Metadata snapshot of a [`Layer`] (all editable flags + optional adjustment filter).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayerMetaSnapshot {
+    pub name: String,
+    pub visible: bool,
+    pub opacity: f32,
+    pub blend_mode: BlendMode,
+    pub alpha_lock: bool,
+    pub clipping_mask: bool,
+    pub adjustment: Option<ValueCorrection>,
+}
+
+/// Structural shape of a [`LayerOutlineNode`] without duplicating raster tile grids.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LayerOutlineKind {
+    Leaf,
+    Group {
+        meta: LayerMetaSnapshot,
+        children: Vec<LayerOutlineNode>,
+    },
+}
+
+/// Lightweight tree descriptor preserving layer hierarchy and group metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayerOutlineNode {
+    pub id: LayerId,
+    pub kind: LayerOutlineKind,
+}
+
 impl Layer {
+    /// Captures all editable metadata and optional adjustment curve for undo/redo.
+    #[must_use]
+    pub fn meta_snapshot(&self) -> LayerMetaSnapshot {
+        LayerMetaSnapshot {
+            name: self.name.clone(),
+            visible: self.visible,
+            opacity: self.opacity,
+            blend_mode: self.blend_mode,
+            alpha_lock: self.alpha_lock,
+            clipping_mask: self.clipping_mask,
+            adjustment: match &self.kind {
+                LayerKind::Adjustment(corr) => Some(corr.clone()),
+                LayerKind::Raster(_) | LayerKind::Group { .. } => None,
+            },
+        }
+    }
+
+    /// Restores editable metadata and optional adjustment curve onto `self`.
+    pub fn apply_meta_snapshot(&mut self, meta: &LayerMetaSnapshot) {
+        self.name.clone_from(&meta.name);
+        self.visible = meta.visible;
+        self.opacity = meta.opacity;
+        self.blend_mode = meta.blend_mode;
+        self.alpha_lock = meta.alpha_lock;
+        self.clipping_mask = meta.clipping_mask;
+        if let (LayerKind::Adjustment(corr), Some(src)) = (&mut self.kind, &meta.adjustment) {
+            *corr = src.clone();
+        }
+    }
+
     /// Creates a visible raster layer with [`BlendMode::Normal`] and full opacity.
     #[must_use]
     pub fn new_raster(id: LayerId, name: impl Into<String>) -> Self {
@@ -293,6 +352,64 @@ impl Document {
             return true;
         }
         false
+    }
+
+    /// Returns `(parent_group_id, index_in_slice)` for `id`, if present.
+    #[must_use]
+    pub fn layer_parent_and_index(&self, id: LayerId) -> Option<(Option<LayerId>, usize)> {
+        find_parent_and_index(&self.layers, None, id)
+    }
+
+    /// Re-inserts `layer` at `parent` (`None` = root) and `index` (clamped), updating `next_id`.
+    pub fn insert_layer_at(&mut self, parent: Option<LayerId>, index: usize, layer: Layer) -> bool {
+        let max_id = max_layer_id_in_subtree(&layer);
+        self.set_next_layer_id(max_id.saturating_add(1));
+        match parent {
+            None => {
+                let idx = index.min(self.layers.len());
+                self.layers.insert(idx, layer);
+                true
+            }
+            Some(pid) => {
+                let Some(parent_layer) = self.find_layer_mut(pid) else {
+                    return false;
+                };
+                if let LayerKind::Group { children } = &mut parent_layer.kind {
+                    let idx = index.min(children.len());
+                    children.insert(idx, layer);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// Captures the current layer hierarchy without cloning raster tile grids.
+    #[must_use]
+    pub fn outline(&self) -> Vec<LayerOutlineNode> {
+        outline_slice(&self.layers)
+    }
+
+    /// Restores the layer hierarchy to match `outline`, preserving all existing leaf layers by ID.
+    pub fn apply_outline(&mut self, outline: &[LayerOutlineNode]) -> bool {
+        let mut expected = std::collections::HashSet::new();
+        collect_outline_leaf_ids(outline, &mut expected);
+        let mut actual = std::collections::HashSet::new();
+        collect_tree_leaf_ids(&self.layers, &mut actual);
+        if expected != actual {
+            return false;
+        }
+        let prev = std::mem::take(&mut self.layers);
+        let mut leaves = std::collections::HashMap::new();
+        drain_tree_leaves(prev, &mut leaves);
+        self.layers = rebuild_from_outline(outline, &mut leaves);
+        if self.find_layer(self.active_layer).is_none()
+            && let Some(first) = self.layers.first()
+        {
+            self.active_layer = first.id;
+        }
+        true
     }
 
     /// Returns a mutable reference to the active layer's [`TileGrid`] if it is a raster layer.
@@ -565,6 +682,127 @@ fn group_with_target_rec(
     false
 }
 
+/// Marks every raster tile inside `layer` (including nested children) dirty for GPU upload.
+pub fn mark_layer_subtree_dirty(layer: &mut Layer) {
+    match &mut layer.kind {
+        LayerKind::Raster(grid) => grid.mark_all_dirty(),
+        LayerKind::Group { children } => {
+            for child in children {
+                mark_layer_subtree_dirty(child);
+            }
+        }
+        LayerKind::Adjustment(_) => {}
+    }
+}
+
+fn max_layer_id_in_subtree(layer: &Layer) -> u64 {
+    let mut m = layer.id.0;
+    if let LayerKind::Group { children } = &layer.kind {
+        for c in children {
+            m = m.max(max_layer_id_in_subtree(c));
+        }
+    }
+    m
+}
+
+fn find_parent_and_index(
+    layers: &[Layer],
+    parent: Option<LayerId>,
+    target: LayerId,
+) -> Option<(Option<LayerId>, usize)> {
+    for (idx, layer) in layers.iter().enumerate() {
+        if layer.id == target {
+            return Some((parent, idx));
+        }
+        if let LayerKind::Group { children } = &layer.kind
+            && let Some(found) = find_parent_and_index(children, Some(layer.id), target)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn outline_slice(layers: &[Layer]) -> Vec<LayerOutlineNode> {
+    layers
+        .iter()
+        .map(|l| match &l.kind {
+            LayerKind::Group { children } => LayerOutlineNode {
+                id: l.id,
+                kind: LayerOutlineKind::Group {
+                    meta: l.meta_snapshot(),
+                    children: outline_slice(children),
+                },
+            },
+            LayerKind::Raster(_) | LayerKind::Adjustment(_) => LayerOutlineNode {
+                id: l.id,
+                kind: LayerOutlineKind::Leaf,
+            },
+        })
+        .collect()
+}
+
+fn collect_outline_leaf_ids(
+    nodes: &[LayerOutlineNode],
+    ids: &mut std::collections::HashSet<LayerId>,
+) {
+    for node in nodes {
+        match &node.kind {
+            LayerOutlineKind::Leaf => {
+                ids.insert(node.id);
+            }
+            LayerOutlineKind::Group { children, .. } => {
+                collect_outline_leaf_ids(children, ids);
+            }
+        }
+    }
+}
+
+fn collect_tree_leaf_ids(layers: &[Layer], ids: &mut std::collections::HashSet<LayerId>) {
+    for layer in layers {
+        match &layer.kind {
+            LayerKind::Raster(_) | LayerKind::Adjustment(_) => {
+                ids.insert(layer.id);
+            }
+            LayerKind::Group { children } => collect_tree_leaf_ids(children, ids),
+        }
+    }
+}
+
+fn drain_tree_leaves(layers: Vec<Layer>, leaves: &mut std::collections::HashMap<LayerId, Layer>) {
+    for layer in layers {
+        match layer.kind {
+            LayerKind::Group { children } => drain_tree_leaves(children, leaves),
+            LayerKind::Raster(_) | LayerKind::Adjustment(_) => {
+                leaves.insert(layer.id, layer);
+            }
+        }
+    }
+}
+
+fn rebuild_from_outline(
+    nodes: &[LayerOutlineNode],
+    leaves: &mut std::collections::HashMap<LayerId, Layer>,
+) -> Vec<Layer> {
+    let mut out = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        match &node.kind {
+            LayerOutlineKind::Leaf => {
+                if let Some(leaf) = leaves.remove(&node.id) {
+                    out.push(leaf);
+                }
+            }
+            LayerOutlineKind::Group { meta, children } => {
+                let mut grp =
+                    Layer::new_group(node.id, &meta.name, rebuild_from_outline(children, leaves));
+                grp.apply_meta_snapshot(meta);
+                out.push(grp);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -687,5 +925,42 @@ mod tests {
             doc.remove_layer(grp_id),
             Err(LayerError::CannotRemoveLastLayer)
         ));
+    }
+
+    #[test]
+    fn layer_outline_and_meta_snapshot_round_trip_without_cloning_tiles() {
+        let mut doc = Document::new(4, 4).unwrap();
+        let l1 = doc.active_layer;
+        if let Some(LayerKind::Raster(grid)) = doc.find_layer_mut(l1).map(|l| &mut l.kind) {
+            grid.set_pixel(1, 1, [0.9, 0.2, 0.1, 1.0]);
+        }
+        let l2 = doc.add_raster_layer("Top");
+        let before_outline = doc.outline();
+        let before_l1 = doc.find_layer(l1).unwrap().meta_snapshot();
+
+        assert!(doc.group_layers(l2, l1));
+        assert_eq!(doc.layers.len(), 1);
+        assert!(doc.apply_outline(&before_outline));
+        assert_eq!(doc.layers.len(), 2);
+        assert_eq!(doc.layers[0].id, l1);
+        assert_eq!(doc.layers[1].id, l2);
+        if let LayerKind::Raster(grid) = &doc.layers[0].kind {
+            assert_eq!(
+                grid.get_tile(paint_core::TileCoord { x: 0, y: 0 })
+                    .unwrap()
+                    .get_pixel(1, 1)
+                    .unwrap(),
+                [0.9, 0.2, 0.1, 1.0]
+            );
+        }
+
+        // Removing and re-inserting at recorded parent/index restores exact layer.
+        let loc = doc.layer_parent_and_index(l2).unwrap();
+        let removed = doc.remove_layer(l2).unwrap();
+        assert!(doc.insert_layer_at(loc.0, loc.1, removed));
+        assert_eq!(doc.layers.len(), 2);
+        doc.find_layer_mut(l1)
+            .unwrap()
+            .apply_meta_snapshot(&before_l1);
     }
 }

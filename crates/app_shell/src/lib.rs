@@ -8,6 +8,7 @@
 pub mod app_icon;
 pub(crate) mod editor_state;
 pub(crate) mod gpu_shell;
+pub(crate) mod history;
 pub mod mobile_stubs;
 pub mod native_dialog;
 pub mod paint_gpu;

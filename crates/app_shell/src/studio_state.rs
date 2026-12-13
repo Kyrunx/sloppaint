@@ -8,7 +8,7 @@
 
 use anim_timeline::SpriteSheetConfig;
 use brush_io::{BrushDynamics, BrushSourceFormat, ImportedBrush, TipBitmap};
-use layer_psd::{LayerId, ValueCorrection};
+use layer_psd::{BlendMode, LayerId, ValueCorrection};
 use paint_core::wet_paint::BrushPresetParams;
 use paint_pigment::{BetweenColorPicker, ColorMixer, DefaultColorMixer, LinearRgba};
 use rulers_3d::{Camera3D, GuideKind, PerspectiveRuler};
@@ -291,6 +291,8 @@ pub struct ViewChrome {
     pub layer_context_menu: Option<(LayerId, [f32; 2], u64)>,
     pub layer_rename_target: Option<(LayerId, String)>,
     pub layer_drag_source: Option<LayerId>,
+    pub layer_opacity_drag: Option<(LayerId, f32)>,
+    pub layer_adj_drag: Option<(LayerId, ValueCorrection)>,
     pub launcher_tab: LauncherTab,
     pub show_3d_scene_panel: bool,
     /// UI-owned text box draft on Home Launcher for importing a brush by path.
@@ -324,6 +326,8 @@ impl Default for ViewChrome {
             layer_context_menu: None,
             layer_rename_target: None,
             layer_drag_source: None,
+            layer_opacity_drag: None,
+            layer_adj_drag: None,
             launcher_tab: LauncherTab::Canvas2D,
             show_3d_scene_panel: false,
             brush_import_draft: String::new(),
@@ -1573,11 +1577,71 @@ impl Default for StudioState {
     }
 }
 
+/// Undoable structural layer or metadata operation queued by the UI for [`crate::editor_state::EditorState`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum LayerCommand {
+    Rename {
+        id: LayerId,
+        new_name: String,
+    },
+    ToggleClipping {
+        id: LayerId,
+    },
+    ToggleAlphaLock {
+        id: LayerId,
+    },
+    ToggleVisible {
+        id: LayerId,
+    },
+    SetBlendMode {
+        id: LayerId,
+        mode: BlendMode,
+    },
+    SetOpacity {
+        id: LayerId,
+        before: f32,
+        opacity: f32,
+        commit: bool,
+    },
+    SetAdjustment {
+        id: LayerId,
+        before: ValueCorrection,
+        correction: ValueCorrection,
+        commit: bool,
+    },
+    AddRasterLayer,
+    AddGroup,
+    AddAdjustmentLayer {
+        name: String,
+        correction: ValueCorrection,
+    },
+    DeleteLayer {
+        id: LayerId,
+    },
+    MoveRelative {
+        source: LayerId,
+        target: LayerId,
+        above: bool,
+    },
+    GroupOnto {
+        source: LayerId,
+        target: LayerId,
+    },
+    MoveUp {
+        id: LayerId,
+    },
+    MoveDown {
+        id: LayerId,
+    },
+}
+
 /// Actions triggered by UI buttons during the current frame.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct UiActions {
     /// Queued tool switch intent; `EditorState::set_active_tool` owns commit/session transitions.
     pub set_tool: Option<ToolKind>,
+    /// Queued structural or metadata layer edits; executed + recorded into undo history.
+    pub layer_commands: Vec<LayerCommand>,
     /// UI-initiated toast update (`Some(Some(msg))` to show, `Some(None)` to dismiss).
     pub status_toast: Option<Option<String>>,
     pub remove_recent_slop: Option<usize>,

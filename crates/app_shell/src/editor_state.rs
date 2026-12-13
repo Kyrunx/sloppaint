@@ -30,17 +30,19 @@ use rulers_3d::{
     render_turntable_frames,
 };
 use tools_engine::{
-    CanvasClipboard, FloatingTransform, GridResolver, HistoryBuilder, HistoryEntry, HistoryStack,
-    SelectShape, SelectionMask, TextRasterizer, ToolKind, ToolSession, TransformParams,
-    copy_selected_pixels, cut_selected_pixels,
+    CanvasClipboard, FloatingTransform, HistoryBuilder, HistoryEntry, SelectShape, SelectionMask,
+    TextRasterizer, ToolKind, ToolSession, TransformParams, copy_selected_pixels,
+    cut_selected_pixels,
 };
 
+use crate::history::{LayerHistoryOp, StudioHistory};
 use crate::native_dialog::{DialogKind, PendingDialog};
 use crate::paint_gpu::{
     Camera2D, CanvasBgParams, DabRenderOptions, PaintGpuPipeline, ReadbackError,
 };
 use crate::profiling::FrameProfiler;
 use crate::ref_3d_gpu::Ref3dGpuPipeline;
+use crate::studio_state::LayerCommand;
 use crate::text_session::ActiveTextSession;
 use crate::ui::{
     CanvasOverlay, ColorPalette, MAX_PALETTE_COLORS, ReferenceImageData, StudioMode, StudioState,
@@ -599,8 +601,8 @@ pub(crate) struct EditorState {
     pub mesh_3d: Mesh3D,
     snap_lock: SnapStrokeLock,
     pub selection: SelectionMask,
-    pub history: HistoryStack,
-    pub frame_histories: BTreeMap<u32, HistoryStack>,
+    pub history: StudioHistory,
+    pub frame_histories: BTreeMap<u32, StudioHistory>,
     last_workspace_digest: String,
     pub timeline: Timeline,
     pub frame_docs: BTreeMap<u32, Document>,
@@ -649,7 +651,7 @@ impl EditorState {
             mesh_3d: builtin_mannequin(),
             snap_lock: SnapStrokeLock::default(),
             selection: SelectionMask::empty(),
-            history: HistoryStack::default(),
+            history: StudioHistory::default(),
             frame_histories: BTreeMap::new(),
             last_workspace_digest: String::new(),
             timeline,
@@ -1612,7 +1614,7 @@ impl EditorState {
         {
             let commit = session.end(grid);
             if let Some(entry) = commit.history_entry {
-                let touched = HistoryStack::apply_entry(grid, &entry, true);
+                let touched = tools_engine::HistoryStack::apply_entry(grid, &entry, true);
                 let mut target = recomposite_target!(self, ctx);
                 recomposite_touched_on_target(&mut target, &touched);
             }
@@ -1768,20 +1770,37 @@ impl EditorState {
             return;
         };
 
+        let prev_active = self.doc.active_layer;
+        let mut created_new_layer = false;
         let target_layer_id = if in_place {
             let id = self.doc.active_layer;
             if !matches!(
                 self.doc.find_layer(id).map(|l| &l.kind),
                 Some(LayerKind::Raster(_))
             ) {
+                created_new_layer = true;
                 self.doc.add_raster_layer("Pasted Layer")
             } else {
                 id
             }
         } else {
+            created_new_layer = true;
             self.doc.add_raster_layer("Pasted Layer")
         };
         self.doc.active_layer = target_layer_id;
+        if created_new_layer
+            && let Some((parent_id, index)) = self.doc.layer_parent_and_index(target_layer_id)
+            && let Some(layer) = self.doc.find_layer(target_layer_id).cloned()
+        {
+            self.history.push_layer(LayerHistoryOp::InsertLayer {
+                parent_id,
+                index,
+                layer,
+                prev_active,
+                next_active: target_layer_id,
+            });
+            self.autosave_dirty = true;
+        }
 
         if let Some(layer) = self.doc.find_layer_mut(target_layer_id)
             && let LayerKind::Raster(grid) = &mut layer.kind
@@ -2149,6 +2168,12 @@ impl EditorState {
         if let Some(next_tool) = actions.set_tool {
             self.set_active_tool(next_tool, ctx);
         }
+        let mut need_recomposite = actions.recomposite_all;
+        for cmd in actions.layer_commands {
+            if self.apply_layer_command(cmd, ctx) {
+                need_recomposite = true;
+            }
+        }
         if let Some(size_px) = actions.text_set_size_px {
             self.studio.readback_mut().set_text_size_px_clamped(size_px);
             self.apply_text_spec_change(|session, grid| session.set_font_size(grid, size_px), ctx);
@@ -2350,8 +2375,6 @@ impl EditorState {
         if actions.cancel_transform {
             self.cancel_transform_session(ctx);
         }
-
-        let mut need_recomposite = actions.recomposite_all;
 
         if actions.clear_canvas {
             let active_id = self.doc.active_layer;
@@ -2725,6 +2748,218 @@ impl EditorState {
         }
     }
 
+    fn apply_layer_command(&mut self, cmd: LayerCommand, ctx: &mut EditorGpuCtx<'_>) -> bool {
+        match cmd {
+            LayerCommand::Rename { id, new_name } => {
+                let clean = new_name.trim().to_string();
+                if clean.is_empty() {
+                    return false;
+                }
+                self.update_layer_meta(id, |layer| layer.name = clean).1
+            }
+            LayerCommand::ToggleClipping { id } => {
+                self.update_layer_meta(id, |layer| {
+                    layer.clipping_mask = !layer.clipping_mask;
+                })
+                .0
+            }
+            LayerCommand::ToggleAlphaLock { id } => {
+                self.update_layer_meta(id, |layer| {
+                    layer.alpha_lock = !layer.alpha_lock;
+                })
+                .1
+            }
+            LayerCommand::ToggleVisible { id } => {
+                self.update_layer_meta(id, |layer| {
+                    layer.visible = !layer.visible;
+                })
+                .0
+            }
+            LayerCommand::SetBlendMode { id, mode } => {
+                self.update_layer_meta(id, |layer| {
+                    layer.blend_mode = mode;
+                })
+                .0
+            }
+            LayerCommand::SetOpacity {
+                id,
+                before,
+                opacity,
+                commit,
+            } => {
+                let clamped = opacity.clamp(0.0, 1.0);
+                let Some(layer) = self.doc.find_layer_mut(id) else {
+                    return false;
+                };
+                layer.opacity = clamped;
+                if commit && (before - clamped).abs() > 1e-6 {
+                    let after = layer.meta_snapshot();
+                    let before_meta = layer_psd::LayerMetaSnapshot {
+                        opacity: before.clamp(0.0, 1.0),
+                        ..after.clone()
+                    };
+                    self.history.push_layer(LayerHistoryOp::SetMeta {
+                        id,
+                        before: before_meta,
+                        after,
+                    });
+                }
+                self.autosave_dirty = true;
+                true
+            }
+            LayerCommand::SetAdjustment {
+                id,
+                before,
+                correction,
+                commit,
+            } => {
+                let Some(layer) = self.doc.find_layer_mut(id) else {
+                    return false;
+                };
+                let LayerKind::Adjustment(cur) = &mut layer.kind else {
+                    return false;
+                };
+                *cur = correction;
+                let adj_changed = commit && before != *cur;
+                if adj_changed {
+                    let after = layer.meta_snapshot();
+                    let before_meta = layer_psd::LayerMetaSnapshot {
+                        adjustment: Some(before),
+                        ..after.clone()
+                    };
+                    self.history.push_layer(LayerHistoryOp::SetMeta {
+                        id,
+                        before: before_meta,
+                        after,
+                    });
+                }
+                self.autosave_dirty = true;
+                true
+            }
+            LayerCommand::AddRasterLayer => {
+                let prev_active = self.doc.active_layer;
+                let n = self.doc.layers.len() + 1;
+                let id = self.doc.add_raster_layer(format!("Layer {n}"));
+                self.record_inserted_layer(id, prev_active, id);
+                true
+            }
+            LayerCommand::AddGroup => {
+                let prev_active = self.doc.active_layer;
+                let n = self.doc.layers.len() + 1;
+                let child_id = self.doc.alloc_id();
+                let child = layer_psd::Layer::new_raster(child_id, format!("Group Layer {n}"));
+                let grp_id = self.doc.add_group(format!("Group {n}"), vec![child]);
+                self.doc.active_layer = child_id;
+                self.record_inserted_layer(grp_id, prev_active, child_id);
+                true
+            }
+            LayerCommand::AddAdjustmentLayer { name, correction } => {
+                let prev_active = self.doc.active_layer;
+                let id = self.doc.add_adjustment_layer(name, correction);
+                self.doc.active_layer = id;
+                self.record_inserted_layer(id, prev_active, id);
+                true
+            }
+            LayerCommand::DeleteLayer { id } => {
+                if self.text_session.is_some()
+                    || self.floating_transform.is_some()
+                    || self.active_brush.is_some()
+                    || self.active_tool_session.is_some()
+                {
+                    self.cancel_or_end_active_input(ctx);
+                }
+                let prev_active = self.doc.active_layer;
+                let Some((parent_id, index)) = self.doc.layer_parent_and_index(id) else {
+                    return false;
+                };
+                match self.doc.remove_layer(id) {
+                    Ok(removed) => {
+                        self.history.push_layer(LayerHistoryOp::RemoveLayer {
+                            parent_id,
+                            index,
+                            layer: removed,
+                            prev_active,
+                        });
+                        self.autosave_dirty = true;
+                        true
+                    }
+                    Err(e) => {
+                        self.set_status(format!("Cannot delete: {e}"));
+                        false
+                    }
+                }
+            }
+            LayerCommand::MoveRelative {
+                source,
+                target,
+                above,
+            } => self.apply_tree_reorder(|doc| doc.move_layer_relative(source, target, above)),
+            LayerCommand::GroupOnto { source, target } => {
+                self.apply_tree_reorder(|doc| doc.group_layers(source, target))
+            }
+            LayerCommand::MoveUp { id } => self.apply_tree_reorder(|doc| doc.move_layer_up(id)),
+            LayerCommand::MoveDown { id } => self.apply_tree_reorder(|doc| doc.move_layer_down(id)),
+        }
+    }
+
+    fn update_layer_meta(
+        &mut self,
+        id: LayerId,
+        mutate: impl FnOnce(&mut layer_psd::Layer),
+    ) -> (bool, bool) {
+        let Some(layer) = self.doc.find_layer_mut(id) else {
+            return (false, false);
+        };
+        let before = layer.meta_snapshot();
+        mutate(layer);
+        let after = layer.meta_snapshot();
+        if before == after {
+            return (false, false);
+        }
+        self.history
+            .push_layer(LayerHistoryOp::SetMeta { id, before, after });
+        self.autosave_dirty = true;
+        (true, true)
+    }
+
+    fn record_inserted_layer(
+        &mut self,
+        inserted_id: LayerId,
+        prev_active: LayerId,
+        next_active: LayerId,
+    ) {
+        if let Some((parent_id, index)) = self.doc.layer_parent_and_index(inserted_id)
+            && let Some(layer) = self.doc.find_layer(inserted_id).cloned()
+        {
+            self.history.push_layer(LayerHistoryOp::InsertLayer {
+                parent_id,
+                index,
+                layer,
+                prev_active,
+                next_active,
+            });
+            self.autosave_dirty = true;
+        }
+    }
+
+    fn apply_tree_reorder(&mut self, mutate: impl FnOnce(&mut Document) -> bool) -> bool {
+        let before = self.doc.outline();
+        let before_active = self.doc.active_layer;
+        if !mutate(&mut self.doc) {
+            return false;
+        }
+        let after = self.doc.outline();
+        let after_active = self.doc.active_layer;
+        self.history.push_layer(LayerHistoryOp::ReorderTree {
+            before,
+            after,
+            before_active,
+            after_active,
+        });
+        self.autosave_dirty = true;
+        true
+    }
+
     /// Returns the next scheduled autosave deadline when autosave is enabled and unsaved edits exist.
     #[must_use]
     pub fn next_autosave_deadline(&self) -> Option<Instant> {
@@ -3058,7 +3293,7 @@ impl EditorState {
         self.active_anim_frame = active_anim_frame;
         self.frame_docs = frame_docs;
         self.frame_histories.clear();
-        self.history = HistoryStack::default();
+        self.history = StudioHistory::default();
         self.project_fonts = project_fonts;
         self.clear_transient_edit_sessions();
         ctx.paint_gpu.clear_gpu_tiles();
@@ -4518,18 +4753,6 @@ struct RecompositeTarget<'a> {
     tex_3d_paint_dirty: &'a mut bool,
 }
 
-struct DocumentGridResolver<'a>(&'a mut Document);
-
-impl GridResolver for DocumentGridResolver<'_> {
-    fn grid_mut(&mut self, layer_id: u64) -> Option<&mut TileGrid> {
-        let layer = self.0.find_layer_mut(LayerId(layer_id))?;
-        match &mut layer.kind {
-            LayerKind::Raster(grid) => Some(grid),
-            _ => None,
-        }
-    }
-}
-
 /// Single edit-transaction orchestrator owning pre-edit snapshots (`HistoryBuilder`),
 /// touched-tile tracking, and unified commit/cancel/recomposite side effects.
 struct EditTransaction {
@@ -4559,8 +4782,10 @@ impl EditTransaction {
 
     fn cancel_on_target(self, target: &mut RecompositeTarget<'_>) {
         let touched = {
-            let mut resolver = DocumentGridResolver(target.doc);
-            let Some(grid) = resolver.grid_mut(self.layer_id.0) else {
+            let Some(layer) = target.doc.find_layer_mut(self.layer_id) else {
+                return;
+            };
+            let LayerKind::Raster(grid) = &mut layer.kind else {
                 return;
             };
             self.builder.rollback(grid)
@@ -4590,7 +4815,7 @@ fn recomposite_touched_on_target(target: &mut RecompositeTarget<'_>, touched: &[
 
 fn commit_entry_on_target(
     target: &mut RecompositeTarget<'_>,
-    history: &mut HistoryStack,
+    history: &mut StudioHistory,
     entry: Option<HistoryEntry>,
     touched: &[TileCoord],
 ) -> CommitSideEffects {
@@ -4605,21 +4830,22 @@ fn commit_entry_on_target(
 
 fn apply_history_dispatch_on_target(
     target: &mut RecompositeTarget<'_>,
-    history: &mut HistoryStack,
+    history: &mut StudioHistory,
     undo: bool,
 ) -> bool {
-    let dispatch = {
-        let mut resolver = DocumentGridResolver(target.doc);
-        if undo {
-            history.undo_with(&mut resolver)
-        } else {
-            history.redo_with(&mut resolver)
-        }
+    let outcome = if undo {
+        history.undo_on(target.doc)
+    } else {
+        history.redo_on(target.doc)
     };
-    let Some(dispatch) = dispatch else {
+    let Some(outcome) = outcome else {
         return false;
     };
-    recomposite_touched_on_target(target, &dispatch.touched_tiles);
+    if outcome.recomposite_all {
+        recomposite_tiles_with_state(target, None);
+    } else {
+        recomposite_touched_on_target(target, &outcome.touched_tiles);
+    }
     true
 }
 
@@ -4627,7 +4853,7 @@ fn finish_brush_stroke_after_readback(
     tx: EditTransaction,
     grid: &TileGrid,
     readback: Result<(), ReadbackError>,
-    history: &mut HistoryStack,
+    history: &mut StudioHistory,
 ) -> Result<CommitSideEffects, ReadbackError> {
     readback?;
     let touched = !tx.touched_tiles.is_empty();
@@ -4643,7 +4869,7 @@ fn finish_brush_stroke_after_readback(
 fn commit_brush_stroke_on_target(
     stroke: ActiveBrushStroke,
     target: &mut RecompositeTarget<'_>,
-    history: &mut HistoryStack,
+    history: &mut StudioHistory,
 ) -> Result<CommitSideEffects, ReadbackError> {
     let coords: Vec<TileCoord> = stroke.tx.touched_tiles.iter().copied().collect();
     let Some(layer) = target.doc.find_layer_mut(stroke.tx.layer_id) else {
@@ -4713,7 +4939,7 @@ fn commit_tool_session_and_recomposite(
     layer_id: LayerId,
     session: ToolSession,
     target: &mut RecompositeTarget<'_>,
-    history: &mut HistoryStack,
+    history: &mut StudioHistory,
 ) -> ToolSessionCommitOutcome {
     let Some(layer) = target.doc.find_layer_mut(layer_id) else {
         return ToolSessionCommitOutcome::default();
@@ -4878,9 +5104,9 @@ mod tests {
         assert!(studio_b.view.show_brush_editor);
         assert_eq!(studio_b.palettes.active, 2);
 
-        let mut frame_histories: BTreeMap<u32, HistoryStack> = BTreeMap::new();
-        let mut h0 = HistoryStack::new(16);
-        let h1 = HistoryStack::new(16);
+        let mut frame_histories: BTreeMap<u32, StudioHistory> = BTreeMap::new();
+        let mut h0 = StudioHistory::new(16);
+        let h1 = StudioHistory::new(16);
         assert_eq!(h0.undo_len(), 0);
         let mut snap_grid = TileGrid::new();
         let coord = TileCoord { x: 0, y: 0 };
@@ -4892,8 +5118,14 @@ mod tests {
 
         frame_histories.insert(0, h0);
         frame_histories.insert(1, h1);
-        assert_eq!(frame_histories.get(&0).map(HistoryStack::undo_len), Some(1));
-        assert_eq!(frame_histories.get(&1).map(HistoryStack::undo_len), Some(0));
+        assert_eq!(
+            frame_histories.get(&0).map(StudioHistory::undo_len),
+            Some(1)
+        );
+        assert_eq!(
+            frame_histories.get(&1).map(StudioHistory::undo_len),
+            Some(0)
+        );
     }
 
     #[test]
@@ -4970,7 +5202,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
 
         // 1. Multi-frame animation + high-volume stroke soak + bounded history check
-        let mut history = HistoryStack::with_limits(64, 64 * 1024 * 1024);
+        let mut history = StudioHistory::with_limits(64, 64 * 1024 * 1024);
         let timeline = Timeline::new(8, 24.0).unwrap();
         let mut docs: BTreeMap<u32, Document> = BTreeMap::new();
         for f in 0..8u32 {
@@ -5104,7 +5336,7 @@ mod tests {
                 })
                 .unwrap();
         }
-        let mut history = HistoryStack::default();
+        let mut history = StudioHistory::default();
         let mut profiler = FrameProfiler::default();
         let mut tex_3d_paint_dirty = false;
 
@@ -5186,7 +5418,7 @@ mod tests {
         tx.record_touched(&[coord]);
         grid.set_pixel(10, 10, [1.0, 0.2, 0.2, 1.0]);
 
-        let mut history = HistoryStack::default();
+        let mut history = StudioHistory::default();
         let err = finish_brush_stroke_after_readback(
             tx,
             &grid,
@@ -5218,7 +5450,7 @@ mod tests {
         let active_id = doc.active_layer;
         let timeline = Timeline::new(1, 12.0).unwrap();
         let mut frame_docs = BTreeMap::new();
-        let mut history = HistoryStack::default();
+        let mut history = StudioHistory::default();
         let mut profiler = FrameProfiler::default();
         let mut tex_3d_paint_dirty = false;
 
@@ -5577,5 +5809,190 @@ mod tests {
         assert!(!editor.is_editing());
         assert!(!editor.studio.readback().is_editing());
         assert_eq!(editor.history.undo_len(), 1);
+    }
+
+    #[test]
+    fn editor_state_headless_structural_layer_ops_and_meta_edits_are_undoable() {
+        let Some((_guard, device, queue, mut pipe, mut editor)) = setup_headless_editor_256()
+        else {
+            return;
+        };
+        let mut ctx = EditorGpuCtx::headless(&device, &queue, &mut pipe, [256, 256]);
+        let base_id = editor.doc.active_layer;
+
+        // Add a second raster layer and paint on it.
+        editor.apply_ui_actions(
+            UiActions {
+                layer_commands: vec![LayerCommand::AddRasterLayer],
+                ..Default::default()
+            },
+            &mut ctx,
+        );
+        let l2 = editor.doc.active_layer;
+        assert_ne!(l2, base_id);
+        assert_eq!(editor.doc.layers.len(), 2);
+        assert_eq!(editor.history.undo_len(), 1);
+
+        editor.begin_stroke([12.0, 12.0], 1.0, 10, &mut ctx);
+        editor.move_stroke([16.0, 12.0], 1.0, 20, &mut ctx);
+        editor.end_stroke(&mut ctx);
+        let painted_alpha = read_active_pixel(&mut editor.doc, 12, 12)[3];
+        assert!(painted_alpha > 0.2);
+
+        // Metadata mutations: Rename, Clipping, AlphaLock, Visibility, BlendMode, Opacity drag.
+        editor.apply_ui_actions(
+            UiActions {
+                layer_commands: vec![
+                    LayerCommand::Rename {
+                        id: l2,
+                        new_name: "Ink".to_string(),
+                    },
+                    LayerCommand::ToggleClipping { id: l2 },
+                    LayerCommand::ToggleAlphaLock { id: l2 },
+                    LayerCommand::ToggleVisible { id: l2 },
+                    LayerCommand::SetBlendMode {
+                        id: l2,
+                        mode: layer_psd::BlendMode::Multiply,
+                    },
+                    // Preview opacity drag must NOT push until commit=true.
+                    LayerCommand::SetOpacity {
+                        id: l2,
+                        before: 1.0,
+                        opacity: 0.65,
+                        commit: false,
+                    },
+                    LayerCommand::SetOpacity {
+                        id: l2,
+                        before: 1.0,
+                        opacity: 0.4,
+                        commit: true,
+                    },
+                ],
+                ..Default::default()
+            },
+            &mut ctx,
+        );
+        assert_eq!(editor.history.undo_len(), 8);
+        {
+            let layer = editor.doc.find_layer(l2).unwrap();
+            assert_eq!(layer.name, "Ink");
+            assert!(layer.clipping_mask);
+            assert!(layer.alpha_lock);
+            assert!(!layer.visible);
+            assert_eq!(layer.blend_mode, layer_psd::BlendMode::Multiply);
+            assert!((layer.opacity - 0.4).abs() < 1e-6);
+        }
+
+        // Delete Ink layer -> 9 steps in history.
+        editor.apply_ui_actions(
+            UiActions {
+                layer_commands: vec![LayerCommand::DeleteLayer { id: l2 }],
+                ..Default::default()
+            },
+            &mut ctx,
+        );
+        assert_eq!(editor.doc.layers.len(), 1);
+        assert_eq!(editor.history.undo_len(), 9);
+
+        // Cannot delete last remaining layer; no empty history entry pushed.
+        editor.apply_ui_actions(
+            UiActions {
+                layer_commands: vec![LayerCommand::DeleteLayer { id: base_id }],
+                ..Default::default()
+            },
+            &mut ctx,
+        );
+        assert_eq!(editor.doc.layers.len(), 1);
+        assert_eq!(editor.history.undo_len(), 9);
+
+        // Undo DeleteLayer: Ink returns with exact painted pixel AND metadata!
+        editor.undo(&mut ctx);
+        assert_eq!(editor.doc.layers.len(), 2);
+        let restored = editor.doc.find_layer(l2).unwrap();
+        assert_eq!(restored.name, "Ink");
+        assert!(restored.clipping_mask);
+        assert!((restored.opacity - 0.4).abs() < 1e-6);
+        assert!(read_active_pixel(&mut editor.doc, 12, 12)[3] > 0.2);
+
+        // Undo Opacity, BlendMode, Visibility, AlphaLock, Clipping, Rename, Stroke, AddRasterLayer.
+        for _ in 0..8 {
+            editor.undo(&mut ctx);
+        }
+        assert_eq!(editor.doc.layers.len(), 1);
+        assert_eq!(editor.doc.active_layer, base_id);
+        assert_eq!(editor.history.undo_len(), 0);
+        assert_eq!(editor.history.redo_len(), 9);
+
+        // Redo 8 steps restores Ink cleanly with its painted stroke!
+        for _ in 0..8 {
+            editor.redo(&mut ctx);
+        }
+        let redone = editor.doc.find_layer(l2).unwrap();
+        assert_eq!(redone.name, "Ink");
+        assert!((read_active_pixel(&mut editor.doc, 12, 12)[3] - painted_alpha).abs() < 1e-4);
+        editor.redo(&mut ctx);
+        assert_eq!(editor.doc.layers.len(), 1);
+    }
+
+    #[test]
+    fn editor_state_headless_layer_reorder_grouping_and_interleaved_strokes_undo_chronologically() {
+        let Some((_guard, device, queue, mut pipe, mut editor)) = setup_headless_editor_256()
+        else {
+            return;
+        };
+        let mut ctx = EditorGpuCtx::headless(&device, &queue, &mut pipe, [256, 256]);
+        let l1 = editor.doc.active_layer;
+
+        // Step 1: add raster layer l2.
+        editor.apply_ui_actions(
+            UiActions {
+                layer_commands: vec![LayerCommand::AddRasterLayer],
+                ..Default::default()
+            },
+            &mut ctx,
+        );
+        let l2 = editor.doc.active_layer;
+
+        // Step 2: paint stroke onto l2.
+        editor.begin_stroke([40.0, 40.0], 0.8, 100, &mut ctx);
+        editor.move_stroke([48.0, 40.0], 0.8, 120, &mut ctx);
+        editor.end_stroke(&mut ctx);
+        assert_eq!(editor.history.undo_len(), 2);
+        let px_after_stroke = read_active_pixel(&mut editor.doc, 40, 40);
+        assert!(px_after_stroke[3] > 0.1);
+
+        // Step 3: group l2 onto l1.
+        editor.apply_ui_actions(
+            UiActions {
+                layer_commands: vec![LayerCommand::GroupOnto {
+                    source: l2,
+                    target: l1,
+                }],
+                ..Default::default()
+            },
+            &mut ctx,
+        );
+        assert_eq!(editor.doc.layers.len(), 1);
+        assert!(matches!(editor.doc.layers[0].kind, LayerKind::Group { .. }));
+        assert_eq!(editor.history.undo_len(), 3);
+
+        // Undo Step 3 (GroupOnto) -> unwraps [l1, l2] and keeps stroke pixels on l2!
+        editor.undo(&mut ctx);
+        assert_eq!(editor.doc.layers.len(), 2);
+        assert_eq!(editor.doc.active_layer, l2);
+        let px_after_ungroup = read_active_pixel(&mut editor.doc, 40, 40);
+        assert!((px_after_ungroup[3] - px_after_stroke[3]).abs() < 1e-4);
+
+        // Undo Step 2 (Stroke) -> clears stroke pixels on l2 while keeping l2 present!
+        editor.undo(&mut ctx);
+        assert_eq!(editor.doc.layers.len(), 2);
+        assert!(read_active_pixel(&mut editor.doc, 40, 40)[3] < 1e-4);
+
+        // Redo Stroke + GroupOnto -> re-applies pixels and wraps back into group!
+        editor.redo(&mut ctx);
+        editor.redo(&mut ctx);
+        assert_eq!(editor.doc.layers.len(), 1);
+        editor.doc.active_layer = l2;
+        assert!(read_active_pixel(&mut editor.doc, 40, 40)[3] > 0.1);
     }
 }

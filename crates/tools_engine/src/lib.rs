@@ -10,7 +10,8 @@ pub mod tools;
 pub mod transform;
 
 pub use history::{
-    GridResolver, HistoryBuilder, HistoryDispatch, HistoryEntry, HistoryStack, TilePatch,
+    DEFAULT_HISTORY_MAX_BYTES, GridResolver, HistoryBuilder, HistoryDispatch, HistoryEntry,
+    HistoryStack, TilePatch,
 };
 pub use selection::{SelectShape, SelectionMask, SelectionOp, SelectionOptions};
 pub use session::{ToolCommit, ToolSession};

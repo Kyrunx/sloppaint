@@ -20,6 +20,14 @@ pub struct HistoryEntry {
     pub patches: Vec<TilePatch>,
 }
 
+impl HistoryEntry {
+    /// Estimated heap memory occupied by before/after tile snapshots in this entry.
+    #[must_use]
+    pub fn estimated_bytes(&self) -> usize {
+        entry_bytes(self)
+    }
+}
+
 /// Incrementally snapshots tiles before mutation and finalizes a [`HistoryEntry`].
 #[derive(Debug)]
 pub struct HistoryBuilder {
