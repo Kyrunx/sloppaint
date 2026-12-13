@@ -723,13 +723,17 @@ impl ApplicationHandler for App {
                     }
                     GestureOutput::TwoFingerTapUndo => {
                         self.painting = false;
-                        renderer.undo();
-                        renderer.set_status("2-Finger Tap: Undo".to_string());
+                        if should_allow_touch_history_shortcut(renderer.text_session_active()) {
+                            renderer.undo();
+                            renderer.set_status("2-Finger Tap: Undo".to_string());
+                        }
                     }
                     GestureOutput::ThreeFingerTapRedo => {
                         self.painting = false;
-                        renderer.redo();
-                        renderer.set_status("3-Finger Tap: Redo".to_string());
+                        if should_allow_touch_history_shortcut(renderer.text_session_active()) {
+                            renderer.redo();
+                            renderer.set_status("3-Finger Tap: Redo".to_string());
+                        }
                     }
                 }
                 if let Some(window) = &self.window {
@@ -776,6 +780,10 @@ fn is_pos_over_egui(ctx: &egui::Context, pos_pt: egui::Pos2) -> bool {
 
 fn should_forward_to_egui(active_canvas_drag: bool, is_pointer_release: bool) -> bool {
     !active_canvas_drag || is_pointer_release
+}
+
+fn should_allow_touch_history_shortcut(text_session_active: bool) -> bool {
+    !text_session_active
 }
 
 fn should_swallow_for_ui(
@@ -842,5 +850,11 @@ mod tests {
         assert!(is_never_swallowed_window_event(
             &WindowEvent::HoveredFileCancelled
         ));
+    }
+
+    #[test]
+    fn touch_history_shortcut_blocked_during_text_session() {
+        assert!(should_allow_touch_history_shortcut(false));
+        assert!(!should_allow_touch_history_shortcut(true));
     }
 }
