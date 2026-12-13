@@ -17,7 +17,7 @@ use anim_timeline::{
 };
 use glam::{Vec2, Vec3};
 use layer_psd::{
-    CanvasBackground, Document, Layer, LayerId, LayerKind, apply_correction_to_grid, export_psd,
+    CanvasBackground, Document, LayerId, LayerKind, apply_correction_to_grid, export_psd,
     import_psd,
 };
 use paint_core::stroke::{
@@ -228,31 +228,6 @@ fn write_slop_project_atomic(
         let _ = std::fs::remove_file(&tmp);
     }
     Ok(())
-}
-
-/// Flags every raster tile of `doc` (recursing into groups) dirty so
-/// `GpuTileCache::ensure_layer_tile` re-uploads it to the GPU buffers.
-///
-/// `.slop` v1/v2 loaders already restore tiles through the dirty-marking bulk
-/// accessors; this is the belt-and-braces pass run after installing a loaded
-/// project so *every* restored `TileCoord` — including elided empty tiles
-/// re-materialized as fresh defaults — is guaranteed to upload cleanly.
-fn mark_document_tiles_dirty(doc: &mut Document) {
-    for layer in &mut doc.layers {
-        mark_layer_tiles_dirty(layer);
-    }
-}
-
-fn mark_layer_tiles_dirty(layer: &mut Layer) {
-    match &mut layer.kind {
-        LayerKind::Raster(grid) => grid.mark_all_dirty(),
-        LayerKind::Group { children } => {
-            for child in children.iter_mut() {
-                mark_layer_tiles_dirty(child);
-            }
-        }
-        LayerKind::Adjustment(_) => {}
-    }
 }
 
 fn can_draw_at_canvas_pos(doc_size: [u32; 2], canvas_pos: Vec2, tool: ToolKind) -> bool {
@@ -2753,40 +2728,8 @@ impl EditorState {
         if !flag.exists() || !target.exists() {
             return;
         }
-        if let Ok(mut project) = load_slop_project(&target) {
-            let target_frame = project
-                .timeline
-                .playback
-                .current_frame
-                .min(project.timeline.total_frames.saturating_sub(1));
-            let active_doc = project.frame_docs.remove(&target_frame).unwrap_or_else(|| {
-                Document::new(project.width.max(1), project.height.max(1))
-                    .unwrap_or_else(|_| Document::new(1, 1).unwrap_or_else(|_| unreachable!()))
-            });
-            self.studio.document_size = [project.width.max(1), project.height.max(1)];
-            self.timeline = project.timeline;
-            self.timeline.playback.current_frame = target_frame;
-            self.frame_docs = project.frame_docs;
-            self.doc = active_doc;
-            // Flag every restored tile dirty so `GpuTileCache` re-uploads each
-            // layer tile on the next sync.
-            mark_document_tiles_dirty(&mut self.doc);
-            for frame_doc in self.frame_docs.values_mut() {
-                mark_document_tiles_dirty(frame_doc);
-            }
-            self.active_anim_frame = target_frame;
-            self.studio.export_excluded = project.export_excluded;
-            self.studio.show_home_screen = false;
-            self.autosave_dirty = false;
-            self.last_autosave_at = Instant::now();
-            ctx.paint_gpu.clear_gpu_tiles();
-            self.apply_canvas_background(ctx);
-            self.camera = Camera2D::fit_document(
-                ctx.viewport[0],
-                ctx.viewport[1],
-                self.doc.width,
-                self.doc.height,
-            );
+        if let Ok(project) = load_slop_project(&target) {
+            self.install_loaded_project(project, ctx);
             self.recomposite_tiles(None, ctx);
             self.studio.status_message = Some("Restored drawing session".to_string());
         }
@@ -3030,6 +2973,46 @@ impl EditorState {
         docs
     }
 
+    fn clear_transient_edit_sessions(&mut self) {
+        self.active_brush = None;
+        self.active_tool_session = None;
+        self.text_session = None;
+        self.floating_transform = None;
+        self.transform_drag = None;
+        self.transform_preview_dirty = false;
+        self.select_drag = None;
+        self.pending_tool_points.clear();
+        self.selection.clear();
+    }
+
+    fn install_document_state(
+        &mut self,
+        doc: Document,
+        timeline: Timeline,
+        active_anim_frame: u32,
+        frame_docs: BTreeMap<u32, Document>,
+        project_fonts: BTreeMap<u64, Vec<u8>>,
+        ctx: &mut EditorGpuCtx<'_>,
+    ) {
+        let doc_w = doc.width.max(1);
+        let doc_h = doc.height.max(1);
+        self.studio.document_size = [doc_w, doc_h];
+        self.studio.show_home_screen = false;
+        self.doc = doc;
+        self.timeline = timeline;
+        self.active_anim_frame = active_anim_frame;
+        self.frame_docs = frame_docs;
+        self.frame_histories.clear();
+        self.history = HistoryStack::default();
+        self.project_fonts = project_fonts;
+        self.clear_transient_edit_sessions();
+        ctx.paint_gpu.clear_gpu_tiles();
+        self.apply_canvas_background(ctx);
+        self.autosave_dirty = false;
+        self.last_autosave_at = Instant::now();
+        self.camera = Camera2D::fit_document(ctx.viewport[0], ctx.viewport[1], doc_w, doc_h);
+    }
+
     pub fn switch_anim_frame(&mut self, target_frame: u32, ctx: &mut EditorGpuCtx<'_>) {
         let clamped = target_frame.min(self.timeline.total_frames.saturating_sub(1));
         if self.text_session.is_some() {
@@ -3040,13 +3023,7 @@ impl EditorState {
             return;
         }
 
-        self.active_brush = None;
-        self.active_tool_session = None;
-        self.floating_transform = None;
-        self.transform_drag = None;
-        self.transform_preview_dirty = false;
-        self.select_drag = None;
-        self.selection.clear();
+        self.clear_transient_edit_sessions();
 
         let next_doc = self
             .frame_docs
@@ -3073,13 +3050,7 @@ impl EditorState {
             return;
         }
         let next_frame = self.timeline.playback.current_frame;
-        self.active_brush = None;
-        self.active_tool_session = None;
-        self.floating_transform = None;
-        self.transform_drag = None;
-        self.transform_preview_dirty = false;
-        self.select_drag = None;
-        self.selection.clear();
+        self.clear_transient_edit_sessions();
 
         let mut old_docs = std::mem::take(&mut self.frame_docs);
         let mut old_hists = std::mem::take(&mut self.frame_histories);
@@ -3880,29 +3851,12 @@ impl EditorState {
         let track_id = timeline.tracks[0].id;
         let _ = timeline.add_cel(track_id, 0, 1, Some(doc.active_layer));
 
-        self.studio.document_size = [cw, ch];
         self.studio.studio_mode = StudioMode::Canvas2D;
         self.studio.tex_paint_show_uv_2d = false;
         self.studio.ruler = rulers_3d::PerspectiveRuler::for_canvas(cw as f32, ch as f32);
         self.studio.export_excluded.clear();
-        self.studio.show_home_screen = false;
         self.clear_session_restore_flag();
-        self.doc = doc;
-        self.timeline = timeline;
-        self.frame_docs.clear();
-        self.frame_histories.clear();
-        self.active_anim_frame = 0;
-        self.active_brush = None;
-        self.active_tool_session = None;
-        self.text_session = None;
-        self.floating_transform = None;
-        self.select_drag = None;
-        self.selection.clear();
-        self.history = HistoryStack::default();
-        ctx.paint_gpu.clear_gpu_tiles();
-        self.autosave_dirty = false;
-        self.last_autosave_at = Instant::now();
-        self.camera = Camera2D::fit_document(ctx.viewport[0], ctx.viewport[1], cw, ch);
+        self.install_document_state(doc, timeline, 0, BTreeMap::new(), BTreeMap::new(), ctx);
         self.recomposite_tiles(None, ctx);
         self.studio.status_message = Some(format!("Created {cw}x{ch} canvas"));
     }
@@ -3917,42 +3871,18 @@ impl EditorState {
             Document::new(project.width.max(1), project.height.max(1))
                 .unwrap_or_else(|_| Document::new(1, 1).unwrap_or_else(|_| unreachable!()))
         });
-        self.studio.document_size = [project.width.max(1), project.height.max(1)];
-        self.timeline = project.timeline;
-        self.timeline.playback.current_frame = target_frame;
-        self.frame_docs = project.frame_docs;
-        self.frame_histories.clear();
-        self.doc = active_doc;
-        // Flag every restored tile dirty so `GpuTileCache` re-uploads each
-        // layer tile (including elided empty tiles) on the next sync.
-        mark_document_tiles_dirty(&mut self.doc);
-        for frame_doc in self.frame_docs.values_mut() {
-            mark_document_tiles_dirty(frame_doc);
-        }
-        self.active_anim_frame = target_frame;
+        project.timeline.playback.current_frame = target_frame;
         self.studio.export_excluded = project.export_excluded;
-        self.project_fonts = std::mem::take(&mut project.fonts);
         self.studio.studio_mode = StudioMode::Canvas2D;
         self.studio.tex_paint_show_uv_2d = false;
-        self.studio.show_home_screen = false;
-        self.active_brush = None;
-        self.active_tool_session = None;
-        self.text_session = None;
-        self.floating_transform = None;
-        self.transform_drag = None;
-        self.transform_preview_dirty = false;
-        self.select_drag = None;
-        self.selection.clear();
-        self.history = HistoryStack::default();
-        ctx.paint_gpu.clear_gpu_tiles();
-        self.apply_canvas_background(ctx);
-        self.autosave_dirty = false;
-        self.last_autosave_at = Instant::now();
-        self.camera = Camera2D::fit_document(
-            ctx.viewport[0],
-            ctx.viewport[1],
-            self.doc.width,
-            self.doc.height,
+        let fonts = std::mem::take(&mut project.fonts);
+        self.install_document_state(
+            active_doc,
+            project.timeline,
+            target_frame,
+            project.frame_docs,
+            fonts,
+            ctx,
         );
     }
 
@@ -4078,30 +4008,16 @@ impl EditorState {
                 Some("3D texture timeline could not be created".to_string());
             return;
         };
-        self.doc = doc;
-        self.timeline = timeline;
-        self.frame_docs.clear();
-        self.frame_histories.clear();
-        self.active_anim_frame = 0;
-        self.history = HistoryStack::default();
-        self.selection.clear();
-        self.floating_transform = None;
-        self.active_brush = None;
-        self.active_tool_session = None;
-        self.text_session = None;
-        ctx.paint_gpu.clear_gpu_tiles();
+        self.install_document_state(doc, timeline, 0, BTreeMap::new(), BTreeMap::new(), ctx);
 
         self.mesh_3d = mesh;
         self.model_3d_source = source_label.to_string();
-        self.studio.document_size = [sz, sz];
         self.studio.studio_mode = StudioMode::TexturePaint3D;
         self.studio.tex_paint_show_uv_2d = false;
         self.studio.show_timeline_bar = false;
         self.studio.show_rulers_3d_window = false;
-        self.studio.show_home_screen = false;
         self.studio.camera_3d.enabled = true;
         self.studio.camera_3d.frame_mesh(&self.mesh_3d);
-        self.camera = Camera2D::fit_document(ctx.viewport[0], ctx.viewport[1], sz, sz);
 
         if let Some(ref_3d) = ctx.ref_3d_gpu.as_deref_mut() {
             ref_3d.upload_mesh(ctx.device, ctx.queue, &self.mesh_3d);
@@ -4166,25 +4082,22 @@ impl EditorState {
                 self.studio.slop3d_path = s.clone();
                 self.studio.record_recent_3dslop(&s);
                 save_recent_3dslop_files(&self.studio.recent_3dslop_files);
-                self.doc = proj.document;
                 if self.studio.auto_ao_on_load && proj.mesh.vertex_ao.is_empty() {
                     proj.mesh
                         .compute_ambient_occlusion(self.studio.ao_quality_samples);
                 }
                 self.mesh_3d = proj.mesh;
                 self.model_3d_source = proj.model_source;
-                self.timeline = Timeline::new(1, 12.0)
+                let timeline = Timeline::new(1, 12.0)
                     .unwrap_or_else(|_| Timeline::new(1, 12.0).unwrap_or_else(|_| unreachable!()));
-                self.frame_docs.clear();
-                self.frame_histories.clear();
-                self.active_anim_frame = 0;
-                self.history = HistoryStack::default();
-                self.selection.clear();
-                self.floating_transform = None;
-                self.active_brush = None;
-                self.active_tool_session = None;
-                self.text_session = None;
-                ctx.paint_gpu.clear_gpu_tiles();
+                self.install_document_state(
+                    proj.document,
+                    timeline,
+                    0,
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                    ctx,
+                );
 
                 self.studio.document_size = [proj.tex_width, proj.tex_height];
                 self.studio.camera_3d = proj.camera;
@@ -4192,13 +4105,6 @@ impl EditorState {
                 self.studio.tex_paint_show_uv_2d = false;
                 self.studio.show_timeline_bar = false;
                 self.studio.show_rulers_3d_window = false;
-                self.studio.show_home_screen = false;
-                self.camera = Camera2D::fit_document(
-                    ctx.viewport[0],
-                    ctx.viewport[1],
-                    proj.tex_width,
-                    proj.tex_height,
-                );
 
                 if let Some(ref_3d) = ctx.ref_3d_gpu.as_deref_mut() {
                     ref_3d.upload_mesh(ctx.device, ctx.queue, &self.mesh_3d);
@@ -4501,22 +4407,18 @@ impl EditorState {
             .and_then(|bytes| import_psd(&bytes))
         {
             Ok(loaded) => {
-                self.studio.document_size = [loaded.width, loaded.height];
-                self.studio.show_home_screen = false;
-                self.doc = loaded;
                 self.studio.psd_path = path.display().to_string();
-                self.selection.clear();
-                self.floating_transform = None;
-                self.history = HistoryStack::default();
-                self.frame_histories.clear();
-                ctx.paint_gpu.clear_gpu_tiles();
-                self.autosave_dirty = false;
-                self.last_autosave_at = Instant::now();
-                self.camera = Camera2D::fit_document(
-                    ctx.viewport[0],
-                    ctx.viewport[1],
-                    self.doc.width,
-                    self.doc.height,
+                let mut timeline = Timeline::new(4, 12.0)
+                    .unwrap_or_else(|_| Timeline::new(1, 12.0).unwrap_or_else(|_| unreachable!()));
+                let track_id = timeline.tracks[0].id;
+                let _ = timeline.add_cel(track_id, 0, 1, Some(loaded.active_layer));
+                self.install_document_state(
+                    loaded,
+                    timeline,
+                    0,
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                    ctx,
                 );
                 self.studio.status_message = Some(format!("Loaded {}", path.display()));
             }
