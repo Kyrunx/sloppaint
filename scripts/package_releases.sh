@@ -143,8 +143,9 @@ if has_target ios; then
             ;;
         ipa)
             echo "==> Packaging iOS release .ipa via build_ios_ipa.sh (v$VERSION)..."
-            "$ROOT_DIR/scripts/build_ios_ipa.sh"
-            IPA_PATH="$(find "$ROOT_DIR/ios" -maxdepth 3 -name '*.ipa' | sort | head -n 1 || true)"
+            rm -f "$ROOT_DIR"/ios/xtool/*.ipa
+            "$ROOT_DIR/scripts/build_ios_ipa.sh" --with-sim
+            IPA_PATH="$(find "$ROOT_DIR/ios" -maxdepth 6 -name '*.ipa' | sort | head -n 1 || true)"
             if [[ -z "$IPA_PATH" ]] || [[ ! -f "$IPA_PATH" ]]; then
                 echo "Error: build_ios_ipa.sh finished without producing an .ipa under ios/." >&2
                 exit 1

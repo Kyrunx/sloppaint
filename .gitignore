@@ -9,3 +9,8 @@ desktop.ini
 
 # Local AI working notes and planning dumps
 .afk/
+
+# xtool / SwiftPM build artifacts
+ios/.bsp/
+ios/.build/
+ios/xtool/

@@ -38,6 +38,7 @@ find_iphoneos_sdk() {
         "${SDKROOT:-}" \
         "$HOME"/.xtool/sdk/*/iPhoneOS*.sdk \
         "$HOME"/.xtool/sdk/*/*iPhoneOS*.sdk \
+        "$HOME"/.swiftpm/swift-sdks/*.artifactbundle/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS*.sdk \
         "$HOME"/.swiftpm/swift-sdks/*/iPhoneOS*.sdk \
         /Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk
     do
@@ -50,6 +51,9 @@ find_iphoneos_sdk() {
 }
 
 if [[ "$(uname -s)" == "Linux" ]]; then
+    if ! command -v fusermount >/dev/null 2>&1 || [[ ! -e /dev/fuse ]]; then
+        export APPIMAGE_EXTRACT_AND_RUN="${APPIMAGE_EXTRACT_AND_RUN:-1}"
+    fi
     IOS_SDK="$(find_iphoneos_sdk || true)"
     if [[ -n "$IOS_SDK" ]]; then
         export SDKROOT="$IOS_SDK"
@@ -156,11 +160,17 @@ if ! command -v xtool >/dev/null 2>&1; then
     exit 1
 fi
 
+SHIMS_MAP="${SDKROOT:-}/usr/lib/swift/shims/module.modulemap"
+if [[ -f "$SHIMS_MAP" ]] && [[ ! -s "$SHIMS_MAP" ]]; then
+    echo "Error: Darwin SDK at '$SDKROOT' has empty (0-byte) module.modulemap files (incomplete SDK install/extraction). Reinstall with 'xtool sdk update' or 'xtool setup' after ensuring sufficient disk space." >&2
+    exit 1
+fi
+
 cd "$IOS_DIR"
 if [[ "$MODE" == "dev" ]]; then
     echo "==> Building, signing, and deploying via xtool dev..."
     exec xtool dev
 else
-    echo "==> Building .ipa via xtool build..."
-    exec xtool build
+    echo "==> Building .ipa via xtool dev build -c release --ipa..."
+    exec xtool dev build -c release --ipa
 fi
