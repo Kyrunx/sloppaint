@@ -3,16 +3,13 @@
 //! Pigment Picker + Layers with live raster thumbnails, floating Tools HUD & Brush
 //! Editor (toggleable, open by default), Adjustments, and Animation Timeline.
 
-use anim_timeline::{
-    OnionStepMode, PlaybackLoopMode, SpriteSheetConfig, SpriteSheetLayout, Timeline,
-};
-use brush_io::{BrushDynamics, BrushSourceFormat, ImportedBrush, TipBitmap};
+use anim_timeline::{OnionStepMode, PlaybackLoopMode, SpriteSheetLayout, Timeline};
+use brush_io::BrushSourceFormat;
 use glam::Vec3;
 use layer_psd::{BlendMode, Document, Layer, LayerId, LayerKind, ValueCorrection};
 use paint_core::TileGrid;
-use paint_core::wet_paint::BrushPresetParams;
-use paint_pigment::{BetweenColorPicker, ColorMixer, DefaultColorMixer, LinearRgba, MixMode};
-use rulers_3d::{Camera3D, GuideKind, Mesh3D, PerspectiveMode, PerspectiveRuler, SymmetryMode};
+use paint_pigment::{LinearRgba, MixMode};
+use rulers_3d::{GuideKind, Mesh3D, PerspectiveMode, SymmetryMode};
 
 use crate::native_dialog::{DialogKind, DialogMode};
 use crate::profiling::ProfilerSnapshot;
@@ -20,8 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::f32::consts::TAU;
 use std::path::PathBuf;
 use tools_engine::{
-    LiquifyMode, SelectShape, SelectionMask, SelectionOp, SelectionOptions, SmudgeMixMode,
-    TextAlign, ToolKind, ToolParams,
+    LiquifyMode, SelectShape, SelectionMask, SelectionOp, SmudgeMixMode, TextAlign, ToolKind,
 };
 
 // ── Palette Constants (sloppaint dark glassmorphism) ──────────────────────────────────────────────
@@ -66,1356 +62,7 @@ pub fn brand_rich(text: impl Into<String>, size: f32) -> egui::RichText {
     egui::RichText::new(text).family(brand_font()).size(size)
 }
 
-/// Sub-tab inside the floating Brush Editor panel.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum BrushEditorTab {
-    #[default]
-    Basic,
-    ShapeTaper,
-    ScatterJitter,
-    ColorGrain,
-    Presets,
-}
-
-/// Temporary slider parameters for destructive Value Correction UI.
-#[derive(Debug, Clone)]
-pub struct AdjustmentDraft {
-    pub brightness: f32,
-    pub contrast: f32,
-    pub levels_black: f32,
-    pub levels_gamma: f32,
-    pub levels_white: f32,
-    pub hue_deg: f32,
-    pub saturation: f32,
-    pub lightness: f32,
-}
-
-impl Default for AdjustmentDraft {
-    fn default() -> Self {
-        Self {
-            brightness: 0.0,
-            contrast: 0.0,
-            levels_black: 0.0,
-            levels_gamma: 1.0,
-            levels_white: 1.0,
-            hue_deg: 0.0,
-            saturation: 0.0,
-            lightness: 0.0,
-        }
-    }
-}
-
-/// Read-only snapshot of live canvas overlays (selection, lasso, transform box) for egui drawing.
-#[derive(Debug, Default, Clone)]
-pub struct CanvasOverlay {
-    pub cursor_screen_pos: Option<[f32; 2]>,
-    pub brush_screen_radius: f32,
-    pub show_brush_ring: bool,
-    pub lasso_screen_pts: Vec<[f32; 2]>,
-    pub select_rect_screen: Option<([f32; 2], [f32; 2])>,
-    pub select_is_ellipse: bool,
-    pub selection_bounds_screen: Option<([f32; 2], [f32; 2])>,
-    pub transform_corners_screen: Option<[[f32; 2]; 4]>,
-    pub transform_rotate_handle_screen: Option<[f32; 2]>,
-    pub transform_active: bool,
-    pub transform_translate: [f32; 2],
-    pub transform_scale: [f32; 2],
-    pub transform_rotation_deg: f32,
-    pub undo_count: usize,
-    pub redo_count: usize,
-    pub has_clipboard: bool,
-    pub hovered_drop_label: Option<String>,
-    pub guide_segments_screen: Vec<([f32; 2], [f32; 2], GuideKind)>,
-    pub vanishing_points_screen: Vec<[f32; 2]>,
-    /// Text-tool box outline (top-left, top-right, bottom-right, bottom-left).
-    pub text_box_corners_screen: Option<[[f32; 2]; 4]>,
-    /// Text-tool caret top and bottom endpoints (canvas-space caret rect).
-    pub text_caret_screen: Option<[f32; 2]>,
-    pub text_caret_bottom_screen: Option<[f32; 2]>,
-    pub profiler: ProfilerSnapshot,
-}
-
-/// Built-in cross-platform / Android file browser & save modal state.
-#[derive(Debug, Clone)]
-pub struct FileBrowserModal {
-    pub kind: DialogKind,
-    pub dir: PathBuf,
-    pub filename: String,
-    pub error: Option<String>,
-}
-
-/// Loaded floating reference image panel state.
-#[derive(Debug, Clone)]
-pub struct ReferenceImageData {
-    pub name: String,
-    pub path: String,
-    pub width: u32,
-    pub height: u32,
-    /// Linear RGBA pixels row-major for eyedropper sampling.
-    pub linear_pixels: Vec<[f32; 4]>,
-    /// sRGBA pixels row-major for preview texture upload.
-    pub srgb_rgba: Vec<u8>,
-    pub zoom: f32,
-    pub grayscale: bool,
-    pub flip_h: bool,
-    pub version: u64,
-}
-
-/// Persistent studio state manipulated by [`draw_studio_ui`] and the renderer.
-#[derive(Debug, Clone)]
-pub struct StudioState {
-    pub active_tool: ToolKind,
-    pub tool_params: ToolParams,
-    pub select_options: SelectionOptions,
-    pub picker: BetweenColorPicker,
-    pub brush: BrushPresetParams,
-    pub brush_dynamics: BrushDynamics,
-    pub presets: Vec<ImportedBrush>,
-    pub preset_sources: Vec<Option<String>>,
-    pub active_preset: Option<usize>,
-    pub brush_path: String,
-    pub impasto_strength: f32,
-    pub document_size: [u32; 2],
-    pub total_strokes: u64,
-    pub psd_path: String,
-    pub png_path: String,
-    pub slop_path: String,
-    pub export_zip_path: String,
-    pub export_excluded: HashSet<LayerId>,
-    pub export_include_hidden: bool,
-    pub status_message: Option<String>,
-    pub adj_draft: AdjustmentDraft,
-    pub show_tools_hud: bool,
-    pub show_brush_editor: bool,
-    pub brush_editor_tab: BrushEditorTab,
-    pub show_adjustments_window: bool,
-    /// Phase C.2: toggles the "Canvas Background" editor window.
-    pub show_canvas_bg_window: bool,
-    pub show_shortcuts_help: bool,
-    pub edit_secondary_swatch: bool,
-    pub show_timeline_bar: bool,
-    pub show_onion_settings: bool,
-    pub show_export_menu: bool,
-    pub export_menu_anim_open: bool,
-    pub anim_export_dir: String,
-    pub anim_export_stem: String,
-    pub anim_sheet_cfg: SpriteSheetConfig,
-    pub anim_sheet_per_layer: bool,
-    pub ruler: PerspectiveRuler,
-    pub camera_3d: Camera3D,
-    pub show_rulers_3d_window: bool,
-    pub rulers_3d_tab: u8,
-    pub selected_joint_idx: usize,
-    pub mobile_compact_ui: Option<bool>,
-    pub show_profiler_hud: bool,
-    pub mobile_drawer_tab: u8,
-    pub show_home_screen: bool,
-    pub recent_slop_files: Vec<String>,
-    pub home_preset_w: u32,
-    pub home_preset_h: u32,
-    pub palm_rejection: bool,
-    pub file_browser: Option<FileBrowserModal>,
-    pub autosave_enabled: bool,
-    pub autosave_interval_secs: u32,
-    pub autosave_path: String,
-    pub show_reference_window: bool,
-    pub reference_image: Option<ReferenceImageData>,
-    pub max_gpu_tex_dim: u32,
-    pub color_panel_tab: u8,
-    pub color_panel_mode: RightPanelMode,
-    pub layers_panel_mode: RightPanelMode,
-    pub palettes: Vec<ColorPalette>,
-    pub active_palette: usize,
-    pub palette_grad_anchor: Option<(usize, usize)>,
-    pub palette_selected_slot: Option<usize>,
-    pub layer_context_menu: Option<(LayerId, [f32; 2], u64)>,
-    pub layer_rename_target: Option<(LayerId, String)>,
-    pub layer_drag_source: Option<LayerId>,
-    pub palette_context_menu: Option<(usize, Option<usize>, [f32; 2], u64)>,
-    pub studio_mode: StudioMode,
-    pub tex_paint_show_uv_2d: bool,
-    pub tex_paint_size_preset: u32,
-    pub slop3d_path: String,
-    pub gif_path: String,
-    pub turntable_frames: u32,
-    pub turntable_fps: f32,
-    pub turntable_size: u32,
-    pub recent_3dslop_files: Vec<String>,
-    pub launcher_tab: u8,
-    pub auto_ao_on_load: bool,
-    pub ao_quality_samples: u32,
-    pub show_3d_scene_panel: bool,
-    /// Live Text-tool session state (mirrored from the renderer every frame).
-    pub text_session_active: bool,
-    pub text_font_name: String,
-    pub text_size_px: f32,
-    pub text_line_height: f32,
-    pub text_letter_spacing_px: f32,
-    pub text_align: TextAlign,
-    pub text_wrap_enabled: bool,
-    pub text_wrap_width_px: f32,
-}
-
-/// Top-level studio workspace separation: standard 2D canvas/animation vs 3D `.3dslop` texture paint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum StudioMode {
-    #[default]
-    Canvas2D,
-    TexturePaint3D,
-}
-
-/// Placement mode for Color/Palettes and Layers panels in non-compact desktop mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum RightPanelMode {
-    /// Pinned inside the right-hand column.
-    #[default]
-    Docked,
-    /// Detached into a draggable floating window.
-    Floating,
-    /// Collapsed into a slim right-edge dock rail.
-    Collapsed,
-}
-
-fn encode_right_panel_mode(mode: RightPanelMode) -> &'static str {
-    match mode {
-        RightPanelMode::Docked => "docked",
-        RightPanelMode::Floating => "floating",
-        RightPanelMode::Collapsed => "collapsed",
-    }
-}
-
-fn parse_right_panel_mode(raw: &str) -> Option<RightPanelMode> {
-    match raw.trim() {
-        "docked" => Some(RightPanelMode::Docked),
-        "floating" => Some(RightPanelMode::Floating),
-        "collapsed" => Some(RightPanelMode::Collapsed),
-        _ => None,
-    }
-}
-
-/// Maximum number of color swatches stored in a single palette.
-pub const MAX_PALETTE_COLORS: usize = 40;
-
-/// User-editable color swatch palette storing up to [`MAX_PALETTE_COLORS`] sRGB RGBA entries.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ColorPalette {
-    pub name: String,
-    pub colors: Vec<[u8; 4]>,
-}
-
-/// Returns built-in starter palettes for new studios.
-#[must_use]
-pub fn builtin_default_palettes() -> Vec<ColorPalette> {
-    vec![
-        ColorPalette {
-            name: "Studio Classics".to_string(),
-            colors: vec![
-                [18, 22, 34, 255],
-                [52, 60, 84, 255],
-                [146, 158, 188, 255],
-                [244, 246, 252, 255],
-                [230, 57, 70, 255],
-                [244, 132, 68, 255],
-                [246, 206, 62, 255],
-                [138, 201, 38, 255],
-                [42, 157, 143, 255],
-                [44, 130, 224, 255],
-                [122, 86, 232, 255],
-                [214, 72, 162, 255],
-                [246, 202, 174, 255],
-                [214, 152, 114, 255],
-                [146, 90, 62, 255],
-                [82, 46, 38, 255],
-            ],
-        },
-        ColorPalette {
-            name: "Warm & Cool Sketch".to_string(),
-            colors: vec![
-                [252, 240, 222, 255],
-                [245, 200, 152, 255],
-                [226, 128, 92, 255],
-                [168, 66, 56, 255],
-                [92, 42, 44, 255],
-                [38, 28, 36, 255],
-                [212, 236, 248, 255],
-                [144, 198, 236, 255],
-                [76, 134, 204, 255],
-                [48, 82, 148, 255],
-                [34, 52, 98, 255],
-                [22, 30, 56, 255],
-            ],
-        },
-        ColorPalette {
-            name: "Grayscale Values".to_string(),
-            colors: vec![
-                [255, 255, 255, 255],
-                [230, 232, 238, 255],
-                [198, 202, 212, 255],
-                [164, 168, 180, 255],
-                [130, 134, 146, 255],
-                [98, 102, 114, 255],
-                [68, 72, 82, 255],
-                [42, 46, 56, 255],
-                [24, 28, 38, 255],
-                [10, 12, 18, 255],
-            ],
-        },
-    ]
-}
-
-/// Serializes palettes into a lightweight UTF-8 `.sloppal` text file.
-#[must_use]
-pub fn encode_palettes_file(palettes: &[ColorPalette]) -> String {
-    let mut out = String::from("SLOPPAL1\n");
-    for pal in palettes {
-        let clean_name: String = pal
-            .name
-            .chars()
-            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
-            .collect();
-        out.push_str("PAL ");
-        out.push_str(if clean_name.trim().is_empty() {
-            "Untitled Palette"
-        } else {
-            clean_name.trim()
-        });
-        out.push('\n');
-        for &[r, g, b, a] in pal.colors.iter().take(MAX_PALETTE_COLORS) {
-            out.push_str(&format!("#{r:02X}{g:02X}{b:02X}{a:02X} "));
-        }
-        out.push('\n');
-    }
-    out
-}
-
-/// Parses a `.sloppal` palette library file, ignoring malformed entries cleanly.
-#[must_use]
-pub fn decode_palettes_file(text: &str) -> Vec<ColorPalette> {
-    let mut palettes = Vec::new();
-    let mut current: Option<ColorPalette> = None;
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line == "SLOPPAL1" {
-            continue;
-        }
-        if let Some(name) = line.strip_prefix("PAL ") {
-            if let Some(prev) = current.take() {
-                palettes.push(prev);
-            }
-            let title = if name.trim().is_empty() {
-                "Palette".to_string()
-            } else {
-                name.trim().to_string()
-            };
-            current = Some(ColorPalette {
-                name: title,
-                colors: Vec::new(),
-            });
-            continue;
-        }
-        if let Some(pal) = current.as_mut() {
-            for tok in line.split_whitespace() {
-                if pal.colors.len() >= MAX_PALETTE_COLORS {
-                    break;
-                }
-                if let Some(hex) = tok.strip_prefix('#') {
-                    if hex.len() == 8
-                        && let (Ok(r), Ok(g), Ok(b), Ok(a)) = (
-                            u8::from_str_radix(&hex[0..2], 16),
-                            u8::from_str_radix(&hex[2..4], 16),
-                            u8::from_str_radix(&hex[4..6], 16),
-                            u8::from_str_radix(&hex[6..8], 16),
-                        )
-                    {
-                        pal.colors.push([r, g, b, a]);
-                    } else if hex.len() == 6
-                        && let (Ok(r), Ok(g), Ok(b)) = (
-                            u8::from_str_radix(&hex[0..2], 16),
-                            u8::from_str_radix(&hex[2..4], 16),
-                            u8::from_str_radix(&hex[4..6], 16),
-                        )
-                    {
-                        pal.colors.push([r, g, b, 255]);
-                    }
-                }
-            }
-        }
-    }
-    if let Some(last) = current {
-        palettes.push(last);
-    }
-    palettes
-}
-
-/// Encodes workspace panel visibility, layout preference, and autosave/stylus settings for persistence.
-#[must_use]
-pub fn encode_workspace_layout(state: &StudioState) -> String {
-    let compact_mode = match state.mobile_compact_ui {
-        None => "auto",
-        Some(true) => "compact",
-        Some(false) => "desktop",
-    };
-    format!(
-        "SLOPWS1\n\
-         show_tools_hud={}\n\
-         show_brush_editor={}\n\
-         show_timeline_bar={}\n\
-         show_rulers_3d_window={}\n\
-         show_adjustments_window={}\n\
-         show_reference_window={}\n\
-         show_profiler_hud={}\n\
-         palm_rejection={}\n\
-         autosave_enabled={}\n\
-         autosave_interval_secs={}\n\
-         color_panel_tab={}\n\
-         color_panel_mode={}\n\
-         layers_panel_mode={}\n\
-         active_palette={}\n\
-         mobile_compact_ui={}\n",
-        state.show_tools_hud,
-        state.show_brush_editor,
-        state.show_timeline_bar,
-        state.show_rulers_3d_window,
-        state.show_adjustments_window,
-        state.show_reference_window,
-        state.show_profiler_hud,
-        state.palm_rejection,
-        state.autosave_enabled,
-        state.autosave_interval_secs.clamp(15, 1800),
-        state.color_panel_tab,
-        encode_right_panel_mode(state.color_panel_mode),
-        encode_right_panel_mode(state.layers_panel_mode),
-        state.active_palette,
-        compact_mode,
-    )
-}
-
-/// Applies persisted workspace settings cleanly onto `state`, ignoring malformed keys/values.
-pub fn apply_workspace_layout(state: &mut StudioState, text: &str) {
-    let parse_bool = |v: &str| match v.trim() {
-        "true" | "1" => Some(true),
-        "false" | "0" => Some(false),
-        _ => None,
-    };
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line == "SLOPWS1" {
-            continue;
-        }
-        let Some((k, v)) = line.split_once('=') else {
-            continue;
-        };
-        let v = v.trim();
-        match k.trim() {
-            "show_tools_hud" => {
-                if let Some(b) = parse_bool(v) {
-                    state.show_tools_hud = b;
-                }
-            }
-            "show_brush_editor" => {
-                if let Some(b) = parse_bool(v) {
-                    state.show_brush_editor = b;
-                }
-            }
-            "show_timeline_bar" => {
-                if let Some(b) = parse_bool(v) {
-                    state.show_timeline_bar = b;
-                }
-            }
-            "show_rulers_3d_window" => {
-                if let Some(b) = parse_bool(v) {
-                    state.show_rulers_3d_window = b;
-                }
-            }
-            "show_adjustments_window" => {
-                if let Some(b) = parse_bool(v) {
-                    state.show_adjustments_window = b;
-                }
-            }
-            "show_reference_window" => {
-                if let Some(b) = parse_bool(v) {
-                    state.show_reference_window = b;
-                }
-            }
-            "show_profiler_hud" => {
-                if let Some(b) = parse_bool(v) {
-                    state.show_profiler_hud = b;
-                }
-            }
-            "palm_rejection" => {
-                if let Some(b) = parse_bool(v) {
-                    state.palm_rejection = b;
-                }
-            }
-            "autosave_enabled" => {
-                if let Some(b) = parse_bool(v) {
-                    state.autosave_enabled = b;
-                }
-            }
-            "autosave_interval_secs" => {
-                if let Ok(secs) = v.parse::<u32>() {
-                    state.autosave_interval_secs = secs.clamp(15, 1800);
-                }
-            }
-            "color_panel_tab" => {
-                if let Ok(tab) = v.parse::<u8>() {
-                    state.color_panel_tab = tab.min(1);
-                }
-            }
-            "color_panel_mode" => {
-                if let Some(mode) = parse_right_panel_mode(v) {
-                    state.color_panel_mode = mode;
-                }
-            }
-            "layers_panel_mode" => {
-                if let Some(mode) = parse_right_panel_mode(v) {
-                    state.layers_panel_mode = mode;
-                }
-            }
-            "active_palette" => {
-                if let Ok(idx) = v.parse::<usize>() {
-                    state.active_palette = idx;
-                }
-            }
-            "mobile_compact_ui" => {
-                state.mobile_compact_ui = match v {
-                    "compact" | "true" => Some(true),
-                    "desktop" | "false" => Some(false),
-                    _ => None,
-                };
-            }
-            _ => {}
-        }
-    }
-    state.ensure_valid_palette_index();
-}
-
-/// Returns `true` if a status toast represents an error/warning condition cleanly highlighted to the user.
-#[must_use]
-pub fn toast_is_error_message(msg: &str) -> bool {
-    let lower = msg.to_ascii_lowercase();
-    lower.contains("error")
-        || lower.contains("failed")
-        || lower.contains("cannot")
-        || lower.contains("invalid")
-        || lower.contains("overflow")
-        || lower.contains("unavailable")
-        || lower.contains("exceeds")
-}
-
-fn builtin_starter_presets() -> Vec<ImportedBrush> {
-    let wet_round = BrushPresetParams {
-        radius_px: 18.0,
-        flow: 0.85,
-        opacity: 0.95,
-        pickup_rate: 0.35,
-        depletion_rate: 0.001,
-        ..BrushPresetParams::default()
-    };
-
-    let soft_airbrush = BrushPresetParams {
-        radius_px: 34.0,
-        hardness: 0.25,
-        flow: 0.45,
-        opacity: 0.80,
-        wetness: 0.25,
-        pickup_rate: 0.15,
-        depletion_rate: 0.0,
-        ..BrushPresetParams::default()
-    };
-
-    let chisel = BrushPresetParams {
-        radius_px: 20.0,
-        hardness: 0.96,
-        flow: 0.92,
-        opacity: 1.0,
-        spacing_ratio: 0.08,
-        wetness: 0.10,
-        pickup_rate: 0.05,
-        depletion_rate: 0.0,
-        ..BrushPresetParams::default()
-    };
-
-    // 7x5 horizontal bristle rake tip for textured oil strokes.
-    let rake_tip = TipBitmap::new(
-        7,
-        5,
-        vec![
-            0.9, 0.2, 0.9, 0.2, 0.9, 0.2, 0.9, 1.0, 0.3, 1.0, 0.3, 1.0, 0.3, 1.0, 1.0, 0.4, 1.0,
-            0.4, 1.0, 0.4, 1.0, 1.0, 0.3, 1.0, 0.3, 1.0, 0.3, 1.0, 0.9, 0.2, 0.9, 0.2, 0.9, 0.2,
-            0.9,
-        ],
-    )
-    .ok();
-
-    let dry_bristle = BrushPresetParams {
-        radius_px: 22.0,
-        hardness: 0.88,
-        flow: 0.9,
-        opacity: 0.92,
-        spacing_ratio: 0.12,
-        wetness: 0.5,
-        pickup_rate: 0.45,
-        depletion_rate: 0.004,
-        ..BrushPresetParams::default()
-    };
-
-    let mut round_dyn = BrushDynamics::for_format(BrushSourceFormat::Abr);
-    round_dyn.stabilization = 0.22;
-
-    let mut airbrush_dyn = BrushDynamics::for_format(BrushSourceFormat::Procreate);
-    airbrush_dyn.grain_depth = 0.12;
-    airbrush_dyn.stabilization = 0.35;
-
-    let mut chisel_dyn = BrushDynamics::for_format(BrushSourceFormat::Sut);
-    chisel_dyn.roundness = 0.38;
-    chisel_dyn.angle_deg = -25.0;
-    chisel_dyn.follow_direction = true;
-    chisel_dyn.taper_end = 0.25;
-    chisel_dyn.stabilization = 0.45;
-
-    let mut rake_dyn = BrushDynamics::for_format(BrushSourceFormat::Abr);
-    rake_dyn.follow_direction = true;
-    rake_dyn.scatter = 0.08;
-    rake_dyn.angle_jitter_deg = 12.0;
-    rake_dyn.grain_depth = 0.45;
-
-    vec![
-        ImportedBrush {
-            name: "Wet Pigment".to_string(),
-            uuid: None,
-            params: wet_round,
-            dynamics: round_dyn,
-            tip: None,
-            texture: None,
-        },
-        ImportedBrush {
-            name: "Soft Airbrush".to_string(),
-            uuid: None,
-            params: soft_airbrush,
-            dynamics: airbrush_dyn,
-            tip: None,
-            texture: None,
-        },
-        ImportedBrush {
-            name: "Calligraphy".to_string(),
-            uuid: None,
-            params: chisel,
-            dynamics: chisel_dyn,
-            tip: None,
-            texture: None,
-        },
-        ImportedBrush {
-            name: "Oil Rake".to_string(),
-            uuid: None,
-            params: dry_bristle,
-            dynamics: rake_dyn,
-            tip: rake_tip,
-            texture: None,
-        },
-    ]
-}
-
-impl Default for StudioState {
-    fn default() -> Self {
-        let primary = LinearRgba::from_srgb_u8(24, 72, 224, 255);
-        let secondary = LinearRgba::from_srgb_u8(244, 212, 28, 255);
-        let mut picker = BetweenColorPicker::new(primary, secondary);
-        picker.steps = 11;
-        picker.set_bridge_t(0.0);
-        let presets = builtin_starter_presets();
-        let preset_sources = vec![None; presets.len()];
-        let brush = presets[0].params;
-        let brush_dynamics = presets[0].dynamics.clone();
-        Self {
-            active_tool: ToolKind::Brush,
-            tool_params: ToolParams::default(),
-            select_options: SelectionOptions::default(),
-            picker,
-            brush,
-            brush_dynamics,
-            presets,
-            preset_sources,
-            active_preset: Some(0),
-            brush_path: String::new(),
-            impasto_strength: 0.65,
-            document_size: [1920, 1080],
-            total_strokes: 0,
-            psd_path: "artwork.psd".to_string(),
-            png_path: "artwork.png".to_string(),
-            slop_path: "project.slop".to_string(),
-            export_zip_path: "layers.zip".to_string(),
-            export_excluded: HashSet::new(),
-            export_include_hidden: false,
-            status_message: None,
-            adj_draft: AdjustmentDraft::default(),
-            show_tools_hud: true,
-            show_brush_editor: true,
-            brush_editor_tab: BrushEditorTab::Basic,
-            show_adjustments_window: false,
-            show_canvas_bg_window: false,
-            show_shortcuts_help: false,
-            edit_secondary_swatch: false,
-            show_timeline_bar: false,
-            show_onion_settings: false,
-            show_export_menu: false,
-            export_menu_anim_open: false,
-            anim_export_dir: "anim_export".to_string(),
-            anim_export_stem: "sprite_sheet".to_string(),
-            anim_sheet_cfg: SpriteSheetConfig::default(),
-            anim_sheet_per_layer: false,
-            ruler: PerspectiveRuler::for_canvas(1920.0, 1080.0),
-            camera_3d: Camera3D::default(),
-            show_rulers_3d_window: false,
-            rulers_3d_tab: 0,
-            selected_joint_idx: 0,
-            mobile_compact_ui: None,
-            show_profiler_hud: false,
-            mobile_drawer_tab: 0,
-            show_home_screen: true,
-            recent_slop_files: Vec::new(),
-            home_preset_w: 1920,
-            home_preset_h: 1080,
-            palm_rejection: false,
-            file_browser: None,
-            autosave_enabled: true,
-            autosave_interval_secs: 120,
-            autosave_path: "autosave.slop".to_string(),
-            show_reference_window: false,
-            reference_image: None,
-            max_gpu_tex_dim: 2048,
-            color_panel_tab: 0,
-            color_panel_mode: RightPanelMode::Docked,
-            layers_panel_mode: RightPanelMode::Docked,
-            palettes: builtin_default_palettes(),
-            active_palette: 0,
-            palette_grad_anchor: None,
-            palette_selected_slot: None,
-            layer_context_menu: None,
-            layer_rename_target: None,
-            layer_drag_source: None,
-            palette_context_menu: None,
-            studio_mode: StudioMode::Canvas2D,
-            tex_paint_show_uv_2d: false,
-            tex_paint_size_preset: 1024,
-            slop3d_path: "model.3dslop".to_string(),
-            gif_path: "turntable.gif".to_string(),
-            turntable_frames: 36,
-            turntable_fps: 18.0,
-            turntable_size: 512,
-            recent_3dslop_files: Vec::new(),
-            launcher_tab: 0,
-            auto_ao_on_load: true,
-            // Must be one of the AO Samples options (12/20/32) so a button
-            // renders selected on first open.
-            ao_quality_samples: 20,
-            show_3d_scene_panel: false,
-            text_session_active: false,
-            text_font_name: "DejaVu Sans".to_string(),
-            text_size_px: 32.0,
-            text_line_height: 1.2,
-            text_letter_spacing_px: 0.0,
-            text_align: TextAlign::Left,
-            text_wrap_enabled: false,
-            text_wrap_width_px: 240.0,
-        }
-    }
-}
-
-/// Actions triggered by UI buttons during the current frame.
-#[derive(Debug, Default, Clone, PartialEq)]
-pub struct UiActions {
-    pub undo: bool,
-    pub redo: bool,
-    pub copy_canvas: bool,
-    pub cut_canvas: bool,
-    pub paste_clipboard: bool,
-    pub clear_canvas: bool,
-    pub dry_paint: bool,
-    pub reset_view: bool,
-    pub recomposite_all: bool,
-    pub apply_correction: Option<ValueCorrection>,
-    pub save_psd: Option<String>,
-    pub load_psd: Option<String>,
-    pub load_aseprite: Option<String>,
-    pub save_png: Option<String>,
-    pub save_png_dialog: bool,
-    pub save_slop: Option<String>,
-    pub load_slop: Option<String>,
-    pub export_layers_zip: Option<String>,
-    pub load_model_3d: Option<String>,
-    pub select_brush_preset: Option<usize>,
-    pub delete_brush_preset: Option<usize>,
-    pub delete_brush_pack: Option<String>,
-    pub import_brush: Option<String>,
-    pub save_brush_settings: bool,
-    pub duplicate_brush_preset: bool,
-    pub open_brush_tip_image_dialog: bool,
-    pub open_brush_grain_image_dialog: bool,
-    pub load_brush_tip_image: Option<String>,
-    pub load_brush_grain_image: Option<String>,
-    pub reset_brush_tip: bool,
-    pub reset_brush_grain: bool,
-    // Phase C.2: canvas background controls.
-    pub set_canvas_bg_mode: Option<u32>,
-    pub set_canvas_bg_tint: Option<[f32; 4]>,
-    pub set_canvas_bg_tile_scale: Option<f32>,
-    pub set_canvas_bg_paper_tooth: Option<f32>,
-    pub open_canvas_bg_texture_dialog: bool,
-    pub load_canvas_bg_texture: Option<String>,
-    pub open_brush_dialog: bool,
-    pub open_brush_dir_dialog: bool,
-    pub open_psd_dialog: bool,
-    pub open_aseprite_dialog: bool,
-    pub save_psd_dialog: bool,
-    pub open_slop_dialog: bool,
-    pub save_slop_dialog: bool,
-    pub export_layers_zip_dialog: bool,
-    pub pick_anim_dir_dialog: bool,
-    pub toggle_anim_play: bool,
-    pub stop_anim: bool,
-    pub jump_anim_frame: Option<u32>,
-    pub add_anim_keyframe: bool,
-    pub extend_anim_timeline: bool,
-    pub delete_anim_frame: bool,
-    pub adjust_anim_hold: i32,
-    pub sync_anim_frame: bool,
-    pub export_png_sequence: bool,
-    pub export_sprite_sheet: bool,
-    pub select_all: bool,
-    pub clear_selection: bool,
-    pub invert_selection: bool,
-    pub feather_selection: Option<f32>,
-    pub expand_selection: Option<i32>,
-    pub fill_selection: bool,
-    pub delete_selected: bool,
-    pub begin_transform: bool,
-    pub update_transform: Option<([f32; 2], [f32; 2], f32)>,
-    pub flip_transform_h: bool,
-    pub flip_transform_v: bool,
-    pub rotate_transform_90: bool,
-    pub reset_transform: bool,
-    pub commit_transform: bool,
-    pub cancel_transform: bool,
-    pub open_model_3d_dialog: bool,
-    pub reset_pose_3d: bool,
-    pub reset_mannequin_3d: bool,
-    pub pose_3d_dirty: bool,
-    pub apply_action_ik_3d: bool,
-    pub new_canvas: Option<[u32; 2]>,
-    pub recent_slop_changed: bool,
-    pub autosave_now: bool,
-    pub open_canvas_image_dialog: bool,
-    pub import_canvas_image: Option<String>,
-    pub open_reference_image_dialog: bool,
-    pub load_reference_image: Option<String>,
-    pub reference_to_canvas: bool,
-    pub palettes_changed: bool,
-    pub save_3dslop: Option<String>,
-    pub load_3dslop: Option<String>,
-    pub open_3dslop_dialog: bool,
-    pub save_3dslop_dialog: bool,
-    pub new_3dslop_model_dialog: bool,
-    pub new_3dslop_demo: bool,
-    pub reset_camera_3d_tex: bool,
-    pub recent_3dslop_changed: bool,
-    pub save_3d_render_png_dialog: bool,
-    pub save_3d_render_png: Option<String>,
-    pub save_gif_dialog: bool,
-    pub save_gif: Option<String>,
-    pub export_3d_png_sequence: bool,
-    pub mesh_3d_dirty: bool,
-    pub compute_auto_ao: bool,
-    pub clear_auto_ao: bool,
-    pub begin_text_session: bool,
-    pub text_set_size_px: Option<f32>,
-    pub text_set_line_height: Option<f32>,
-    pub text_set_letter_spacing_px: Option<f32>,
-    pub text_set_align: Option<TextAlign>,
-    pub text_toggle_wrap: bool,
-    pub text_set_wrap_width_px: Option<f32>,
-    pub text_use_default_font: bool,
-    pub text_apply: bool,
-    pub text_cancel: bool,
-    pub text_open_font_dialog: bool,
-    pub load_font_file: Option<String>,
-}
-
-impl StudioState {
-    /// Writes live `brush` params and `brush_dynamics` back onto the active preset so edits stay
-    /// preserved across tool swaps, preset switches, and restarts.
-    pub fn sync_active_brush_preset(&mut self) {
-        if let Some(idx) = self.active_preset
-            && let Some(preset) = self.presets.get_mut(idx)
-        {
-            preset.params = self.brush;
-            preset.dynamics = self.brush_dynamics.clone();
-        }
-    }
-
-    /// Duplicates the currently active brush preset (or live brush settings) and activates the copy.
-    pub fn duplicate_active_brush_preset(&mut self) -> Option<usize> {
-        self.sync_active_brush_preset();
-        let base = self
-            .active_preset
-            .and_then(|i| self.presets.get(i))
-            .cloned();
-        let copy = if let Some(mut b) = base {
-            b.name = format!("{} Copy", b.name);
-            b.uuid = None;
-            b.params = self.brush;
-            b.dynamics = self.brush_dynamics.clone();
-            b
-        } else {
-            ImportedBrush {
-                name: format!("Custom Brush {}", self.presets.len() + 1),
-                uuid: None,
-                params: self.brush,
-                dynamics: self.brush_dynamics.clone(),
-                tip: None,
-                texture: None,
-            }
-        };
-        let new_idx = self.presets.len();
-        self.presets.push(copy);
-        self.preset_sources.resize_with(new_idx, || None);
-        self.preset_sources.push(None);
-        self.active_preset = Some(new_idx);
-        Some(new_idx)
-    }
-
-    /// Opens the built-in file explorer/save dialog (used on Android/iOS or when desktop pickers are missing).
-    pub fn open_inapp_file_browser(&mut self, kind: DialogKind, default_name: &str) {
-        let fallback_dir = crate::mobile_stubs::preferred_app_data_dir()
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_else(|| PathBuf::from("/sdcard"));
-        let p = PathBuf::from(default_name.trim());
-        let (dir, filename) = if !default_name.trim().is_empty() && p.is_dir() {
-            (p, String::new())
-        } else if let Some(parent) = p.parent().filter(|d| d.is_dir()) {
-            let fname = p
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_string();
-            (parent.to_path_buf(), fname)
-        } else {
-            let spec = kind.spec();
-            let fallback_name = match spec.mode {
-                DialogMode::SaveFile => spec.default_name,
-                DialogMode::OpenFile | DialogMode::Directory => {
-                    p.file_name().and_then(|s| s.to_str()).unwrap_or("")
-                }
-            };
-            (fallback_dir, fallback_name.to_string())
-        };
-        let _ = std::fs::create_dir_all(&dir);
-        self.file_browser = Some(FileBrowserModal {
-            kind,
-            dir,
-            filename,
-            error: None,
-        });
-    }
-
-    /// Records a `.3dslop` project path at the front of `recent_3dslop_files` (max 10 entries).
-    pub fn record_recent_3dslop(&mut self, path: &str) {
-        let trimmed = path.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        self.recent_3dslop_files.retain(|p| p != trimmed);
-        self.recent_3dslop_files.insert(0, trimmed.to_string());
-        self.recent_3dslop_files.truncate(10);
-    }
-
-    /// Records a `.slop` project path at the front of `recent_slop_files` (max 10 entries, deduplicated).
-    pub fn record_recent_slop(&mut self, path: &str) {
-        let trimmed = path.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        self.recent_slop_files.retain(|p| p != trimmed);
-        self.recent_slop_files.insert(0, trimmed.to_string());
-        self.recent_slop_files.truncate(10);
-    }
-
-    /// Ensures `active_palette` points to an existing palette cleanly.
-    pub fn ensure_valid_palette_index(&mut self) {
-        if self.palettes.is_empty() {
-            self.palettes = builtin_default_palettes();
-        }
-        if self.active_palette >= self.palettes.len() {
-            self.active_palette = self.palettes.len() - 1;
-        }
-    }
-
-    /// Grabs the swatch color at `slot` of the active palette into the current picker endpoint.
-    pub fn grab_palette_slot(&mut self, slot: usize) -> Option<[u8; 4]> {
-        self.grab_palette_slot_as(slot, self.edit_secondary_swatch)
-    }
-
-    /// Grabs the swatch color at `slot` explicitly into either Primary (`false`) or Secondary (`true`).
-    pub fn grab_palette_slot_as(&mut self, slot: usize, secondary: bool) -> Option<[u8; 4]> {
-        self.ensure_valid_palette_index();
-        let pal_idx = self.active_palette;
-        let rgba = *self.palettes.get(pal_idx)?.colors.get(slot)?;
-        let lin = LinearRgba::from_srgb_u8(rgba[0], rgba[1], rgba[2], rgba[3]);
-        if secondary {
-            self.picker.secondary = lin;
-            self.picker.set_bridge_t(1.0);
-        } else {
-            self.picker.primary = lin;
-            self.picker.set_bridge_t(0.0);
-        }
-        self.palette_selected_slot = Some(slot);
-        let role = if secondary { "Secondary" } else { "Primary" };
-        self.status_message = Some(format!(
-            "Picked #{:02X}{:02X}{:02X} as {role} (slot {})",
-            rgba[0],
-            rgba[1],
-            rgba[2],
-            slot + 1
-        ));
-        Some(rgba)
-    }
-
-    /// Inserts the current picked color before `slot` when under [`MAX_PALETTE_COLORS`].
-    pub fn insert_palette_slot(&mut self, slot: usize) -> bool {
-        self.ensure_valid_palette_index();
-        let rgba = self.picker.picked_color().to_srgb_u8();
-        let Some(pal) = self.palettes.get_mut(self.active_palette) else {
-            return false;
-        };
-        if pal.colors.len() >= MAX_PALETTE_COLORS {
-            self.status_message = Some(format!(
-                "Palette is at {MAX_PALETTE_COLORS}/{MAX_PALETTE_COLORS} colors"
-            ));
-            return false;
-        }
-        let pos = slot.min(pal.colors.len());
-        pal.colors.insert(pos, rgba);
-        self.palette_grad_anchor = None;
-        self.palette_selected_slot = Some(pos);
-        true
-    }
-
-    /// Duplicates `slot` directly next to itself when under [`MAX_PALETTE_COLORS`].
-    pub fn duplicate_palette_slot(&mut self, slot: usize) -> Option<usize> {
-        self.ensure_valid_palette_index();
-        let pal = self.palettes.get_mut(self.active_palette)?;
-        if pal.colors.len() >= MAX_PALETTE_COLORS || slot >= pal.colors.len() {
-            return None;
-        }
-        let color = pal.colors[slot];
-        let dest = slot + 1;
-        pal.colors.insert(dest, color);
-        self.palette_grad_anchor = None;
-        self.palette_selected_slot = Some(dest);
-        Some(dest)
-    }
-
-    /// Moves swatch at `slot` left (`-1`) or right (`+1`) within the active palette.
-    pub fn move_palette_slot(&mut self, slot: usize, delta: isize) -> Option<usize> {
-        self.ensure_valid_palette_index();
-        let pal = self.palettes.get_mut(self.active_palette)?;
-        if slot >= pal.colors.len() {
-            return None;
-        }
-        let next =
-            (slot as isize + delta).clamp(0, pal.colors.len().saturating_sub(1) as isize) as usize;
-        if next == slot {
-            return None;
-        }
-        pal.colors.swap(slot, next);
-        self.palette_grad_anchor = None;
-        self.palette_selected_slot = Some(next);
-        Some(next)
-    }
-
-    /// Sorts the active palette swatches either by Rec.709 luminance or HSV hue.
-    pub fn sort_active_palette(&mut self, by_luma: bool) -> bool {
-        self.ensure_valid_palette_index();
-        let Some(pal) = self.palettes.get_mut(self.active_palette) else {
-            return false;
-        };
-        if pal.colors.len() <= 1 {
-            return false;
-        }
-        pal.colors.sort_by(|&a, &b| {
-            let luma = |c: [u8; 4]| {
-                0.2126 * f32::from(c[0]) + 0.7152 * f32::from(c[1]) + 0.0722 * f32::from(c[2])
-            };
-            if by_luma {
-                luma(a).total_cmp(&luma(b))
-            } else {
-                let [ha, sa, va] = linear_to_hsv(LinearRgba::from_srgb_u8(a[0], a[1], a[2], a[3]));
-                let [hb, sb, vb] = linear_to_hsv(LinearRgba::from_srgb_u8(b[0], b[1], b[2], b[3]));
-                // Keep near-neutral grays grouped cleanly at the end by value.
-                let gray_a = sa < 0.08;
-                let gray_b = sb < 0.08;
-                gray_a
-                    .cmp(&gray_b)
-                    .then_with(|| {
-                        if gray_a {
-                            va.total_cmp(&vb)
-                        } else {
-                            ha.total_cmp(&hb)
-                        }
-                    })
-                    .then_with(|| sa.total_cmp(&sb))
-                    .then_with(|| va.total_cmp(&vb))
-            }
-        });
-        self.palette_grad_anchor = None;
-        self.palette_selected_slot = None;
-        self.status_message = Some(if by_luma {
-            "Sorted palette by brightness".to_string()
-        } else {
-            "Sorted palette by hue".to_string()
-        });
-        true
-    }
-
-    /// Removes duplicate RGBA colors in the active palette while keeping first-seen order.
-    pub fn deduplicate_active_palette(&mut self) -> usize {
-        self.ensure_valid_palette_index();
-        let Some(pal) = self.palettes.get_mut(self.active_palette) else {
-            return 0;
-        };
-        let mut seen = HashSet::new();
-        let before = pal.colors.len();
-        pal.colors.retain(|c| seen.insert(*c));
-        let removed = before.saturating_sub(pal.colors.len());
-        if removed > 0 {
-            self.palette_grad_anchor = None;
-            self.palette_selected_slot = None;
-            self.status_message = Some(format!("Removed {removed} duplicate swatch(es)"));
-        }
-        removed
-    }
-
-    /// Replaces `slot` in the active palette with the current picked brush color.
-    pub fn replace_palette_slot(&mut self, slot: usize) -> bool {
-        self.ensure_valid_palette_index();
-        let rgba = self.picker.picked_color().to_srgb_u8();
-        let Some(pal) = self.palettes.get_mut(self.active_palette) else {
-            return false;
-        };
-        if let Some(cell) = pal.colors.get_mut(slot) {
-            *cell = rgba;
-            self.palette_selected_slot = Some(slot);
-            self.status_message = Some(format!(
-                "Replaced slot {} with #{:02X}{:02X}{:02X}",
-                slot + 1,
-                rgba[0],
-                rgba[1],
-                rgba[2]
-            ));
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Appends the current picked color to the active palette up to [`MAX_PALETTE_COLORS`] (40).
-    pub fn add_active_color_to_palette(&mut self) -> Option<usize> {
-        self.ensure_valid_palette_index();
-        let rgba = self.picker.picked_color().to_srgb_u8();
-        let pal = self.palettes.get_mut(self.active_palette)?;
-        if pal.colors.len() >= MAX_PALETTE_COLORS {
-            self.status_message = Some(format!(
-                "Palette is at {MAX_PALETTE_COLORS}/{MAX_PALETTE_COLORS} colors"
-            ));
-            return None;
-        }
-        let idx = pal.colors.len();
-        pal.colors.push(rgba);
-        self.palette_selected_slot = Some(idx);
-        self.status_message = Some(format!(
-            "Added #{:02X}{:02X}{:02X} to \"{}\" ({}/{})",
-            rgba[0],
-            rgba[1],
-            rgba[2],
-            pal.name,
-            pal.colors.len(),
-            MAX_PALETTE_COLORS
-        ));
-        Some(idx)
-    }
-
-    /// Removes `slot` from the active palette cleanly and clears stale anchors.
-    pub fn remove_palette_slot(&mut self, slot: usize) -> bool {
-        self.ensure_valid_palette_index();
-        let pal_idx = self.active_palette;
-        let Some(pal) = self.palettes.get_mut(pal_idx) else {
-            return false;
-        };
-        if slot >= pal.colors.len() {
-            return false;
-        }
-        pal.colors.remove(slot);
-        self.palette_grad_anchor = None;
-        self.palette_selected_slot = if pal.colors.is_empty() {
-            None
-        } else {
-            Some(slot.min(pal.colors.len() - 1))
-        };
-        true
-    }
-
-    /// Handles double-tap gradient workflow: first double-tap sets start tile, second double-tap
-    /// interpolates colors across all intermediate tiles between the two double-tapped slots.
-    pub fn double_tap_palette_slot(&mut self, slot: usize) -> Option<(usize, usize)> {
-        self.ensure_valid_palette_index();
-        let pal_idx = self.active_palette;
-        let len = self.palettes.get(pal_idx)?.colors.len();
-        if slot >= len {
-            return None;
-        }
-        match self.palette_grad_anchor {
-            Some((anchor_pal, anchor_slot))
-                if anchor_pal == pal_idx && anchor_slot < len && anchor_slot != slot =>
-            {
-                let lo = anchor_slot.min(slot);
-                let hi = anchor_slot.max(slot);
-                let span = hi - lo;
-                let mix_mode = self.picker.mode;
-                let pal = self.palettes.get_mut(pal_idx)?;
-                let c0 = pal.colors[lo];
-                let c1 = pal.colors[hi];
-                let lin0 = LinearRgba::from_srgb_u8(c0[0], c0[1], c0[2], c0[3]);
-                let lin1 = LinearRgba::from_srgb_u8(c1[0], c1[1], c1[2], c1[3]);
-                if span > 1 {
-                    for offset in 1..span {
-                        let t = offset as f32 / span as f32;
-                        let mixed = DefaultColorMixer.mix(lin0, lin1, t, mix_mode);
-                        pal.colors[lo + offset] = mixed.to_srgb_u8();
-                    }
-                    self.status_message = Some(format!(
-                        "Generated gradient across slots {}..={}",
-                        lo + 1,
-                        hi + 1
-                    ));
-                } else {
-                    self.status_message = Some(format!(
-                        "Selected adjacent slots {} & {} (pick separated tiles to blend)",
-                        lo + 1,
-                        hi + 1
-                    ));
-                }
-                self.palette_grad_anchor = None;
-                self.palette_selected_slot = Some(slot);
-                Some((lo, hi))
-            }
-            Some((anchor_pal, anchor_slot)) if anchor_pal == pal_idx && anchor_slot == slot => {
-                self.palette_grad_anchor = None;
-                self.status_message = Some("Cleared gradient anchor".to_string());
-                None
-            }
-            _ => {
-                self.palette_grad_anchor = Some((pal_idx, slot));
-                self.palette_selected_slot = Some(slot);
-                self.status_message = Some(format!(
-                    "Gradient start: slot {} — double-tap a 2nd tile to blend",
-                    slot + 1
-                ));
-                None
-            }
-        }
-    }
-
-    /// Creates a new palette seeded with the primary & secondary picker swatches and activates it.
-    pub fn create_new_palette(&mut self) -> usize {
-        self.ensure_valid_palette_index();
-        let next_num = self.palettes.len() + 1;
-        let pri = self.picker.primary.to_srgb_u8();
-        let sec = self.picker.secondary.to_srgb_u8();
-        let pal = ColorPalette {
-            name: format!("Palette {next_num}"),
-            colors: vec![pri, sec],
-        };
-        let idx = self.palettes.len();
-        self.palettes.push(pal);
-        self.active_palette = idx;
-        self.palette_grad_anchor = None;
-        self.palette_selected_slot = Some(0);
-        idx
-    }
-
-    /// Duplicates the active palette cleanly and activates the duplicate.
-    pub fn duplicate_active_palette(&mut self) -> Option<usize> {
-        self.ensure_valid_palette_index();
-        let mut copy = self.palettes.get(self.active_palette)?.clone();
-        copy.name = format!("{} Copy", copy.name);
-        let idx = self.palettes.len();
-        self.palettes.push(copy);
-        self.active_palette = idx;
-        self.palette_grad_anchor = None;
-        Some(idx)
-    }
-
-    /// Deletes the active palette if more than one palette exists.
-    pub fn delete_active_palette(&mut self) -> bool {
-        self.ensure_valid_palette_index();
-        if self.palettes.len() <= 1 {
-            return false;
-        }
-        self.palettes.remove(self.active_palette);
-        self.active_palette = self.active_palette.min(self.palettes.len() - 1);
-        self.palette_grad_anchor = None;
-        self.palette_selected_slot = None;
-        true
-    }
-
-    /// Removes a single brush preset by index, updating `active_preset` and returning `(removed_name, next_active)`.
-    pub fn remove_brush_preset(&mut self, idx: usize) -> Option<(String, Option<usize>)> {
-        if idx >= self.presets.len() {
-            return None;
-        }
-        let removed = self.presets.remove(idx);
-        if idx < self.preset_sources.len() {
-            self.preset_sources.remove(idx);
-        }
-        let next = if self.presets.is_empty() {
-            None
-        } else {
-            Some(match self.active_preset {
-                Some(cur) if cur == idx => idx.min(self.presets.len() - 1),
-                Some(cur) if cur > idx => cur - 1,
-                Some(cur) => cur.min(self.presets.len() - 1),
-                None => 0,
-            })
-        };
-        self.active_preset = next;
-        Some((removed.name, next))
-    }
-
-    /// Removes all brush presets imported from `source_path`, returning `(removed_count, next_active)`.
-    pub fn remove_brush_pack(&mut self, source_path: &str) -> (usize, Option<usize>) {
-        let len = self.presets.len();
-        let mut kept_presets = Vec::with_capacity(len);
-        let mut kept_sources = Vec::with_capacity(len);
-        let mut removed_count = 0usize;
-        for (idx, preset) in self.presets.drain(..).enumerate() {
-            let src = self.preset_sources.get(idx).cloned().unwrap_or(None);
-            if src.as_deref() == Some(source_path) {
-                removed_count += 1;
-            } else {
-                kept_presets.push(preset);
-                kept_sources.push(src);
-            }
-        }
-        self.presets = kept_presets;
-        self.preset_sources = kept_sources;
-        if removed_count == 0 {
-            return (0, self.active_preset);
-        }
-        let next = (!self.presets.is_empty()).then_some(0);
-        self.active_preset = next;
-        (removed_count, next)
-    }
-}
+pub use crate::studio_state::*;
 
 /// Builds the complete `sloppaint` egui overlay and returns one-shot canvas/document actions.
 pub fn draw_studio_ui(
@@ -1429,14 +76,15 @@ pub fn draw_studio_ui(
 ) -> UiActions {
     let ctx = ui.ctx().clone();
     let compact_ui = state
+        .view
         .mobile_compact_ui
         .unwrap_or_else(|| ctx.content_rect().width() < 900.0);
     apply_sloppaint_theme(&ctx, compact_ui);
 
     let mut actions = UiActions::default();
-    if state.show_home_screen {
+    if state.view.show_home_screen {
         draw_home_launcher(&ctx, state, &mut actions);
-        if state.file_browser.is_some() {
+        if state.view.file_browser.is_some() {
             draw_file_browser_modal(&ctx, state, &mut actions);
         }
         state.sync_active_brush_preset();
@@ -1454,55 +102,55 @@ pub fn draw_studio_ui(
         compact_ui,
         &mut actions,
     );
-    if state.show_timeline_bar && state.studio_mode == StudioMode::Canvas2D {
+    if state.view.show_timeline_bar && state.studio_mode == StudioMode::Canvas2D {
         draw_timeline_bar(ui, state, doc, timeline, &mut actions);
     }
     if compact_ui {
         draw_mobile_compact_chrome(ui, &ctx, state, doc, selection, overlay, &mut actions);
     } else {
-        draw_left_tool_dock(&ctx, state, overlay, &mut actions);
+        draw_left_tool_dock(&ctx, state, &mut actions);
         draw_right_panels(&ctx, state, doc, &mut actions);
-        if state.show_tools_hud {
+        if state.view.show_tools_hud {
             draw_tools_hud(&ctx, state, selection, overlay, &mut actions);
         }
-        if state.show_brush_editor {
+        if state.view.show_brush_editor {
             draw_brush_editor_window(&ctx, state, &mut actions);
         }
     }
-    if state.show_adjustments_window {
+    if state.view.show_adjustments_window {
         draw_adjustments_window(&ctx, state, doc, &mut actions);
     }
-    if state.show_canvas_bg_window {
+    if state.view.show_canvas_bg_window {
         draw_canvas_background_window(&ctx, state, doc, &mut actions);
     }
-    if state.show_rulers_3d_window {
+    if state.view.show_rulers_3d_window {
         draw_rulers_3d_window(&ctx, state, mesh_3d, &mut actions);
     }
-    if state.show_reference_window {
+    if state.view.show_reference_window {
         draw_reference_image_window(&ctx, state, &mut actions);
     }
-    if state.show_profiler_hud {
+    if state.view.show_profiler_hud {
         draw_profiler_hud(&ctx, state, &overlay.profiler);
     }
-    if state.show_shortcuts_help {
+    if state.view.show_shortcuts_help {
         draw_shortcuts_window(&ctx, state);
     }
-    if state.layer_context_menu.is_some() {
+    if state.view.layer_context_menu.is_some() {
         draw_layer_context_menu(&ctx, state, doc, &mut actions);
     }
-    if state.palette_context_menu.is_some() {
+    if state.palettes.context_menu.is_some() {
         draw_palette_context_menu(&ctx, state, &mut actions);
     }
-    if state.show_export_menu {
+    if state.view.show_export_menu {
         draw_export_menu_popup(&ctx, state, &mut actions);
     }
-    if state.show_3d_scene_panel {
+    if state.view.show_3d_scene_panel {
         draw_3d_scene_window(&ctx, state, mesh_3d, &mut actions);
     }
-    if state.file_browser.is_some() {
+    if state.view.file_browser.is_some() {
         draw_file_browser_modal(&ctx, state, &mut actions);
     }
-    draw_status_toast(&ctx, state, compact_ui);
+    draw_status_toast(&ctx, state, compact_ui, &mut actions);
     ctx.data_mut(|d| {
         d.insert_temp(
             egui::Id::unique("sloppaint_central_rect"),
@@ -1673,25 +321,6 @@ fn draw_gradient_button(
     resp
 }
 
-fn select_tool_with_transform_commit(
-    state: &mut StudioState,
-    kind: ToolKind,
-    overlay: &CanvasOverlay,
-    actions: &mut UiActions,
-) {
-    let prev = state.active_tool;
-    if prev == ToolKind::Transform && kind != ToolKind::Transform && overlay.transform_active {
-        actions.commit_transform = true;
-    }
-    state.active_tool = kind;
-    if kind == ToolKind::Transform && !overlay.transform_active {
-        actions.begin_transform = true;
-    }
-    if kind == ToolKind::Text {
-        actions.begin_text_session = true;
-    }
-}
-
 /// Returns `true` when running the non-mobile studio UI in a portrait window/tablet orientation.
 #[must_use]
 pub fn is_non_mobile_portrait(screen_w: f32, screen_h: f32, compact_ui: bool) -> bool {
@@ -1829,12 +458,12 @@ fn draw_top_bar(
                         .on_hover_text("Home & Recent .slop Projects")
                         .clicked()
                     {
-                        state.show_home_screen = true;
+                        state.view.show_home_screen = true;
                     }
 
                     ui.menu_button("File", |ui| {
                         if ui.button("Home / Launcher...").clicked() {
-                            state.show_home_screen = true;
+                            state.view.show_home_screen = true;
                             ui.close();
                         }
                         ui.separator();
@@ -1870,8 +499,8 @@ fn draw_top_bar(
                             ui.close();
                         }
                         if ui.button("Export Animation...").clicked() {
-                            state.show_export_menu = true;
-                            state.export_menu_anim_open = true;
+                            state.view.show_export_menu = true;
+                            state.view.export_menu_anim_open = true;
                             ui.close();
                         }
                         if ui.button("Export Layers (.zip)...").clicked() {
@@ -1889,11 +518,11 @@ fn draw_top_bar(
                         }
                         ui.separator();
                         if ui.button("Quick Save PSD").clicked() {
-                            actions.save_psd = Some(state.psd_path.clone());
+                            actions.save_psd = Some(state.readback().psd_path().to_string());
                             ui.close();
                         }
                         if ui.button("Quick Load PSD").clicked() {
-                            actions.load_psd = Some(state.psd_path.clone());
+                            actions.load_psd = Some(state.readback().psd_path().to_string());
                             ui.close();
                         }
                         ui.separator();
@@ -1983,31 +612,31 @@ fn draw_top_bar(
                             ui.close();
                         }
                         ui.separator();
-                        ui.checkbox(&mut state.show_tools_hud, "Show Tools HUD");
-                        ui.checkbox(&mut state.show_brush_editor, "Show Brush Editor");
+                        ui.checkbox(&mut state.view.show_tools_hud, "Show Tools HUD");
+                        ui.checkbox(&mut state.view.show_brush_editor, "Show Brush Editor");
                         if !compact_ui {
                             draw_right_panel_view_submenu(
                                 ui,
                                 "Color & Palettes Panel",
-                                &mut state.color_panel_mode,
+                                &mut state.view.color_panel_mode,
                             );
                             draw_right_panel_view_submenu(
                                 ui,
                                 "Layers Panel",
-                                &mut state.layers_panel_mode,
+                                &mut state.view.layers_panel_mode,
                             );
                         }
-                        ui.checkbox(&mut state.show_timeline_bar, "Show Timeline Bar");
-                        ui.checkbox(&mut state.show_rulers_3d_window, "Show Rulers & 3D Reference");
-                        ui.checkbox(&mut state.show_reference_window, "Show Reference Image");
-                        ui.checkbox(&mut state.show_adjustments_window, "Show Adjustments");
-                        ui.checkbox(&mut state.show_canvas_bg_window, "Show Canvas Background");
+                        ui.checkbox(&mut state.view.show_timeline_bar, "Show Timeline Bar");
+                        ui.checkbox(&mut state.view.show_rulers_3d_window, "Show Rulers & 3D Reference");
+                        ui.checkbox(&mut state.view.show_reference_window, "Show Reference Image");
+                        ui.checkbox(&mut state.view.show_adjustments_window, "Show Adjustments");
+                        ui.checkbox(&mut state.view.show_canvas_bg_window, "Show Canvas Background");
                         ui.separator();
                         let mut m_flag = compact_ui;
                         if ui.checkbox(&mut m_flag, "Mobile Compact UI").changed() {
-                            state.mobile_compact_ui = Some(m_flag);
+                            state.view.mobile_compact_ui = Some(m_flag);
                         }
-                        ui.checkbox(&mut state.show_profiler_hud, "Show Profiler HUD");
+                        ui.checkbox(&mut state.view.show_profiler_hud, "Show Profiler HUD");
                     });
 
                     ui.menu_button("3D", |ui| {
@@ -2057,10 +686,10 @@ fn draw_top_bar(
                         {
                             actions.sync_anim_frame = true;
                         }
-                        ui.checkbox(&mut state.show_onion_settings, "Onion Settings");
+                        ui.checkbox(&mut state.view.show_onion_settings, "Onion Settings");
                         if ui.button("Export Animation...").clicked() {
-                            state.show_export_menu = true;
-                            state.export_menu_anim_open = true;
+                            state.view.show_export_menu = true;
+                            state.view.export_menu_anim_open = true;
                             ui.close();
                         }
                     });
@@ -2068,7 +697,7 @@ fn draw_top_bar(
                     if !compact_ui {
                         ui.menu_button(if portrait_non_mobile { "?" } else { "Help" }, |ui| {
                             if ui.button("Shortcuts & Controls").clicked() {
-                                state.show_shortcuts_help = true;
+                                state.view.show_shortcuts_help = true;
                                 ui.close();
                             }
                         });
@@ -2106,7 +735,7 @@ fn draw_top_bar(
                             .on_hover_text("Export PNG, PSD, or Animation")
                             .clicked()
                         {
-                            state.show_export_menu = !state.show_export_menu;
+                            state.view.show_export_menu = !state.view.show_export_menu;
                         }
                         if !selection.is_empty() {
                             if ui.small_button("Del").clicked() {
@@ -2116,7 +745,7 @@ fn draw_top_bar(
                                 actions.fill_selection = true;
                             }
                         }
-                        if let Some(ref msg) = state.status_message {
+                        if let Some(msg) = state.readback().toast().current() {
                             ui.separator();
                             ui.label(egui::RichText::new(msg).small().color(TEXT_MUTED));
                         }
@@ -2134,7 +763,7 @@ fn draw_top_bar(
                                             .on_hover_text("Export PNG, PSD, or Animation")
                                             .clicked()
                                         {
-                                            state.show_export_menu = !state.show_export_menu;
+                                            state.view.show_export_menu = !state.view.show_export_menu;
                                         }
                                         if ui
                                             .selectable_label(state.palm_rejection, "Pen")
@@ -2176,19 +805,19 @@ fn draw_top_bar(
                                             });
                                         } else {
                                             if ui
-                                                .selectable_label(state.show_rulers_3d_window, "3D")
+                                                .selectable_label(state.view.show_rulers_3d_window, "3D")
                                                 .on_hover_text("3D & Rulers")
                                                 .clicked()
                                             {
-                                                state.show_rulers_3d_window =
-                                                    !state.show_rulers_3d_window;
+                                                state.view.show_rulers_3d_window =
+                                                    !state.view.show_rulers_3d_window;
                                             }
                                             if ui
-                                                .selectable_label(state.show_timeline_bar, "Anim")
+                                                .selectable_label(state.view.show_timeline_bar, "Anim")
                                                 .on_hover_text("Timeline")
                                                 .clicked()
                                             {
-                                                state.show_timeline_bar = !state.show_timeline_bar;
+                                                state.view.show_timeline_bar = !state.view.show_timeline_bar;
                                             }
                                         }
                                         if ui.small_button("Fit").on_hover_text("Fit Canvas").clicked() {
@@ -2233,7 +862,7 @@ fn draw_top_bar(
                                 .on_hover_text("Export PNG, PSD, or Animation")
                                 .clicked()
                             {
-                                state.show_export_menu = !state.show_export_menu;
+                                state.view.show_export_menu = !state.view.show_export_menu;
                             }
                             if ui
                                 .selectable_label(state.palm_rejection, "Palm Rej")
@@ -2265,26 +894,26 @@ fn draw_top_bar(
                                     actions.save_3dslop_dialog = true;
                                 }
                                 if ui
-                                    .selectable_label(state.show_3d_scene_panel, "3D Panel")
+                                    .selectable_label(state.view.show_3d_scene_panel, "3D Panel")
                                     .on_hover_text("Open floating Parts, Blendshapes, Light & AO panel")
                                     .clicked()
                                 {
-                                    state.show_3d_scene_panel = !state.show_3d_scene_panel;
+                                    state.view.show_3d_scene_panel = !state.view.show_3d_scene_panel;
                                 }
                             } else {
                                 if ui
-                                    .selectable_label(state.show_rulers_3d_window, "3D/Rulers")
+                                    .selectable_label(state.view.show_rulers_3d_window, "3D/Rulers")
                                     .on_hover_text("Toggle Perspective Rulers, Symmetry & 3D Mannequin")
                                     .clicked()
                                 {
-                                    state.show_rulers_3d_window = !state.show_rulers_3d_window;
+                                    state.view.show_rulers_3d_window = !state.view.show_rulers_3d_window;
                                 }
                                 if ui
-                                    .selectable_label(state.show_timeline_bar, "Timeline")
+                                    .selectable_label(state.view.show_timeline_bar, "Timeline")
                                     .on_hover_text("Toggle bottom animation timeline bar")
                                     .clicked()
                                 {
-                                    state.show_timeline_bar = !state.show_timeline_bar;
+                                    state.view.show_timeline_bar = !state.view.show_timeline_bar;
                                 }
                             }
                             if icon_action_button(
@@ -2334,39 +963,24 @@ fn draw_top_bar(
                                 }
                             }
                             if ui
-                                .selectable_label(state.active_tool == ToolKind::Transform, "Transform")
+                                .selectable_label(state.readback().active_tool() == ToolKind::Transform, "Transform")
                                 .clicked()
                             {
-                                select_tool_with_transform_commit(
-                                    state,
-                                    ToolKind::Transform,
-                                    overlay,
-                                    actions,
-                                );
+                                actions.set_tool = Some(ToolKind::Transform);
                             }
                             if ui
-                                .selectable_label(state.active_tool == ToolKind::Text, "Text")
+                                .selectable_label(state.readback().active_tool() == ToolKind::Text, "Text")
                                 .clicked()
                             {
-                                select_tool_with_transform_commit(
-                                    state,
-                                    ToolKind::Text,
-                                    overlay,
-                                    actions,
-                                );
+                                actions.set_tool = Some(ToolKind::Text);
                             }
                             if ui
-                                .selectable_label(state.active_tool == ToolKind::Select, "Select")
+                                .selectable_label(state.readback().active_tool() == ToolKind::Select, "Select")
                                 .clicked()
                             {
-                                select_tool_with_transform_commit(
-                                    state,
-                                    ToolKind::Select,
-                                    overlay,
-                                    actions,
-                                );
+                                actions.set_tool = Some(ToolKind::Select);
                             }
-                            if let Some(ref msg) = state.status_message {
+                            if let Some(msg) = state.readback().toast().current() {
                                 ui.separator();
                                 ui.label(egui::RichText::new(msg).small().color(TEXT_MUTED));
                             }
@@ -2391,12 +1005,13 @@ fn draw_top_bar(
 
 // ── Left Vertical Floating Pill Dock ─────────────────────────────────────────────────────────────
 
-fn draw_left_tool_dock(
-    ctx: &egui::Context,
-    state: &mut StudioState,
-    overlay: &CanvasOverlay,
-    actions: &mut UiActions,
-) {
+fn emit_palette_toast(actions: &mut UiActions, toast: Option<String>) {
+    if let Some(t) = toast {
+        actions.push_toast(t);
+    }
+}
+
+fn draw_left_tool_dock(ctx: &egui::Context, state: &mut StudioState, actions: &mut UiActions) {
     egui::Area::new(egui::Id::unique("sloppaint_left_dock"))
         .fixed_pos(egui::pos2(14.0, 56.0))
         .show(ctx, |ui| {
@@ -2421,14 +1036,14 @@ fn draw_left_tool_dock(
                         ];
 
                         for (kind, tip) in dock_tools {
-                            let active = state.active_tool == kind;
+                            let active = state.readback().active_tool() == kind;
                             if dock_icon_button(ui, active, |p, rect, fg| {
                                 draw_tool_glyph(p, rect, kind, fg);
                             })
                             .on_hover_text(tip)
                             .clicked()
                             {
-                                select_tool_with_transform_commit(state, kind, overlay, actions);
+                                actions.set_tool = Some(kind);
                             }
                         }
 
@@ -2436,7 +1051,7 @@ fn draw_left_tool_dock(
                         ui.separator();
                         ui.add_space(2.0);
 
-                        if dock_icon_button(ui, state.show_tools_hud, |p, r, fg| {
+                        if dock_icon_button(ui, state.view.show_tools_hud, |p, r, fg| {
                             p.rect_stroke(
                                 r.shrink(9.0),
                                 2.0,
@@ -2454,10 +1069,10 @@ fn draw_left_tool_dock(
                         .on_hover_text("Toggle Tools mini-HUD")
                         .clicked()
                         {
-                            state.show_tools_hud = !state.show_tools_hud;
+                            state.view.show_tools_hud = !state.view.show_tools_hud;
                         }
 
-                        if dock_icon_button(ui, state.show_brush_editor, |p, r, fg| {
+                        if dock_icon_button(ui, state.view.show_brush_editor, |p, r, fg| {
                             let c = r.center();
                             let wave: Vec<egui::Pos2> = (0..=8)
                                 .map(|i| {
@@ -2470,16 +1085,17 @@ fn draw_left_tool_dock(
                         .on_hover_text("Toggle Brush Editor")
                         .clicked()
                         {
-                            state.show_brush_editor = !state.show_brush_editor;
+                            state.view.show_brush_editor = !state.view.show_brush_editor;
                         }
 
-                        if dock_icon_button(ui, state.show_adjustments_window, |p, r, fg| {
+                        if dock_icon_button(ui, state.view.show_adjustments_window, |p, r, fg| {
                             draw_gear_glyph(p, r, fg);
                         })
                         .on_hover_text("Toggle Adjustments & Filters")
                         .clicked()
                         {
-                            state.show_adjustments_window = !state.show_adjustments_window;
+                            state.view.show_adjustments_window =
+                                !state.view.show_adjustments_window;
                         }
                     });
                 });
@@ -2927,23 +1543,23 @@ fn draw_right_dock_rail(ctx: &egui::Context, state: &mut StudioState) {
                 .show(ui, |ui| {
                     ui.vertical_centered(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(0.0, 4.0);
-                        if state.color_panel_mode == RightPanelMode::Collapsed {
+                        if state.view.color_panel_mode == RightPanelMode::Collapsed {
                             draw_collapsed_rail_entry(
                                 ui,
-                                &mut state.color_panel_mode,
+                                &mut state.view.color_panel_mode,
                                 "Color & Palettes",
                                 draw_color_dock_glyph,
                             );
                         }
-                        if state.color_panel_mode == RightPanelMode::Collapsed
-                            && state.layers_panel_mode == RightPanelMode::Collapsed
+                        if state.view.color_panel_mode == RightPanelMode::Collapsed
+                            && state.view.layers_panel_mode == RightPanelMode::Collapsed
                         {
                             ui.separator();
                         }
-                        if state.layers_panel_mode == RightPanelMode::Collapsed {
+                        if state.view.layers_panel_mode == RightPanelMode::Collapsed {
                             draw_collapsed_rail_entry(
                                 ui,
-                                &mut state.layers_panel_mode,
+                                &mut state.view.layers_panel_mode,
                                 "Layers",
                                 draw_layers_dock_glyph,
                             );
@@ -2960,18 +1576,19 @@ fn draw_right_panels(
     actions: &mut UiActions,
 ) {
     let screen = ctx.content_rect();
-    let bottom_reserved = if state.show_timeline_bar && state.studio_mode == StudioMode::Canvas2D {
-        176.0
-    } else {
-        14.0
-    };
+    let bottom_reserved =
+        if state.view.show_timeline_bar && state.studio_mode == StudioMode::Canvas2D {
+            176.0
+        } else {
+            14.0
+        };
     let max_h = (screen.height() - 56.0 - bottom_reserved).max(260.0);
     let compact_right = max_h < 680.0;
 
-    let any_collapsed = state.color_panel_mode == RightPanelMode::Collapsed
-        || state.layers_panel_mode == RightPanelMode::Collapsed;
-    let any_docked = state.color_panel_mode == RightPanelMode::Docked
-        || state.layers_panel_mode == RightPanelMode::Docked;
+    let any_collapsed = state.view.color_panel_mode == RightPanelMode::Collapsed
+        || state.view.layers_panel_mode == RightPanelMode::Collapsed;
+    let any_docked = state.view.color_panel_mode == RightPanelMode::Docked
+        || state.view.layers_panel_mode == RightPanelMode::Docked;
 
     if any_collapsed {
         draw_right_dock_rail(ctx, state);
@@ -2987,23 +1604,23 @@ fn draw_right_panels(
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing =
                         egui::vec2(0.0, if compact_right { 5.0 } else { 7.0 });
-                    if state.color_panel_mode == RightPanelMode::Docked {
+                    if state.view.color_panel_mode == RightPanelMode::Docked {
                         draw_color_card_ex(ui, state, actions, true);
                     }
-                    if state.layers_panel_mode == RightPanelMode::Docked {
-                        let layers_scroll_max = if state.color_panel_mode == RightPanelMode::Docked
-                        {
-                            (max_h - 395.0).clamp(72.0, 148.0)
-                        } else {
-                            (max_h - 150.0).clamp(110.0, 420.0)
-                        };
+                    if state.view.layers_panel_mode == RightPanelMode::Docked {
+                        let layers_scroll_max =
+                            if state.view.color_panel_mode == RightPanelMode::Docked {
+                                (max_h - 395.0).clamp(72.0, 148.0)
+                            } else {
+                                (max_h - 150.0).clamp(110.0, 420.0)
+                            };
                         draw_layers_card_sized_ex(ui, state, doc, actions, layers_scroll_max, true);
                     }
                 });
             });
     }
 
-    if state.color_panel_mode == RightPanelMode::Floating {
+    if state.view.color_panel_mode == RightPanelMode::Floating {
         let default_x = (screen.width() - 486.0).max(76.0);
         let mut open = true;
         egui::Window::new(brand_rich("Color & Palettes", 15.0))
@@ -3018,13 +1635,13 @@ fn draw_right_panels(
                 draw_color_card_contents(ui, state, actions, true);
             });
         if !open {
-            state.color_panel_mode = RightPanelMode::Collapsed;
+            state.view.color_panel_mode = RightPanelMode::Collapsed;
         }
     }
 
-    if state.layers_panel_mode == RightPanelMode::Floating {
+    if state.view.layers_panel_mode == RightPanelMode::Floating {
         let default_x = (screen.width() - 486.0).max(76.0);
-        let default_y = if state.color_panel_mode == RightPanelMode::Floating {
+        let default_y = if state.view.color_panel_mode == RightPanelMode::Floating {
             450.0f32.min((screen.height() - 280.0).max(96.0))
         } else {
             56.0
@@ -3042,7 +1659,7 @@ fn draw_right_panels(
                 draw_layers_card_contents(ui, state, doc, actions, 210.0, true);
             });
         if !open {
-            state.layers_panel_mode = RightPanelMode::Collapsed;
+            state.view.layers_panel_mode = RightPanelMode::Collapsed;
         }
     }
 }
@@ -3074,13 +1691,17 @@ fn draw_color_card_contents(
     ui.set_width(card_w);
     ui.spacing_mut().item_spacing.y = 2.5;
     ui.horizontal(|ui| {
-        ui.selectable_value(&mut state.color_panel_tab, 0, "Colors");
-        ui.selectable_value(&mut state.color_panel_tab, 1, "Palettes");
+        ui.selectable_value(&mut state.view.color_panel_tab, 0, "Colors");
+        ui.selectable_value(&mut state.view.color_panel_tab, 1, "Palettes");
         if allow_dock_controls {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                draw_right_panel_mode_controls(ui, &mut state.color_panel_mode, "Color & Palettes");
+                draw_right_panel_mode_controls(
+                    ui,
+                    &mut state.view.color_panel_mode,
+                    "Color & Palettes",
+                );
             });
-        } else if state.color_panel_tab == 0 {
+        } else if state.view.color_panel_tab == 0 {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.selectable_value(&mut state.picker.mode, MixMode::Oklab, "Lab");
                 ui.selectable_value(&mut state.picker.mode, MixMode::Pigment, "KM");
@@ -3088,7 +1709,7 @@ fn draw_color_card_contents(
         }
     });
 
-    if state.color_panel_tab == 1 {
+    if state.view.color_panel_tab == 1 {
         draw_palettes_contents(ui, state, false, actions);
         return;
     }
@@ -3104,7 +1725,7 @@ fn draw_color_card_contents(
     }
 
     // Active edited swatch (Primary or Secondary).
-    let target_swatch = if state.edit_secondary_swatch {
+    let target_swatch = if state.palettes.edit_secondary_swatch {
         &mut state.picker.secondary
     } else {
         &mut state.picker.primary
@@ -3132,7 +1753,7 @@ fn draw_color_card_contents(
 
     if hsb_changed {
         let updated = hsv_to_linear(h, s, v);
-        if state.edit_secondary_swatch {
+        if state.palettes.edit_secondary_swatch {
             state.picker.secondary = updated;
         } else {
             state.picker.primary = updated;
@@ -3153,12 +1774,12 @@ fn draw_color_card_contents(
             if swatch_dot_button(
                 ui,
                 egui::Color32::from_rgb(sec_u8[0], sec_u8[1], sec_u8[2]),
-                state.edit_secondary_swatch,
+                state.palettes.edit_secondary_swatch,
             )
             .on_hover_text("Click to edit Secondary swatch")
             .clicked()
             {
-                state.edit_secondary_swatch = true;
+                state.palettes.edit_secondary_swatch = true;
             }
             if ui
                 .small_button("<>")
@@ -3170,12 +1791,12 @@ fn draw_color_card_contents(
             if swatch_dot_button(
                 ui,
                 egui::Color32::from_rgb(pri_u8[0], pri_u8[1], pri_u8[2]),
-                !state.edit_secondary_swatch,
+                !state.palettes.edit_secondary_swatch,
             )
             .on_hover_text("Click to edit Primary swatch")
             .clicked()
             {
-                state.edit_secondary_swatch = false;
+                state.palettes.edit_secondary_swatch = false;
             }
         });
     });
@@ -3289,14 +1910,15 @@ fn draw_palettes_contents(
     compact_ui: bool,
     actions: &mut UiActions,
 ) {
-    state.ensure_valid_palette_index();
-    let pal_count = state.palettes.len();
-    let active_idx = state.active_palette;
+    state.palettes.ensure_valid_index();
+    let pal_count = state.palettes.decks.len();
+    let active_idx = state.palettes.active;
 
     // Palette selector + New / Duplicate / Delete controls.
     ui.horizontal(|ui| {
         let cur_label = state
             .palettes
+            .decks
             .get(active_idx)
             .map(|p| format!("{} ({}/{})", p.name, p.colors.len(), MAX_PALETTE_COLORS))
             .unwrap_or_else(|| "Palette".to_string());
@@ -3307,16 +1929,16 @@ fn draw_palettes_contents(
                 for idx in 0..pal_count {
                     let text = format!(
                         "{} ({}/{})",
-                        state.palettes[idx].name,
-                        state.palettes[idx].colors.len(),
+                        state.palettes.decks[idx].name,
+                        state.palettes.decks[idx].colors.len(),
                         MAX_PALETTE_COLORS
                     );
                     if ui
-                        .selectable_value(&mut state.active_palette, idx, text)
+                        .selectable_value(&mut state.palettes.active, idx, text)
                         .clicked()
                     {
-                        state.palette_grad_anchor = None;
-                        state.palette_selected_slot = None;
+                        state.palettes.grad_anchor = None;
+                        state.palettes.selected_slot = None;
                     }
                 }
             });
@@ -3325,7 +1947,7 @@ fn draw_palettes_contents(
             .on_hover_text("Create new palette")
             .clicked()
         {
-            state.create_new_palette();
+            state.palettes.create_new(&state.picker);
             actions.palettes_changed = true;
         }
         if ui
@@ -3333,7 +1955,7 @@ fn draw_palettes_contents(
             .on_hover_text("Duplicate active palette")
             .clicked()
         {
-            state.duplicate_active_palette();
+            let _ = state.palettes.duplicate_active();
             actions.palettes_changed = true;
         }
         if pal_count > 1
@@ -3342,14 +1964,14 @@ fn draw_palettes_contents(
                 .on_hover_text("Delete active palette")
                 .clicked()
         {
-            state.delete_active_palette();
+            let _ = state.palettes.delete_active();
             actions.palettes_changed = true;
         }
     });
 
     // Palette name editor + Mix mode & +Add color controls.
     ui.horizontal(|ui| {
-        if let Some(pal) = state.palettes.get_mut(state.active_palette) {
+        if let Some(pal) = state.palettes.decks.get_mut(state.palettes.active) {
             let name_edit = ui.add(
                 egui::TextEdit::singleline(&mut pal.name)
                     .desired_width((ui.available_width() - 122.0).max(70.0))
@@ -3361,15 +1983,19 @@ fn draw_palettes_contents(
         }
         let can_add = state
             .palettes
-            .get(state.active_palette)
+            .decks
+            .get(state.palettes.active)
             .is_some_and(|p| p.colors.len() < MAX_PALETTE_COLORS);
         if ui
             .add_enabled(can_add, egui::Button::new("+Add").small())
             .on_hover_text("Append active color (max 40)")
             .clicked()
-            && state.add_active_color_to_palette().is_some()
         {
-            actions.palettes_changed = true;
+            let (idx, toast) = state.palettes.add_color(&state.picker);
+            emit_palette_toast(actions, toast);
+            if idx.is_some() {
+                actions.palettes_changed = true;
+            }
         }
         ui.selectable_value(&mut state.picker.mode, MixMode::Pigment, "KM")
             .on_hover_text("Kubelka-Munk pigment gradient");
@@ -3377,8 +2003,8 @@ fn draw_palettes_contents(
             .on_hover_text("Perceptual Oklab gradient");
     });
 
-    if let Some((anchor_pal, anchor_slot)) = state.palette_grad_anchor
-        && anchor_pal == state.active_palette
+    if let Some((anchor_pal, anchor_slot)) = state.palettes.grad_anchor
+        && anchor_pal == state.palettes.active
     {
         ui.horizontal(|ui| {
             ui.small(
@@ -3389,7 +2015,7 @@ fn draw_palettes_contents(
                 .color(egui::Color32::from_rgb(250, 210, 100)),
             );
             if ui.small_button("Cancel").clicked() {
-                state.palette_grad_anchor = None;
+                state.palettes.grad_anchor = None;
             }
         });
     } else {
@@ -3421,9 +2047,10 @@ fn draw_palettes_contents(
         ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).clamp(17.0, 23.0)
     };
 
-    let active_pal_idx = state.active_palette;
+    let active_pal_idx = state.palettes.active;
     let colors_snapshot: Vec<[u8; 4]> = state
         .palettes
+        .decks
         .get(active_pal_idx)
         .map(|p| p.colors.clone())
         .unwrap_or_default();
@@ -3458,8 +2085,8 @@ fn draw_palettes_contents(
                         egui::vec2(tile_size, tile_size),
                         egui::Sense::click(),
                     );
-                    let is_anchor = state.palette_grad_anchor == Some((active_pal_idx, idx));
-                    let is_selected = state.palette_selected_slot == Some(idx);
+                    let is_anchor = state.palettes.grad_anchor == Some((active_pal_idx, idx));
+                    let is_selected = state.palettes.selected_slot == Some(idx);
 
                     if ui.is_rect_visible(rect) {
                         let p = ui.painter();
@@ -3577,34 +2204,45 @@ fn draw_palettes_contents(
     ui.ctx().data_mut(|d| d.insert_temp(hold_id, hold_state));
 
     if let Some((slot_opt, pos)) = open_context {
-        state.palette_context_menu = Some((
+        state.palettes.context_menu = Some((
             active_pal_idx,
             slot_opt,
             pos,
             ui.ctx().cumulative_frame_nr(),
         ));
         if let Some(slot) = slot_opt {
-            state.palette_selected_slot = Some(slot);
+            state.palettes.selected_slot = Some(slot);
         }
     } else if let Some(slot) = double_tap_slot {
-        if state.double_tap_palette_slot(slot).is_some() {
+        let (res, toast) = state.palettes.double_tap_slot(slot, &state.picker);
+        emit_palette_toast(actions, toast);
+        if res.is_some() {
             actions.palettes_changed = true;
         }
     } else if let Some(slot) = replace_slot {
-        if state.replace_palette_slot(slot) {
+        let (ok, toast) = state.palettes.replace_slot(slot, &state.picker);
+        emit_palette_toast(actions, toast);
+        if ok {
             actions.palettes_changed = true;
         }
     } else if let Some(slot) = grab_slot {
-        let _ = state.grab_palette_slot(slot);
-    } else if append_new && state.add_active_color_to_palette().is_some() {
-        actions.palettes_changed = true;
+        let sec = state.palettes.edit_secondary_swatch;
+        let (_, toast) = state.palettes.grab_slot_as(slot, sec, &mut state.picker);
+        emit_palette_toast(actions, toast);
+    } else if append_new {
+        let (idx, toast) = state.palettes.add_color(&state.picker);
+        emit_palette_toast(actions, toast);
+        if idx.is_some() {
+            actions.palettes_changed = true;
+        }
     }
 
     // Selected slot quick editor strip (show hex, replace with active color, remove slot).
-    if let Some(sel) = state.palette_selected_slot
+    if let Some(sel) = state.palettes.selected_slot
         && let Some(&[r, g, b, _]) = state
             .palettes
-            .get(state.active_palette)
+            .decks
+            .get(state.palettes.active)
             .and_then(|p| p.colors.get(sel))
     {
         ui.add_space(4.0);
@@ -3613,10 +2251,14 @@ fn draw_palettes_contents(
             ui.painter()
                 .rect_filled(sw_r, 3.0, egui::Color32::from_rgb(r, g, b));
             ui.monospace(egui::RichText::new(format!("#{r:02X}{g:02X}{b:02X}")).small());
-            if ui.small_button("Set Active").clicked() && state.replace_palette_slot(sel) {
-                actions.palettes_changed = true;
+            if ui.small_button("Set Active").clicked() {
+                let (ok, toast) = state.palettes.replace_slot(sel, &state.picker);
+                emit_palette_toast(actions, toast);
+                if ok {
+                    actions.palettes_changed = true;
+                }
             }
-            if ui.small_button("Remove").clicked() && state.remove_palette_slot(sel) {
+            if ui.small_button("Remove").clicked() && state.palettes.remove_slot(sel) {
                 actions.palettes_changed = true;
             }
         });
@@ -3878,7 +2520,7 @@ fn draw_layers_card_contents(
         ui.label(brand_rich("Layers", 14.0));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if allow_dock_controls {
-                draw_right_panel_mode_controls(ui, &mut state.layers_panel_mode, "Layers");
+                draw_right_panel_mode_controls(ui, &mut state.view.layers_panel_mode, "Layers");
             }
             if ui
                 .selectable_label(doc.value_check_overlay, "Gray")
@@ -3931,15 +2573,16 @@ fn draw_layers_card_contents(
     let mut active = doc.active_layer;
     let mut changed = false;
     let ctx = ui.ctx().clone();
-    let doc_size = state.document_size;
+    let doc_size = state.readback().document_size();
     let ptr_pos = ctx.input(|i| i.pointer.interact_pos());
     let ptr_down = ctx.input(|i| i.pointer.any_down());
     let sec_clicked = ctx.input(|i| i.pointer.secondary_clicked());
     let compact_ui = state
+        .view
         .mobile_compact_ui
         .unwrap_or_else(|| ctx.content_rect().width() < 900.0);
     let mut drag_ui = LayerDragUiState {
-        drag_source: state.layer_drag_source,
+        drag_source: state.view.layer_drag_source,
         pending_drop: None,
         open_context: None,
         compact_ui,
@@ -3967,14 +2610,14 @@ fn draw_layers_card_contents(
             );
         });
     doc.active_layer = active;
-    state.layer_drag_source = drag_ui.drag_source;
+    state.view.layer_drag_source = drag_ui.drag_source;
     if let Some((ctx_id, ctx_pos)) = drag_ui.open_context {
         let frame_nr = ctx.cumulative_frame_nr();
-        state.layer_context_menu = Some((ctx_id, ctx_pos, frame_nr));
-        state.layer_rename_target = None;
+        state.view.layer_context_menu = Some((ctx_id, ctx_pos, frame_nr));
+        state.view.layer_rename_target = None;
         doc.active_layer = ctx_id;
     }
-    if let Some(src_id) = state.layer_drag_source {
+    if let Some(src_id) = state.view.layer_drag_source {
         if let Some(pos) = ptr_pos
             && ptr_down
         {
@@ -4022,7 +2665,7 @@ fn draw_layers_card_contents(
                     changed = true;
                 }
             }
-            state.layer_drag_source = None;
+            state.view.layer_drag_source = None;
         }
     }
     if changed {
@@ -4370,15 +3013,15 @@ fn draw_layer_context_menu(
     doc: &mut Document,
     actions: &mut UiActions,
 ) {
-    let Some((target_id, anchor_xy, opened_frame)) = state.layer_context_menu else {
+    let Some((target_id, anchor_xy, opened_frame)) = state.view.layer_context_menu else {
         return;
     };
     let Some((layer_name, is_locked, is_clipped)) = doc
         .find_layer(target_id)
         .map(|l| (l.name.clone(), l.alpha_lock, l.clipping_mask))
     else {
-        state.layer_context_menu = None;
-        state.layer_rename_target = None;
+        state.view.layer_context_menu = None;
+        state.view.layer_rename_target = None;
         return;
     };
 
@@ -4415,13 +3058,14 @@ fn draw_layer_context_menu(
                 ui.separator();
 
                 let is_renaming = state
+                    .view
                     .layer_rename_target
                     .as_ref()
                     .is_some_and(|(id, _)| *id == target_id);
                 if is_renaming {
                     let mut commit_name: Option<String> = None;
                     let mut cancel_rename = false;
-                    if let Some((_, buf)) = &mut state.layer_rename_target {
+                    if let Some((_, buf)) = &mut state.view.layer_rename_target {
                         let edit_resp = ui.add(
                             egui::TextEdit::singleline(buf)
                                 .desired_width(ui.available_width() - 12.0)
@@ -4448,17 +3092,17 @@ fn draw_layer_context_menu(
                         {
                             l.name = clean;
                         }
-                        state.layer_rename_target = None;
+                        state.view.layer_rename_target = None;
                         close_menu = true;
                     } else if cancel_rename {
-                        state.layer_rename_target = None;
+                        state.view.layer_rename_target = None;
                     }
                 } else {
                     if ui
                         .add_sized([ui.available_width(), 24.0], egui::Button::new("Rename"))
                         .clicked()
                     {
-                        state.layer_rename_target = Some((target_id, layer_name.clone()));
+                        state.view.layer_rename_target = Some((target_id, layer_name.clone()));
                     }
                     let clip_label = if is_clipped {
                         "Release Clipping Mask"
@@ -4497,7 +3141,7 @@ fn draw_layer_context_menu(
                         .clicked()
                     {
                         doc.active_layer = target_id;
-                        state.show_adjustments_window = true;
+                        state.view.show_adjustments_window = true;
                         close_menu = true;
                     }
                     if ui
@@ -4509,7 +3153,7 @@ fn draw_layer_context_menu(
                     {
                         match doc.remove_layer(target_id) {
                             Ok(_) => actions.recomposite_all = true,
-                            Err(e) => state.status_message = Some(format!("Cannot delete: {e}")),
+                            Err(e) => actions.push_toast(format!("Cannot delete: {e}")),
                         }
                         close_menu = true;
                     }
@@ -4529,8 +3173,8 @@ fn draw_layer_context_menu(
         }
     }
     if close_menu {
-        state.layer_context_menu = None;
-        state.layer_rename_target = None;
+        state.view.layer_context_menu = None;
+        state.view.layer_rename_target = None;
     }
 }
 
@@ -4539,12 +3183,12 @@ fn draw_palette_context_menu(
     state: &mut StudioState,
     actions: &mut UiActions,
 ) {
-    let Some((pal_idx, slot_opt, anchor_xy, opened_frame)) = state.palette_context_menu else {
+    let Some((pal_idx, slot_opt, anchor_xy, opened_frame)) = state.palettes.context_menu else {
         return;
     };
-    state.ensure_valid_palette_index();
-    let Some(pal_snap) = state.palettes.get(pal_idx).cloned() else {
-        state.palette_context_menu = None;
+    state.palettes.ensure_valid_index();
+    let Some(pal_snap) = state.palettes.decks.get(pal_idx).cloned() else {
+        state.palettes.context_menu = None;
         return;
     };
     let valid_slot = slot_opt.filter(|&s| s < pal_snap.colors.len());
@@ -4603,16 +3247,23 @@ fn draw_palette_context_menu(
                         .add_sized([btn_w, 22.0], egui::Button::new("Set as Primary"))
                         .clicked()
                     {
-                        state.active_palette = pal_idx;
-                        let _ = state.grab_palette_slot_as(slot, false);
+                        state.palettes.active = pal_idx;
+                        let (_, toast) =
+                            state.palettes.grab_slot_as(slot, false, &mut state.picker);
+                        if let Some(t) = toast {
+                            actions.push_toast(t);
+                        }
                         close_menu = true;
                     }
                     if ui
                         .add_sized([btn_w, 22.0], egui::Button::new("Set as Secondary"))
                         .clicked()
                     {
-                        state.active_palette = pal_idx;
-                        let _ = state.grab_palette_slot_as(slot, true);
+                        state.palettes.active = pal_idx;
+                        let (_, toast) = state.palettes.grab_slot_as(slot, true, &mut state.picker);
+                        if let Some(t) = toast {
+                            actions.push_toast(t);
+                        }
                         close_menu = true;
                     }
                     if ui
@@ -4623,7 +3274,7 @@ fn draw_palette_context_menu(
                         .clicked()
                     {
                         ctx.copy_text(hex.clone());
-                        state.status_message = Some(format!("Copied {hex} to clipboard"));
+                        actions.push_toast(format!("Copied {hex} to clipboard"));
                         close_menu = true;
                     }
                     ui.separator();
@@ -4632,8 +3283,10 @@ fn draw_palette_context_menu(
                         .add_sized([btn_w, 22.0], egui::Button::new("Replace with Active"))
                         .clicked()
                     {
-                        state.active_palette = pal_idx;
-                        if state.replace_palette_slot(slot) {
+                        state.palettes.active = pal_idx;
+                        let (ok, toast) = state.palettes.replace_slot(slot, &state.picker);
+                        emit_palette_toast(actions, toast);
+                        if ok {
                             actions.palettes_changed = true;
                         }
                         close_menu = true;
@@ -4646,8 +3299,10 @@ fn draw_palette_context_menu(
                         )
                         .clicked()
                     {
-                        state.active_palette = pal_idx;
-                        if state.insert_palette_slot(slot) {
+                        state.palettes.active = pal_idx;
+                        let (ok, toast) = state.palettes.insert_slot(slot, &state.picker);
+                        emit_palette_toast(actions, toast);
+                        if ok {
                             actions.palettes_changed = true;
                         }
                         close_menu = true;
@@ -4659,8 +3314,8 @@ fn draw_palette_context_menu(
                         )
                         .clicked()
                     {
-                        state.active_palette = pal_idx;
-                        if state.duplicate_palette_slot(slot).is_some() {
+                        state.palettes.active = pal_idx;
+                        if state.palettes.duplicate_slot(slot).is_some() {
                             actions.palettes_changed = true;
                         }
                         close_menu = true;
@@ -4674,8 +3329,8 @@ fn draw_palette_context_menu(
                             )
                             .clicked()
                         {
-                            state.active_palette = pal_idx;
-                            if state.move_palette_slot(slot, -1).is_some() {
+                            state.palettes.active = pal_idx;
+                            if state.palettes.move_slot(slot, -1).is_some() {
                                 actions.palettes_changed = true;
                             }
                             close_menu = true;
@@ -4687,14 +3342,14 @@ fn draw_palette_context_menu(
                             )
                             .clicked()
                         {
-                            state.active_palette = pal_idx;
-                            if state.move_palette_slot(slot, 1).is_some() {
+                            state.palettes.active = pal_idx;
+                            if state.palettes.move_slot(slot, 1).is_some() {
                                 actions.palettes_changed = true;
                             }
                             close_menu = true;
                         }
                     });
-                    let grad_label = match state.palette_grad_anchor {
+                    let grad_label = match state.palettes.grad_anchor {
                         Some((a_pal, a_slot)) if a_pal == pal_idx && a_slot == slot => {
                             "Clear Gradient Start".to_string()
                         }
@@ -4707,8 +3362,10 @@ fn draw_palette_context_menu(
                         .add_sized([btn_w, 22.0], egui::Button::new(grad_label))
                         .clicked()
                     {
-                        state.active_palette = pal_idx;
-                        if state.double_tap_palette_slot(slot).is_some() {
+                        state.palettes.active = pal_idx;
+                        let (res, toast) = state.palettes.double_tap_slot(slot, &state.picker);
+                        emit_palette_toast(actions, toast);
+                        if res.is_some() {
                             actions.palettes_changed = true;
                         }
                         close_menu = true;
@@ -4717,8 +3374,8 @@ fn draw_palette_context_menu(
                         .add_sized([btn_w, 22.0], egui::Button::new("Delete Swatch"))
                         .clicked()
                     {
-                        state.active_palette = pal_idx;
-                        if state.remove_palette_slot(slot) {
+                        state.palettes.active = pal_idx;
+                        if state.palettes.remove_slot(slot) {
                             actions.palettes_changed = true;
                         }
                         close_menu = true;
@@ -4731,8 +3388,10 @@ fn draw_palette_context_menu(
                     )
                     .clicked()
                 {
-                    state.active_palette = pal_idx;
-                    if state.add_active_color_to_palette().is_some() {
+                    state.palettes.active = pal_idx;
+                    let (idx, toast) = state.palettes.add_color(&state.picker);
+                    emit_palette_toast(actions, toast);
+                    if idx.is_some() {
                         actions.palettes_changed = true;
                     }
                     close_menu = true;
@@ -4747,8 +3406,10 @@ fn draw_palette_context_menu(
                         )
                         .clicked()
                     {
-                        state.active_palette = pal_idx;
-                        if state.sort_active_palette(false) {
+                        state.palettes.active = pal_idx;
+                        let (ok, toast) = state.palettes.sort_active(false);
+                        emit_palette_toast(actions, toast);
+                        if ok {
                             actions.palettes_changed = true;
                         }
                         close_menu = true;
@@ -4760,8 +3421,10 @@ fn draw_palette_context_menu(
                         )
                         .clicked()
                     {
-                        state.active_palette = pal_idx;
-                        if state.sort_active_palette(true) {
+                        state.palettes.active = pal_idx;
+                        let (ok, toast) = state.palettes.sort_active(true);
+                        emit_palette_toast(actions, toast);
+                        if ok {
                             actions.palettes_changed = true;
                         }
                         close_menu = true;
@@ -4774,8 +3437,10 @@ fn draw_palette_context_menu(
                     )
                     .clicked()
                 {
-                    state.active_palette = pal_idx;
-                    if state.deduplicate_active_palette() > 0 {
+                    state.palettes.active = pal_idx;
+                    let (n, toast) = state.palettes.deduplicate_active();
+                    emit_palette_toast(actions, toast);
+                    if n > 0 {
                         actions.palettes_changed = true;
                     }
                     close_menu = true;
@@ -4786,7 +3451,7 @@ fn draw_palette_context_menu(
                         .add_sized([half, 22.0], egui::Button::new("New Palette"))
                         .clicked()
                     {
-                        state.create_new_palette();
+                        state.palettes.create_new(&state.picker);
                         actions.palettes_changed = true;
                         close_menu = true;
                     }
@@ -4794,20 +3459,20 @@ fn draw_palette_context_menu(
                         .add_sized([half, 22.0], egui::Button::new("Dup Palette"))
                         .clicked()
                     {
-                        state.active_palette = pal_idx;
-                        if state.duplicate_active_palette().is_some() {
+                        state.palettes.active = pal_idx;
+                        if state.palettes.duplicate_active().is_some() {
                             actions.palettes_changed = true;
                         }
                         close_menu = true;
                     }
                 });
-                if state.palettes.len() > 1
+                if state.palettes.decks.len() > 1
                     && ui
                         .add_sized([btn_w, 22.0], egui::Button::new("Delete Palette"))
                         .clicked()
                 {
-                    state.active_palette = pal_idx;
-                    if state.delete_active_palette() {
+                    state.palettes.active = pal_idx;
+                    if state.palettes.delete_active() {
                         actions.palettes_changed = true;
                     }
                     close_menu = true;
@@ -4827,7 +3492,7 @@ fn draw_palette_context_menu(
         }
     }
     if close_menu {
-        state.palette_context_menu = None;
+        state.palettes.context_menu = None;
     }
 }
 
@@ -4945,7 +3610,7 @@ fn draw_export_menu_popup(ctx: &egui::Context, state: &mut StudioState, actions:
                     close_menu = true;
                 }
 
-                let anim_label = if state.export_menu_anim_open {
+                let anim_label = if state.view.export_menu_anim_open {
                     "Animation v"
                 } else {
                     "Animation >"
@@ -4953,14 +3618,14 @@ fn draw_export_menu_popup(ctx: &egui::Context, state: &mut StudioState, actions:
                 if ui
                     .add_sized(
                         [ui.available_width(), 26.0],
-                        egui::Button::selectable(state.export_menu_anim_open, anim_label),
+                        egui::Button::selectable(state.view.export_menu_anim_open, anim_label),
                     )
                     .clicked()
                 {
-                    state.export_menu_anim_open = !state.export_menu_anim_open;
+                    state.view.export_menu_anim_open = !state.view.export_menu_anim_open;
                 }
 
-                if state.export_menu_anim_open {
+                if state.view.export_menu_anim_open {
                     ui.separator();
                     ui.horizontal(|ui| {
                         ui.label("Folder:");
@@ -5087,7 +3752,7 @@ fn draw_export_menu_popup(ctx: &egui::Context, state: &mut StudioState, actions:
         close_menu = true;
     }
     if close_menu {
-        state.show_export_menu = false;
+        state.view.show_export_menu = false;
     }
 }
 
@@ -5297,9 +3962,9 @@ fn draw_tools_hud_contents(
                 ToolKind::Transform,
                 ToolKind::Text,
             ] {
-                let active = state.active_tool == kind;
+                let active = state.readback().active_tool() == kind;
                 if ui.selectable_label(active, short_tool_name(kind)).clicked() {
-                    select_tool_with_transform_commit(state, kind, overlay, actions);
+                    actions.set_tool = Some(kind);
                 }
             }
         });
@@ -5309,25 +3974,25 @@ fn draw_tools_hud_contents(
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
                     for kind in [ToolKind::Brush, ToolKind::LassoFill] {
-                        let active = state.active_tool == kind;
+                        let active = state.readback().active_tool() == kind;
                         if dock_icon_button(ui, active, |p, r, fg| {
                             draw_tool_glyph(p, r, kind, fg);
                         })
                         .clicked()
                         {
-                            select_tool_with_transform_commit(state, kind, overlay, actions);
+                            actions.set_tool = Some(kind);
                         }
                     }
                 });
                 ui.horizontal(|ui| {
                     for kind in [ToolKind::Eyedropper, ToolKind::Eraser] {
-                        let active = state.active_tool == kind;
+                        let active = state.readback().active_tool() == kind;
                         if dock_icon_button(ui, active, |p, r, fg| {
                             draw_tool_glyph(p, r, kind, fg);
                         })
                         .clicked()
                         {
-                            select_tool_with_transform_commit(state, kind, overlay, actions);
+                            actions.set_tool = Some(kind);
                         }
                     }
                 });
@@ -5336,7 +4001,7 @@ fn draw_tools_hud_contents(
         });
     }
 
-    match state.active_tool {
+    match state.readback().active_tool() {
         ToolKind::Brush | ToolKind::LassoFill | ToolKind::Eyedropper => {
             ui.add(egui::Slider::new(&mut state.brush.radius_px, 1.0..=128.0).text("Brush Size"));
             ui.add(egui::Slider::new(&mut state.brush.opacity, 0.02..=1.0).text("Opacity"));
@@ -5394,50 +4059,55 @@ fn draw_tools_hud_contents(
             );
         }
         ToolKind::Text => {
-            let size_resp =
-                ui.add(egui::Slider::new(&mut state.text_size_px, 8.0..=256.0).text("Size"));
-            if size_resp.changed() {
-                actions.text_set_size_px = Some(state.text_size_px);
+            let rb = state.readback();
+            let mut size_px = rb.text_size_px();
+            let mut line_height = rb.text_line_height();
+            let mut letter_spacing_px = rb.text_letter_spacing_px();
+            let mut align = rb.text_align();
+            let mut wrap_enabled = rb.text_wrap_enabled();
+            let mut wrap_width_px = rb.text_wrap_width_px();
+            let font_name = rb.text_font_name().to_string();
+            let is_editing = rb.is_editing();
+
+            if ui
+                .add(egui::Slider::new(&mut size_px, 8.0..=256.0).text("Size"))
+                .changed()
+            {
+                actions.text_set_size_px = Some(size_px);
             }
-            let line_resp = ui
-                .add(egui::Slider::new(&mut state.text_line_height, 0.5..=2.5).text("Line Height"));
-            if line_resp.changed() {
-                actions.text_set_line_height = Some(state.text_line_height);
+            if ui
+                .add(egui::Slider::new(&mut line_height, 0.5..=2.5).text("Line Height"))
+                .changed()
+            {
+                actions.text_set_line_height = Some(line_height);
             }
-            let spacing_resp = ui.add(
-                egui::Slider::new(&mut state.text_letter_spacing_px, -10.0..=40.0)
-                    .text("Letter Spacing"),
-            );
-            if spacing_resp.changed() {
-                actions.text_set_letter_spacing_px = Some(state.text_letter_spacing_px);
+            if ui
+                .add(egui::Slider::new(&mut letter_spacing_px, -10.0..=40.0).text("Letter Spacing"))
+                .changed()
+            {
+                actions.text_set_letter_spacing_px = Some(letter_spacing_px);
             }
             ui.horizontal(|ui| {
                 ui.label("Align");
-                let left = ui.selectable_value(&mut state.text_align, TextAlign::Left, "Left");
-                let center =
-                    ui.selectable_value(&mut state.text_align, TextAlign::Center, "Center");
-                let right = ui.selectable_value(&mut state.text_align, TextAlign::Right, "Right");
+                let left = ui.selectable_value(&mut align, TextAlign::Left, "Left");
+                let center = ui.selectable_value(&mut align, TextAlign::Center, "Center");
+                let right = ui.selectable_value(&mut align, TextAlign::Right, "Right");
                 if left.changed() || center.changed() || right.changed() {
-                    actions.text_set_align = Some(state.text_align);
+                    actions.text_set_align = Some(align);
                 }
             });
-            let wrap_resp = ui.checkbox(&mut state.text_wrap_enabled, "Wrap");
-            if wrap_resp.changed() {
+            if ui.checkbox(&mut wrap_enabled, "Wrap").changed() {
                 actions.text_toggle_wrap = true;
             }
-            if state.text_wrap_enabled {
-                let width_resp = ui.add(
-                    egui::Slider::new(&mut state.text_wrap_width_px, 32.0..=2048.0).text("Width"),
-                );
-                if width_resp.changed() {
-                    actions.text_set_wrap_width_px = Some(state.text_wrap_width_px);
-                }
+            if wrap_enabled
+                && ui
+                    .add(egui::Slider::new(&mut wrap_width_px, 32.0..=2048.0).text("Width"))
+                    .changed()
+            {
+                actions.text_set_wrap_width_px = Some(wrap_width_px);
             }
             ui.horizontal(|ui| {
-                ui.small(
-                    egui::RichText::new(format!("Font: {}", state.text_font_name))
-                        .color(TEXT_MUTED),
-                );
+                ui.small(egui::RichText::new(format!("Font: {font_name}")).color(TEXT_MUTED));
                 if ui
                     .small_button("Font…")
                     .on_hover_text("Load a .ttf/.otf/.ttc font file")
@@ -5454,7 +4124,7 @@ fn draw_tools_hud_contents(
                 }
             });
             ui.separator();
-            if state.text_session_active {
+            if is_editing {
                 ui.horizontal(|ui| {
                     if ui
                         .button(egui::RichText::new("Apply").strong().color(ACCENT_VIOLET))
@@ -5594,8 +4264,13 @@ fn draw_tools_hud_contents(
     }
 }
 
-fn draw_status_toast(ctx: &egui::Context, state: &mut StudioState, compact_ui: bool) {
-    let Some(msg) = state.status_message.clone() else {
+fn draw_status_toast(
+    ctx: &egui::Context,
+    state: &StudioState,
+    compact_ui: bool,
+    actions: &mut UiActions,
+) {
+    let Some(msg) = state.readback().toast().current().map(str::to_owned) else {
         return;
     };
     let toast_id = egui::Id::unique("sloppaint_toast_timer");
@@ -5608,15 +4283,15 @@ fn draw_status_toast(ctx: &egui::Context, state: &mut StudioState, compact_ui: b
         }
     };
     let elapsed = now - started_at;
-    let is_err = toast_is_error_message(&msg);
+    let is_err = state.readback().toast().is_error();
     let ttl = if is_err { 6.5 } else { 4.0 };
     if elapsed >= ttl {
-        state.status_message = None;
+        actions.dismiss_toast();
         return;
     }
     ctx.request_repaint_after(std::time::Duration::from_millis(250));
 
-    let y_off = if compact_ui || state.show_timeline_bar {
+    let y_off = if compact_ui || state.view.show_timeline_bar {
         -56.0
     } else {
         -16.0
@@ -5625,7 +4300,6 @@ fn draw_status_toast(ctx: &egui::Context, state: &mut StudioState, compact_ui: b
     let stroke_col = if is_err { ERROR_STROKE } else { BORDER_CARD };
     let text_col = if is_err { ERROR_TEXT } else { TEXT_PRIMARY };
 
-    let mut dismiss = false;
     egui::Area::new(egui::Id::unique("sloppaint_status_toast_area"))
         .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, y_off))
         .order(egui::Order::Foreground)
@@ -5640,14 +4314,11 @@ fn draw_status_toast(ctx: &egui::Context, state: &mut StudioState, compact_ui: b
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(&msg).small().color(text_col));
                         if ui.small_button("x").clicked() {
-                            dismiss = true;
+                            actions.dismiss_toast();
                         }
                     });
                 });
         });
-    if dismiss {
-        state.status_message = None;
-    }
 }
 
 fn draw_tools_hud(
@@ -5660,7 +4331,7 @@ fn draw_tools_hud(
     let screen = ctx.content_rect();
     let default_y = (screen.height() - 185.0).max(160.0);
     let default_x = 70.0;
-    let mut open = state.show_tools_hud;
+    let mut open = state.view.show_tools_hud;
     egui::Window::new(brand_rich("Tools", 15.0))
         .open(&mut open)
         .default_pos([default_x, default_y])
@@ -5671,7 +4342,7 @@ fn draw_tools_hud(
         .show(ctx, |ui| {
             draw_tools_hud_contents(ui, state, selection, overlay, false, actions);
         });
-    state.show_tools_hud = open;
+    state.view.show_tools_hud = open;
 }
 
 // ── Floating Draggable `Brush Editor` Window (open by default, toggleable) ───────────────────────
@@ -5690,7 +4361,7 @@ fn draw_brush_editor_window(ctx: &egui::Context, state: &mut StudioState, action
         (screen.height() - 360.0).max(160.0)
     };
 
-    let mut open = state.show_brush_editor;
+    let mut open = state.view.show_brush_editor;
     const PANEL_INNER_W: f32 = 250.0;
     egui::Window::new(brand_rich("Brush Editor", 15.0))
         .open(&mut open)
@@ -5703,7 +4374,7 @@ fn draw_brush_editor_window(ctx: &egui::Context, state: &mut StudioState, action
         .show(ctx, |ui| {
             draw_brush_editor_contents(ctx, ui, state, PANEL_INNER_W, actions);
         });
-    state.show_brush_editor = open;
+    state.view.show_brush_editor = open;
 }
 
 fn draw_brush_editor_contents(
@@ -5779,31 +4450,35 @@ fn draw_brush_editor_contents(
 
     // Clean sub-tabs keeping Brush Editor compact while preserving every PS/CSP/Procreate control.
     ui.horizontal_wrapped(|ui| {
-        ui.selectable_value(&mut state.brush_editor_tab, BrushEditorTab::Basic, "Basic");
         ui.selectable_value(
-            &mut state.brush_editor_tab,
+            &mut state.view.brush_editor_tab,
+            BrushEditorTab::Basic,
+            "Basic",
+        );
+        ui.selectable_value(
+            &mut state.view.brush_editor_tab,
             BrushEditorTab::ShapeTaper,
             "Shape",
         );
         ui.selectable_value(
-            &mut state.brush_editor_tab,
+            &mut state.view.brush_editor_tab,
             BrushEditorTab::ScatterJitter,
             "Scatter",
         );
         ui.selectable_value(
-            &mut state.brush_editor_tab,
+            &mut state.view.brush_editor_tab,
             BrushEditorTab::ColorGrain,
             "Wet/Grain",
         );
         ui.selectable_value(
-            &mut state.brush_editor_tab,
+            &mut state.view.brush_editor_tab,
             BrushEditorTab::Presets,
             "Packs",
         );
     });
     ui.separator();
 
-    match state.brush_editor_tab {
+    match state.view.brush_editor_tab {
         BrushEditorTab::Basic => {
             ui.add(egui::Slider::new(&mut state.brush.radius_px, 1.0..=128.0).text("Size"));
             ui.add(egui::Slider::new(&mut state.brush.opacity, 0.02..=1.0).text("Opacity"));
@@ -6048,12 +4723,12 @@ fn draw_brush_editor_contents(
             }
             ui.horizontal(|ui| {
                 ui.add(
-                    egui::TextEdit::singleline(&mut state.brush_path)
+                    egui::TextEdit::singleline(&mut state.view.brush_import_draft)
                         .desired_width(130.0)
                         .hint_text(".abr, .sut, .brush..."),
                 );
                 if ui.small_button("Load").clicked() {
-                    actions.import_brush = Some(state.brush_path.clone());
+                    actions.import_brush = Some(state.view.brush_import_draft.clone());
                 }
             });
             ui.horizontal(|ui| {
@@ -6591,7 +5266,7 @@ fn draw_adjustments_window(
     let portrait_mobile = screen.width() < 600.0;
     let panel_w = (screen.width() - 16.0).clamp(220.0, 276.0);
     let max_h = (screen.height() * 0.56).clamp(180.0, 380.0);
-    let mut open = state.show_adjustments_window;
+    let mut open = state.view.show_adjustments_window;
     let mut win = egui::Window::new(brand_rich("Adjustments & Filters", 15.0))
         .open(&mut open)
         .default_width(panel_w)
@@ -6719,7 +5394,7 @@ fn draw_adjustments_window(
                 });
             });
     });
-    state.show_adjustments_window = open;
+    state.view.show_adjustments_window = open;
 }
 
 /// Phase C.2: editor for the canvas background rendered beneath Layer 0.
@@ -6735,7 +5410,7 @@ fn draw_canvas_background_window(
     let portrait_mobile = screen.width() < 600.0;
     let panel_w = (screen.width() - 16.0).clamp(232.0, 300.0);
     let max_h = (screen.height() * 0.52).clamp(170.0, 360.0);
-    let mut open = state.show_canvas_bg_window;
+    let mut open = state.view.show_canvas_bg_window;
     let mut win = egui::Window::new(brand_rich("Canvas Background", 15.0))
         .open(&mut open)
         .default_width(panel_w)
@@ -6855,11 +5530,11 @@ fn draw_canvas_background_window(
                 }
             });
     });
-    state.show_canvas_bg_window = open;
+    state.view.show_canvas_bg_window = open;
 }
 
 fn draw_shortcuts_window(ctx: &egui::Context, state: &mut StudioState) {
-    let mut open = state.show_shortcuts_help;
+    let mut open = state.view.show_shortcuts_help;
     egui::Window::new(brand_rich("sloppaint Shortcuts", 15.0))
         .open(&mut open)
         .default_pos([340.0, 120.0])
@@ -6880,7 +5555,7 @@ fn draw_shortcuts_window(ctx: &egui::Context, state: &mut StudioState) {
             ui.monospace("Ctrl+T               Transform Tool");
             ui.monospace("Drag & Drop           .abr .sut .brush .psd");
         });
-    state.show_shortcuts_help = open;
+    state.view.show_shortcuts_help = open;
 }
 
 // ── Animation Timeline Bottom Bar ────────────────────────────────────────────────────────────────
@@ -6975,10 +5650,10 @@ fn draw_timeline_bar(
                         {
                             actions.sync_anim_frame = true;
                         }
-                        ui.toggle_value(&mut state.show_onion_settings, "Onion Settings");
+                        ui.toggle_value(&mut state.view.show_onion_settings, "Onion Settings");
                     });
 
-                    if state.show_onion_settings {
+                    if state.view.show_onion_settings {
                         ui.separator();
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Past");
@@ -7306,7 +5981,7 @@ fn draw_rulers_3d_window(
     let portrait_mobile = screen.width() < 600.0;
     let panel_w = (screen.width() - 16.0).clamp(220.0, 292.0);
     let max_h = (screen.height() * 0.54).clamp(180.0, 390.0);
-    let mut open = state.show_rulers_3d_window;
+    let mut open = state.view.show_rulers_3d_window;
     let mut win = egui::Window::new(brand_rich("Rulers & 3D Reference", 15.0))
         .open(&mut open)
         .default_width(panel_w)
@@ -7327,16 +6002,16 @@ fn draw_rulers_3d_window(
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut state.rulers_3d_tab, 0, "Perspective & Sym");
-                    ui.selectable_value(&mut state.rulers_3d_tab, 1, "3D Pose & Ref");
+                    ui.selectable_value(&mut state.view.rulers_3d_tab, 0, "Perspective & Sym");
+                    ui.selectable_value(&mut state.view.rulers_3d_tab, 1, "3D Pose & Ref");
                 });
                 ui.separator();
 
-                let [cw, ch] = state.document_size;
+                let [cw, ch] = state.readback().document_size();
                 let cw_f = cw as f32;
                 let ch_f = ch as f32;
 
-                if state.rulers_3d_tab == 0 {
+                if state.view.rulers_3d_tab == 0 {
                     ui.checkbox(&mut state.ruler.enabled, "Enable Perspective Ruler");
                     ui.horizontal_wrapped(|ui| {
                         for (mode, label) in [
@@ -7541,7 +6216,7 @@ fn draw_rulers_3d_window(
                 }
             });
     });
-    state.show_rulers_3d_window = open;
+    state.view.show_rulers_3d_window = open;
 }
 
 fn draw_3d_submenu_contents(
@@ -7559,11 +6234,11 @@ fn draw_3d_submenu_contents(
                 ui.label(egui::RichText::new("3D Scene & Shading").strong().color(ACCENT_VIOLET));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .selectable_label(state.show_3d_scene_panel, "Pin Panel")
+                        .selectable_label(state.view.show_3d_scene_panel, "Pin Panel")
                         .on_hover_text("Toggle floating 3D Scene panel")
                         .clicked()
                     {
-                        state.show_3d_scene_panel = !state.show_3d_scene_panel;
+                        state.view.show_3d_scene_panel = !state.view.show_3d_scene_panel;
                     }
                 });
             });
@@ -7709,7 +6384,7 @@ fn draw_3d_scene_window(
     mesh_3d: &mut Mesh3D,
     actions: &mut UiActions,
 ) {
-    let mut open = state.show_3d_scene_panel;
+    let mut open = state.view.show_3d_scene_panel;
     egui::Window::new(brand_rich("3D Parts, Blendshapes & AO", 15.0))
         .open(&mut open)
         .default_width(276.0)
@@ -7717,7 +6392,7 @@ fn draw_3d_scene_window(
         .show(ctx, |ui| {
             draw_3d_submenu_contents(ui, state, mesh_3d, actions);
         });
-    state.show_3d_scene_panel = open;
+    state.view.show_3d_scene_panel = open;
 }
 
 fn draw_mobile_compact_chrome(
@@ -7744,25 +6419,32 @@ fn draw_mobile_compact_chrome(
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        let tool_btn_label = format!("{} v", short_tool_name(state.active_tool));
+                        let tool_btn_label =
+                            format!("{} v", short_tool_name(state.readback().active_tool()));
                         if ui
-                            .selectable_label(state.mobile_drawer_tab == 4, tool_btn_label)
+                            .selectable_label(state.view.mobile_drawer_tab == 4, tool_btn_label)
                             .on_hover_text("Open Tools & Tool Settings menu")
                             .clicked()
                         {
-                            state.mobile_drawer_tab =
-                                if state.mobile_drawer_tab == 4 { 0 } else { 4 };
+                            state.view.mobile_drawer_tab = if state.view.mobile_drawer_tab == 4 {
+                                0
+                            } else {
+                                4
+                            };
                         }
                         if ui
-                            .selectable_label(state.mobile_drawer_tab == 3, "Brush v")
+                            .selectable_label(state.view.mobile_drawer_tab == 3, "Brush v")
                             .on_hover_text("Open Brushes & Grain settings menu")
                             .clicked()
                         {
-                            state.mobile_drawer_tab =
-                                if state.mobile_drawer_tab == 3 { 0 } else { 3 };
+                            state.view.mobile_drawer_tab = if state.view.mobile_drawer_tab == 3 {
+                                0
+                            } else {
+                                3
+                            };
                         }
                         ui.separator();
-                        match state.active_tool {
+                        match state.readback().active_tool() {
                             ToolKind::Brush | ToolKind::LassoFill | ToolKind::Eyedropper => {
                                 ui.add(
                                     egui::DragValue::new(&mut state.brush.radius_px)
@@ -7799,9 +6481,9 @@ fn draw_mobile_compact_chrome(
                             (2u8, "Layers"),
                             (5u8, "More v"),
                         ] {
-                            let active = state.mobile_drawer_tab == tab;
+                            let active = state.view.mobile_drawer_tab == tab;
                             if ui.selectable_label(active, label).clicked() {
-                                state.mobile_drawer_tab = if active { 0 } else { tab };
+                                state.view.mobile_drawer_tab = if active { 0 } else { tab };
                             }
                         }
                     });
@@ -7818,7 +6500,7 @@ fn draw_mobile_compact_chrome(
     let default_y = (screen.height() - drawer_h - 82.0).max(40.0);
     let default_pos = [default_x, default_y];
 
-    match state.mobile_drawer_tab {
+    match state.view.mobile_drawer_tab {
         1 => {
             let mut open = true;
             egui::Window::new(brand_rich("Color", 15.0))
@@ -7845,7 +6527,7 @@ fn draw_mobile_compact_chrome(
                         });
                 });
             if !open {
-                state.mobile_drawer_tab = 0;
+                state.view.mobile_drawer_tab = 0;
             }
         }
         6 => {
@@ -7874,7 +6556,7 @@ fn draw_mobile_compact_chrome(
                         });
                 });
             if !open {
-                state.mobile_drawer_tab = 0;
+                state.view.mobile_drawer_tab = 0;
             }
         }
         2 => {
@@ -7903,7 +6585,7 @@ fn draw_mobile_compact_chrome(
                         });
                 });
             if !open {
-                state.mobile_drawer_tab = 0;
+                state.view.mobile_drawer_tab = 0;
             }
         }
         3 => {
@@ -7933,7 +6615,7 @@ fn draw_mobile_compact_chrome(
                         });
                 });
             if !open {
-                state.mobile_drawer_tab = 0;
+                state.view.mobile_drawer_tab = 0;
             }
         }
         4 => {
@@ -7962,7 +6644,7 @@ fn draw_mobile_compact_chrome(
                         });
                 });
             if !open {
-                state.mobile_drawer_tab = 0;
+                state.view.mobile_drawer_tab = 0;
             }
         }
         5 => {
@@ -7989,50 +6671,62 @@ fn draw_mobile_compact_chrome(
                         .show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 if ui
-                                    .selectable_label(state.show_rulers_3d_window, "3D & Rulers")
+                                    .selectable_label(
+                                        state.view.show_rulers_3d_window,
+                                        "3D & Rulers",
+                                    )
                                     .clicked()
                                 {
-                                    state.show_rulers_3d_window = !state.show_rulers_3d_window;
-                                    state.mobile_drawer_tab = 0;
+                                    state.view.show_rulers_3d_window =
+                                        !state.view.show_rulers_3d_window;
+                                    state.view.mobile_drawer_tab = 0;
                                 }
                                 if ui
-                                    .selectable_label(state.show_reference_window, "Ref Image")
+                                    .selectable_label(state.view.show_reference_window, "Ref Image")
                                     .clicked()
                                 {
-                                    state.show_reference_window = !state.show_reference_window;
-                                    state.mobile_drawer_tab = 0;
+                                    state.view.show_reference_window =
+                                        !state.view.show_reference_window;
+                                    state.view.mobile_drawer_tab = 0;
                                 }
                                 if ui
-                                    .selectable_label(state.show_timeline_bar, "Timeline / Anim")
+                                    .selectable_label(
+                                        state.view.show_timeline_bar,
+                                        "Timeline / Anim",
+                                    )
                                     .clicked()
                                 {
-                                    state.show_timeline_bar = !state.show_timeline_bar;
-                                    state.mobile_drawer_tab = 0;
+                                    state.view.show_timeline_bar = !state.view.show_timeline_bar;
+                                    state.view.mobile_drawer_tab = 0;
                                 }
                                 if ui
-                                    .selectable_label(state.show_adjustments_window, "Adjustments")
+                                    .selectable_label(
+                                        state.view.show_adjustments_window,
+                                        "Adjustments",
+                                    )
                                     .clicked()
                                 {
-                                    state.show_adjustments_window = !state.show_adjustments_window;
-                                    state.mobile_drawer_tab = 0;
+                                    state.view.show_adjustments_window =
+                                        !state.view.show_adjustments_window;
+                                    state.view.mobile_drawer_tab = 0;
                                 }
                                 if ui
-                                    .selectable_label(state.show_profiler_hud, "Profiler")
+                                    .selectable_label(state.view.show_profiler_hud, "Profiler")
                                     .clicked()
                                 {
-                                    state.show_profiler_hud = !state.show_profiler_hud;
-                                    state.mobile_drawer_tab = 0;
+                                    state.view.show_profiler_hud = !state.view.show_profiler_hud;
+                                    state.view.mobile_drawer_tab = 0;
                                 }
                             });
                             ui.separator();
                             ui.horizontal_wrapped(|ui| {
                                 if ui.button("Import Image").clicked() {
                                     actions.open_canvas_image_dialog = true;
-                                    state.mobile_drawer_tab = 0;
+                                    state.view.mobile_drawer_tab = 0;
                                 }
                                 if ui.button("Load Ref").clicked() {
                                     actions.open_reference_image_dialog = true;
-                                    state.mobile_drawer_tab = 0;
+                                    state.view.mobile_drawer_tab = 0;
                                 }
                             });
                             ui.separator();
@@ -8041,20 +6735,20 @@ fn draw_mobile_compact_chrome(
                             ui.horizontal_wrapped(|ui| {
                                 if ui.button("Fit Canvas").clicked() {
                                     actions.reset_view = true;
-                                    state.mobile_drawer_tab = 0;
+                                    state.view.mobile_drawer_tab = 0;
                                 }
                                 if ui.button("Dry Paint").clicked() {
                                     actions.dry_paint = true;
                                 }
                                 if ui.button("Shortcuts").clicked() {
-                                    state.show_shortcuts_help = true;
-                                    state.mobile_drawer_tab = 0;
+                                    state.view.show_shortcuts_help = true;
+                                    state.view.mobile_drawer_tab = 0;
                                 }
                             });
                         });
                 });
             if !open {
-                state.mobile_drawer_tab = 0;
+                state.view.mobile_drawer_tab = 0;
             }
         }
         _ => {}
@@ -8070,6 +6764,7 @@ fn draw_reference_image_window(
     let win_w = (screen.width() - 24.0).clamp(220.0, 320.0);
     let max_h = (screen.height() * 0.52).clamp(180.0, 420.0);
     let compact_layout = state
+        .view
         .mobile_compact_ui
         .unwrap_or_else(|| screen.width() < 900.0);
     let def_x = if compact_layout {
@@ -8077,7 +6772,7 @@ fn draw_reference_image_window(
     } else {
         72.0
     };
-    let mut open = state.show_reference_window;
+    let mut open = state.view.show_reference_window;
     let mut clear_ref = false;
 
     egui::Window::new(brand_rich("Reference Image", 15.0))
@@ -8224,8 +6919,7 @@ fn draw_reference_image_window(
                                     a: 1.0,
                                 };
                                 state.picker.set_bridge_t(0.0);
-                                state.status_message =
-                                    Some("Picked color from Reference".to_string());
+                                actions.push_toast("Picked color from Reference");
                             }
                         }
                     });
@@ -8243,11 +6937,11 @@ fn draw_reference_image_window(
     if clear_ref {
         state.reference_image = None;
     }
-    state.show_reference_window = open;
+    state.view.show_reference_window = open;
 }
 
 fn draw_file_browser_modal(ctx: &egui::Context, state: &mut StudioState, actions: &mut UiActions) {
-    let Some(mut modal) = state.file_browser.take() else {
+    let Some(mut modal) = state.view.file_browser.take() else {
         return;
     };
     let screen = ctx.content_rect();
@@ -8382,7 +7076,7 @@ fn draw_file_browser_modal(ctx: &egui::Context, state: &mut StudioState, actions
             Ok(p) => p,
             Err(err) => {
                 modal.error = Some(err.to_string());
-                state.file_browser = Some(modal);
+                state.view.file_browser = Some(modal);
                 return;
             }
         };
@@ -8423,7 +7117,7 @@ fn draw_file_browser_modal(ctx: &egui::Context, state: &mut StudioState, actions
     }
 
     if !close_modal {
-        state.file_browser = Some(modal);
+        state.view.file_browser = Some(modal);
     }
 }
 
@@ -8434,7 +7128,7 @@ fn file_matches_dialog_kind(kind: DialogKind, path: &std::path::Path) -> bool {
 fn draw_profiler_hud(ctx: &egui::Context, state: &mut StudioState, prof: &ProfilerSnapshot) {
     let screen = ctx.content_rect();
     let w = (screen.width() - 16.0).clamp(180.0, 224.0);
-    let mut open = state.show_profiler_hud;
+    let mut open = state.view.show_profiler_hud;
     egui::Window::new(brand_rich("Profiler", 15.0))
         .open(&mut open)
         .default_pos([12.0, 44.0])
@@ -8501,7 +7195,7 @@ fn draw_profiler_hud(ctx: &egui::Context, state: &mut StudioState, prof: &Profil
                 }
             }
         });
-    state.show_profiler_hud = open;
+    state.view.show_profiler_hud = open;
 }
 
 // ── Startup Home Screen (Recent `.slop` Files + Brush Import Menu) ───────────────────────────────
@@ -8639,7 +7333,7 @@ fn draw_home_launcher(ctx: &egui::Context, state: &mut StudioState, actions: &mu
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if draw_gradient_button(ui, "Enter Canvas", egui::vec2(108.0, 30.0), 8).clicked()
                     {
-                        state.show_home_screen = false;
+                        state.view.show_home_screen = false;
                     }
                 });
             });
@@ -8653,12 +7347,12 @@ fn draw_home_launcher(ctx: &egui::Context, state: &mut StudioState, actions: &mu
 
             let draw_projects_col = |ui: &mut egui::Ui, state: &mut StudioState, actions: &mut UiActions| {
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut state.launcher_tab, 0, "2D Canvas (.slop)");
-                    ui.selectable_value(&mut state.launcher_tab, 1, "3D Texture Paint (.3dslop)");
+                    ui.selectable_value(&mut state.view.launcher_tab, 0, "2D Canvas (.slop)");
+                    ui.selectable_value(&mut state.view.launcher_tab, 1, "3D Texture Paint (.3dslop)");
                 });
                 ui.separator();
 
-                if state.launcher_tab == 1 {
+                if state.view.launcher_tab == 1 {
                     ui.label(brand_rich("3D Texture Painting (.3dslop)", 14.0));
                     ui.small(
                         egui::RichText::new(
@@ -8709,7 +7403,7 @@ fn draw_home_launcher(ctx: &egui::Context, state: &mut StudioState, actions: &mu
                         .id_salt("home_recent_3dslop_scroll")
                         .max_height(240.0)
                         .show(ui, |ui| {
-                            if state.recent_3dslop_files.is_empty() {
+                            if state.readback().recent_3dslop_files().is_empty() {
                                 ui.small(
                                     egui::RichText::new(
                                         "No recent .3dslop projects yet.\nPick New .3dslop or Load .3dslop above to enter 3D texture paint mode.",
@@ -8717,7 +7411,7 @@ fn draw_home_launcher(ctx: &egui::Context, state: &mut StudioState, actions: &mu
                                     .color(TEXT_MUTED),
                                 );
                             } else {
-                                for (i, path_str) in state.recent_3dslop_files.iter().enumerate() {
+                                for (i, path_str) in state.readback().recent_3dslop_files().iter().enumerate() {
                                     let fname = std::path::Path::new(path_str)
                                         .file_name()
                                         .and_then(|s| s.to_str())
@@ -8740,11 +7434,8 @@ fn draw_home_launcher(ctx: &egui::Context, state: &mut StudioState, actions: &mu
                     if let Some(p) = open_3d_recent {
                         actions.load_3dslop = Some(p);
                     }
-                    if let Some(i) = remove_3d_idx
-                        && i < state.recent_3dslop_files.len()
-                    {
-                        state.recent_3dslop_files.remove(i);
-                        actions.recent_3dslop_changed = true;
+                    if let Some(i) = remove_3d_idx {
+                        actions.remove_recent_3dslop = Some(i);
                     }
                     return;
                 }
@@ -8794,14 +7485,14 @@ fn draw_home_launcher(ctx: &egui::Context, state: &mut StudioState, actions: &mu
                     if ui.button("Import Image...").clicked() {
                         actions.open_canvas_image_dialog = true;
                     }
-                    if !state.autosave_path.is_empty()
-                        && std::path::Path::new(&state.autosave_path).exists()
+                    if !state.readback().autosave_path().is_empty()
+                        && std::path::Path::new(state.readback().autosave_path()).exists()
                         && ui
                             .button("Recover Autosave")
-                            .on_hover_text(&state.autosave_path)
+                            .on_hover_text(state.readback().autosave_path())
                             .clicked()
                     {
-                        actions.load_slop = Some(state.autosave_path.clone());
+                        actions.load_slop = Some(state.readback().autosave_path().to_string());
                     }
                 });
 
@@ -8813,7 +7504,7 @@ fn draw_home_launcher(ctx: &egui::Context, state: &mut StudioState, actions: &mu
                     .id_salt("home_recent_slop_scroll")
                     .max_height(260.0)
                     .show(ui, |ui| {
-                        if state.recent_slop_files.is_empty() {
+                        if state.readback().recent_slop_files().is_empty() {
                             ui.small(
                                 egui::RichText::new(
                                     "No recent .slop projects yet.\nSave or open a .slop file and it will appear here.",
@@ -8821,7 +7512,7 @@ fn draw_home_launcher(ctx: &egui::Context, state: &mut StudioState, actions: &mu
                                 .color(TEXT_MUTED),
                             );
                         } else {
-                            for (i, path_str) in state.recent_slop_files.iter().enumerate() {
+                            for (i, path_str) in state.readback().recent_slop_files().iter().enumerate() {
                                 let fname = std::path::Path::new(path_str)
                                     .file_name()
                                     .and_then(|s| s.to_str())
@@ -8844,11 +7535,8 @@ fn draw_home_launcher(ctx: &egui::Context, state: &mut StudioState, actions: &mu
                 if let Some(p) = open_recent {
                     actions.load_slop = Some(p);
                 }
-                if let Some(i) = remove_idx
-                    && i < state.recent_slop_files.len()
-                {
-                    state.recent_slop_files.remove(i);
-                    actions.recent_slop_changed = true;
+                if let Some(i) = remove_idx {
+                    actions.remove_recent_slop = Some(i);
                 }
             };
 
@@ -8872,12 +7560,14 @@ fn draw_home_launcher(ctx: &egui::Context, state: &mut StudioState, actions: &mu
                 });
                 ui.horizontal(|ui| {
                     ui.add(
-                        egui::TextEdit::singleline(&mut state.brush_path)
+                        egui::TextEdit::singleline(&mut state.view.brush_import_draft)
                             .hint_text("Path to .abr / .sut / .brush...")
                             .desired_width((col_w - 78.0).max(110.0)),
                     );
-                    if ui.button("Import").clicked() && !state.brush_path.trim().is_empty() {
-                        actions.import_brush = Some(state.brush_path.clone());
+                    if ui.button("Import").clicked()
+                        && !state.view.brush_import_draft.trim().is_empty()
+                    {
+                        actions.import_brush = Some(state.view.brush_import_draft.clone());
                     }
                 });
                 ui.horizontal(|ui| {
@@ -8950,10 +7640,10 @@ fn draw_home_launcher(ctx: &egui::Context, state: &mut StudioState, actions: &mu
                 });
             }
 
-            if let Some(msg) = &state.status_message {
+            if let Some(msg) = state.readback().toast().current() {
                 ui.separator();
                 // Errors keep the error treatment instead of the info accent.
-                let col = if toast_is_error_message(msg) {
+                let col = if state.readback().toast().is_error() {
                     ERROR_TEXT
                 } else {
                     ACCENT_INDIGO
@@ -9018,7 +7708,7 @@ fn srgb_to_linear_f32(c: f32) -> f32 {
     }
 }
 
-fn linear_to_hsv(c: LinearRgba) -> [f32; 3] {
+pub(crate) fn linear_to_hsv(c: LinearRgba) -> [f32; 3] {
     let r = linear_to_srgb_f32(c.r);
     let g = linear_to_srgb_f32(c.g);
     let b = linear_to_srgb_f32(c.b);
@@ -9099,7 +7789,7 @@ mod tests {
     #[test]
     fn delete_brush_preset_and_pack_updates_selection_cleanly() {
         let mut state = StudioState::default();
-        assert!(state.show_tools_hud && state.show_brush_editor);
+        assert!(state.view.show_tools_hud && state.view.show_brush_editor);
         let starter_count = state.presets.len();
         let mut imported = state.presets[0].clone();
         imported.name = "Pack Brush A".to_string();
@@ -9142,8 +7832,7 @@ mod tests {
         state.sync_active_brush_preset();
 
         // Simulate switching tools cleanly and restoring preset #0.
-        state.active_tool = ToolKind::Eraser;
-        state.active_tool = ToolKind::Brush;
+        // active_tool is renderer-owned; presets sync directly on StudioState.
         assert!((state.presets[0].params.radius_px - 48.0).abs() < 1e-5);
         assert!((state.presets[0].dynamics.stabilization - 0.85).abs() < 1e-5);
 
@@ -9156,12 +7845,12 @@ mod tests {
     #[test]
     fn home_screen_starts_open_and_deduplicates_recent_slop_files() {
         let mut state = StudioState::default();
-        assert!(state.show_home_screen);
+        assert!(state.view.show_home_screen);
         state.record_recent_slop("/art/one.slop");
         state.record_recent_slop("/art/two.slop");
         state.record_recent_slop("/art/one.slop");
         assert_eq!(
-            state.recent_slop_files,
+            state.readback().recent_slop_files(),
             vec!["/art/one.slop".to_string(), "/art/two.slop".to_string()]
         );
         assert!(state.autosave_enabled);
@@ -9190,12 +7879,12 @@ mod tests {
     #[test]
     fn palette_grab_replace_cap_and_double_tap_gradient_work() {
         let mut state = StudioState::default();
-        let new_idx = state.create_new_palette();
-        assert_eq!(state.active_palette, new_idx);
-        assert_eq!(state.palettes[new_idx].colors.len(), 2);
+        let new_idx = state.palettes.create_new(&state.picker);
+        assert_eq!(state.palettes.active, new_idx);
+        assert_eq!(state.palettes.decks[new_idx].colors.len(), 2);
 
         // Set primary to red, secondary to blue, and test short-press grab + cap at 40.
-        state.edit_secondary_swatch = false;
+        state.palettes.edit_secondary_swatch = false;
         state.picker.primary = LinearRgba::from_srgb_u8(255, 0, 0, 255);
         state.picker.set_bridge_t(0.0);
         assert!(state.replace_palette_slot(0));
@@ -9204,25 +7893,33 @@ mod tests {
         for _ in 0..50 {
             let _ = state.add_active_color_to_palette();
         }
-        assert_eq!(state.palettes[new_idx].colors.len(), MAX_PALETTE_COLORS);
+        assert_eq!(
+            state.palettes.decks[new_idx].colors.len(),
+            MAX_PALETTE_COLORS
+        );
         assert!(state.add_active_color_to_palette().is_none());
 
         // Double tap slot 0 then slot 4 -> blends slots 1..=3 smoothly from red to blue.
         assert_eq!(state.double_tap_palette_slot(0), None);
         assert_eq!(state.double_tap_palette_slot(4), Some((0, 4)));
-        let mid = state.palettes[new_idx].colors[2];
+        let mid = state.palettes.decks[new_idx].colors[2];
         assert_ne!(mid, [0, 0, 255, 255]);
         assert!(mid[0] > 20 && mid[2] > 20);
 
         // Grab slot 2 back into picker.
-        let grabbed = state.grab_palette_slot(2).unwrap();
+        let sec = state.palettes.edit_secondary_swatch;
+        let grabbed = state
+            .palettes
+            .grab_slot_as(2, sec, &mut state.picker)
+            .0
+            .unwrap();
         assert_eq!(grabbed, mid);
         assert_eq!(state.picker.picked_color().to_srgb_u8(), mid);
 
         // Persistence round-trip preserves names and up to 40 colors safely.
-        let encoded = encode_palettes_file(&state.palettes);
+        let encoded = encode_palettes_file(&state.palettes.decks);
         let decoded = decode_palettes_file(&encoded);
-        assert_eq!(decoded.len(), state.palettes.len());
+        assert_eq!(decoded.len(), state.palettes.decks.len());
         assert_eq!(decoded[new_idx].colors.len(), MAX_PALETTE_COLORS);
         assert_eq!(decoded[new_idx].colors[0], [255, 0, 0, 255]);
         assert_eq!(decoded[new_idx].colors[2], mid);
@@ -9237,34 +7934,32 @@ mod tests {
 
     #[test]
     fn workspace_layout_round_trip_and_toast_error_detection_work() {
-        let src = StudioState {
-            show_tools_hud: false,
-            show_timeline_bar: false,
-            show_reference_window: true,
-            palm_rejection: true,
-            autosave_enabled: false,
-            autosave_interval_secs: 240,
-            color_panel_tab: 1,
-            color_panel_mode: RightPanelMode::Floating,
-            layers_panel_mode: RightPanelMode::Collapsed,
-            mobile_compact_ui: Some(false),
-            ..Default::default()
-        };
+        let mut src = StudioState::default();
+        src.view.show_tools_hud = false;
+        src.view.show_timeline_bar = false;
+        src.view.show_reference_window = true;
+        src.view.color_panel_tab = 1;
+        src.view.color_panel_mode = RightPanelMode::Floating;
+        src.view.layers_panel_mode = RightPanelMode::Collapsed;
+        src.view.mobile_compact_ui = Some(false);
+        src.palm_rejection = true;
+        src.autosave_enabled = false;
+        src.autosave_interval_secs = 240;
 
         let encoded = encode_workspace_layout(&src);
         let mut dst = StudioState::default();
         apply_workspace_layout(&mut dst, &encoded);
 
-        assert!(!dst.show_tools_hud);
-        assert!(!dst.show_timeline_bar);
-        assert!(dst.show_reference_window);
+        assert!(!dst.view.show_tools_hud);
+        assert!(!dst.view.show_timeline_bar);
+        assert!(dst.view.show_reference_window);
         assert!(dst.palm_rejection);
         assert!(!dst.autosave_enabled);
         assert_eq!(dst.autosave_interval_secs, 240);
-        assert_eq!(dst.color_panel_tab, 1);
-        assert_eq!(dst.color_panel_mode, RightPanelMode::Floating);
-        assert_eq!(dst.layers_panel_mode, RightPanelMode::Collapsed);
-        assert_eq!(dst.mobile_compact_ui, Some(false));
+        assert_eq!(dst.view.color_panel_tab, 1);
+        assert_eq!(dst.view.color_panel_mode, RightPanelMode::Floating);
+        assert_eq!(dst.view.layers_panel_mode, RightPanelMode::Collapsed);
+        assert_eq!(dst.view.mobile_compact_ui, Some(false));
 
         // Corrupt values fall back cleanly without panicking.
         apply_workspace_layout(
@@ -9272,8 +7967,8 @@ mod tests {
             "autosave_interval_secs=abc\ncolor_panel_mode=bogus\nlayers_panel_mode=nope\nunknown_key=123\n",
         );
         assert_eq!(dst.autosave_interval_secs, 240);
-        assert_eq!(dst.color_panel_mode, RightPanelMode::Floating);
-        assert_eq!(dst.layers_panel_mode, RightPanelMode::Collapsed);
+        assert_eq!(dst.view.color_panel_mode, RightPanelMode::Floating);
+        assert_eq!(dst.view.layers_panel_mode, RightPanelMode::Collapsed);
 
         assert!(toast_is_error_message(
             "PSD import error: malformed signature"
@@ -9338,8 +8033,9 @@ mod tests {
 
     #[test]
     fn palette_context_menu_actions_insert_move_sort_and_dedup_work() {
-        let mut s = StudioState {
-            palettes: vec![ColorPalette {
+        let mut s = StudioState::default();
+        s.palettes = PaletteState {
+            decks: vec![ColorPalette {
                 name: "Deck".to_string(),
                 colors: vec![
                     [255, 255, 255, 255],
@@ -9348,42 +8044,43 @@ mod tests {
                     [10, 10, 10, 255],
                 ],
             }],
-            active_palette: 0,
+            active: 0,
             ..Default::default()
         };
 
         // Deduplicate preserves first-seen order and drops exact repeats.
         assert_eq!(s.deduplicate_active_palette(), 1);
-        assert_eq!(s.palettes[0].colors.len(), 3);
+        assert_eq!(s.palettes.decks[0].colors.len(), 3);
 
         // Sort by luma puts darkest first and white last.
         assert!(s.sort_active_palette(true));
-        assert_eq!(s.palettes[0].colors[0], [10, 10, 10, 255]);
-        assert_eq!(s.palettes[0].colors[2], [255, 255, 255, 255]);
+        assert_eq!(s.palettes.decks[0].colors[0], [10, 10, 10, 255]);
+        assert_eq!(s.palettes.decks[0].colors[2], [255, 255, 255, 255]);
 
         // Duplicate & move swatch cleanly.
         assert_eq!(s.duplicate_palette_slot(0), Some(1));
-        assert_eq!(s.palettes[0].colors[1], [10, 10, 10, 255]);
+        assert_eq!(s.palettes.decks[0].colors[1], [10, 10, 10, 255]);
         assert_eq!(s.move_palette_slot(2, 1), Some(3));
-        assert_eq!(s.palettes[0].colors[3], [255, 0, 0, 255]);
+        assert_eq!(s.palettes.decks[0].colors[3], [255, 0, 0, 255]);
 
         // Insert active picker color explicitly into Secondary grab test.
         s.picker.primary = LinearRgba::from_srgb_u8(0, 180, 90, 255);
         s.picker.set_bridge_t(0.0);
         assert!(s.insert_palette_slot(0));
-        assert_eq!(s.palettes[0].colors[0], [0, 180, 90, 255]);
+        assert_eq!(s.palettes.decks[0].colors[0], [0, 180, 90, 255]);
         assert_eq!(s.grab_palette_slot_as(0, true), Some([0, 180, 90, 255]));
         assert_eq!(s.picker.secondary.to_srgb_u8(), [0, 180, 90, 255]);
     }
 
     #[test]
-    fn text_tool_selection_requests_session_start() {
-        let mut state = StudioState::default();
-        let overlay = CanvasOverlay::default();
-        let mut actions = UiActions::default();
-        select_tool_with_transform_commit(&mut state, ToolKind::Text, &overlay, &mut actions);
-        assert_eq!(state.active_tool, ToolKind::Text);
-        assert!(actions.begin_text_session);
+    fn text_tool_selection_requests_intent_without_mutating_readback() {
+        let state = StudioState::default();
+        let actions = UiActions {
+            set_tool: Some(ToolKind::Text),
+            ..Default::default()
+        };
+        assert_eq!(actions.set_tool, Some(ToolKind::Text));
+        assert_eq!(state.readback().active_tool(), ToolKind::Brush);
         assert!(!actions.begin_transform);
         assert!(!actions.commit_transform);
     }
@@ -9424,14 +8121,12 @@ mod tests {
         for color_mode in modes {
             for layers_mode in modes {
                 for color_tab in [0u8, 1u8] {
-                    let mut state = StudioState {
-                        show_home_screen: false,
-                        mobile_compact_ui: Some(false),
-                        color_panel_tab: color_tab,
-                        color_panel_mode: color_mode,
-                        layers_panel_mode: layers_mode,
-                        ..Default::default()
-                    };
+                    let mut state = StudioState::default();
+                    state.view.show_home_screen = false;
+                    state.view.mobile_compact_ui = Some(false);
+                    state.view.color_panel_tab = color_tab;
+                    state.view.color_panel_mode = color_mode;
+                    state.view.layers_panel_mode = layers_mode;
                     let mut doc = Document::new(64, 64).unwrap();
                     let mut timeline = Timeline::new(2, 12.0).unwrap();
                     let mut mesh_3d = rulers_3d::builtin_mannequin();

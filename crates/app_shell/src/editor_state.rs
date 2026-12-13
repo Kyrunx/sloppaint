@@ -31,8 +31,8 @@ use rulers_3d::{
 };
 use tools_engine::{
     CanvasClipboard, FloatingTransform, GridResolver, HistoryBuilder, HistoryEntry, HistoryStack,
-    SelectShape, SelectionMask, TextBoxSpec, TextRasterizer, ToolKind, ToolSession,
-    TransformParams, copy_selected_pixels, cut_selected_pixels,
+    SelectShape, SelectionMask, TextRasterizer, ToolKind, ToolSession, TransformParams,
+    copy_selected_pixels, cut_selected_pixels,
 };
 
 use crate::native_dialog::{DialogKind, PendingDialog};
@@ -634,7 +634,7 @@ impl EditorState {
     #[must_use]
     pub fn new_in_memory(viewport: [u32; 2]) -> Self {
         let studio = StudioState::default();
-        let [doc_w, doc_h] = studio.document_size;
+        let [doc_w, doc_h] = studio.readback().document_size();
         let doc = Document::new(doc_w, doc_h)
             .unwrap_or_else(|_| Document::new(1, 1).unwrap_or_else(|_| unreachable!()));
         let mut timeline = Timeline::new(4, 12.0)
@@ -698,24 +698,40 @@ impl EditorState {
             self.studio.preset_sources = sources;
             self.studio.active_preset = Some(0);
         }
-        self.studio.recent_slop_files = load_recent_slop_files();
-        self.studio.recent_3dslop_files = load_recent_3dslop_files();
+        self.studio
+            .readback_mut()
+            .set_recent_slop_files(load_recent_slop_files());
+        self.studio
+            .readback_mut()
+            .set_recent_3dslop_files(load_recent_3dslop_files());
         let saved_palettes = load_palettes_from_disk();
         if !saved_palettes.is_empty() {
-            self.studio.palettes = saved_palettes;
+            self.studio.palettes.decks = saved_palettes;
             self.studio.ensure_valid_palette_index();
         }
         self.last_workspace_digest = load_workspace_layout_into(&mut self.studio);
         if let Some(app_dir) = crate::mobile_stubs::preferred_app_data_dir() {
-            self.studio.slop_path = app_dir.join("project.slop").display().to_string();
-            self.studio.slop3d_path = app_dir.join("model.3dslop").display().to_string();
-            self.studio.gif_path = app_dir.join("turntable.gif").display().to_string();
-            self.studio.psd_path = app_dir.join("artwork.psd").display().to_string();
-            self.studio.export_zip_path = app_dir.join("layers.zip").display().to_string();
+            self.studio
+                .readback_mut()
+                .set_slop_path(app_dir.join("project.slop").display().to_string());
+            self.studio
+                .readback_mut()
+                .set_slop3d_path(app_dir.join("model.3dslop").display().to_string());
+            self.studio
+                .readback_mut()
+                .set_gif_path(app_dir.join("turntable.gif").display().to_string());
+            self.studio
+                .readback_mut()
+                .set_psd_path(app_dir.join("artwork.psd").display().to_string());
+            self.studio
+                .readback_mut()
+                .set_export_zip_path(app_dir.join("layers.zip").display().to_string());
             self.studio.anim_export_dir = app_dir.join("anim_export").display().to_string();
         }
-        self.studio.autosave_path = default_autosave_slop_path().display().to_string();
-        let [doc_w, doc_h] = self.studio.document_size;
+        self.studio
+            .readback_mut()
+            .set_autosave_path(default_autosave_slop_path().display().to_string());
+        let [doc_w, doc_h] = self.studio.readback().document_size();
         if [self.doc.width, self.doc.height] != [doc_w, doc_h] {
             let doc = Document::new(doc_w, doc_h)
                 .unwrap_or_else(|_| Document::new(1, 1).unwrap_or_else(|_| unreachable!()));
@@ -756,8 +772,8 @@ impl EditorState {
         self.sync_text_ui_state();
         self.timeline.playback.playing
     }
-    /// Switches active tool, committing any open stroke/session or beginning transform when needed.
-    /// Finishes or cancels any active stroke/tool drag cleanly before backgrounding.
+    /// Finishes active stroke/tool drag and commits any live text session cleanly before backgrounding
+    /// so suspended mobile sessions never persist orphaned preview pixels without undo/layer metadata.
     pub fn cancel_or_end_active_input(&mut self, ctx: &mut EditorGpuCtx<'_>) {
         self.cursor_screen_pos = None;
         if self.active_brush.is_some()
@@ -766,12 +782,17 @@ impl EditorState {
         {
             self.end_stroke(ctx);
         }
+        if self.text_session.is_some() {
+            self.commit_text_session(ctx);
+        }
         self.transform_drag = None;
         self.pending_tool_points.clear();
     }
 
+    /// Single-source tool-switch entry point shared by keyboard shortcuts and UI dock clicks.
+    /// Commits open strokes, live text sessions (`commit-on-switch`), and pending transforms.
     pub fn set_active_tool(&mut self, next: ToolKind, ctx: &mut EditorGpuCtx<'_>) {
-        let prev = self.studio.active_tool;
+        let prev = self.studio.readback().active_tool();
         if next != prev && (self.active_brush.is_some() || self.active_tool_session.is_some()) {
             self.end_stroke(ctx);
         }
@@ -784,7 +805,7 @@ impl EditorState {
         {
             self.commit_transform_session(ctx);
         }
-        self.studio.active_tool = next;
+        self.studio.readback_mut().set_active_tool(next);
         if next == ToolKind::Transform && self.floating_transform.is_none() {
             self.begin_transform_session();
         }
@@ -795,9 +816,9 @@ impl EditorState {
         self.cursor_screen_pos = Some(screen_pos);
     }
 
-    /// `true` while an interactive text-editing session is live.
+    /// Single canonical check whether an interactive text-editing session is active.
     #[must_use]
-    pub fn text_session_active(&self) -> bool {
+    pub fn is_editing(&self) -> bool {
         self.text_session.is_some()
     }
 
@@ -817,7 +838,7 @@ impl EditorState {
         screen_pos: [f32; 2],
         ctx: &mut EditorGpuCtx<'_>,
     ) -> bool {
-        if self.studio.active_tool != ToolKind::Text {
+        if self.studio.readback().active_tool() != ToolKind::Text {
             return false;
         }
         if self.text_session.is_some() {
@@ -838,30 +859,19 @@ impl EditorState {
             .find_layer(active_id)
             .is_some_and(|layer| matches!(layer.kind, LayerKind::Raster(_)) && layer.visible);
         if !layer_ready {
-            self.studio.status_message =
-                Some("Select a visible raster layer to place text.".to_string());
+            self.set_status("Select a visible raster layer to place text.");
             return false;
         }
         self.ensure_default_text_rasterizer();
         let Some(rasterizer) = self.default_text_font.clone() else {
-            self.studio.status_message = Some("Bundled text font failed to load.".to_string());
+            self.set_status("Bundled text font failed to load.");
             return false;
         };
         let picked = self.studio.picker.picked_color();
-        let spec = TextBoxSpec {
-            origin_px: [canvas_pos.x.floor(), canvas_pos.y.floor()],
-            font_size_px: self.studio.text_size_px,
-            line_height: self.studio.text_line_height,
-            letter_spacing_px: self.studio.text_letter_spacing_px,
-            align: self.studio.text_align,
-            max_width_px: if self.studio.text_wrap_enabled {
-                Some(self.studio.text_wrap_width_px)
-            } else {
-                None
-            },
-            color: [picked.r, picked.g, picked.b, picked.a],
-            ..Default::default()
-        };
+        let spec = self.studio.readback().text_spec_for_origin(
+            [canvas_pos.x.floor(), canvas_pos.y.floor()],
+            [picked.r, picked.g, picked.b, picked.a],
+        );
         let session = ActiveTextSession::new(
             rasterizer,
             None,
@@ -870,6 +880,7 @@ impl EditorState {
             HistoryBuilder::new("Text", active_id.0),
         );
         self.text_session = Some(session);
+        self.sync_text_ui_state();
         true
     }
 
@@ -934,13 +945,16 @@ impl EditorState {
         let spec = session.spec().clone();
         if spec.text.trim().is_empty() {
             self.restore_discarded_text_session(session, layer_id, ctx);
+            self.sync_text_ui_state();
             return;
         }
         let entry = {
             let Some(grid) = self.raster_grid_mut(layer_id) else {
+                self.sync_text_ui_state();
                 return;
             };
             let Some(entry) = session.finish(grid) else {
+                self.sync_text_ui_state();
                 return;
             };
             entry
@@ -954,6 +968,7 @@ impl EditorState {
         if side.mutated {
             self.autosave_dirty = true;
         }
+        self.sync_text_ui_state();
     }
 
     /// Cancels the live text session, restoring the pre-session pixels.
@@ -963,6 +978,7 @@ impl EditorState {
         };
         let layer_id = session.layer_id();
         self.restore_discarded_text_session(session, layer_id, ctx);
+        self.sync_text_ui_state();
     }
 
     /// Loads a user font file into the project font table; swaps the font of
@@ -971,12 +987,12 @@ impl EditorState {
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
             Err(err) => {
-                self.studio.status_message = Some(format!("Cannot read font: {err}"));
+                self.set_status(format!("Cannot read font: {err}"));
                 return;
             }
         };
         let Ok(rasterizer) = TextRasterizer::from_font_bytes(&bytes) else {
-            self.studio.status_message = Some("Unsupported or corrupt font file.".to_string());
+            self.set_status("Unsupported or corrupt font file.");
             return;
         };
         let name = rasterizer.font_name().unwrap_or("font").to_string();
@@ -989,7 +1005,8 @@ impl EditorState {
         {
             self.recomposite_tiles(Some(&touched), ctx);
         }
-        self.studio.status_message = Some(format!("Loaded font: {name}"));
+        self.sync_text_ui_state();
+        self.set_status(format!("Loaded font: {name}"));
     }
 
     fn restore_discarded_text_session(
@@ -1041,40 +1058,41 @@ impl EditorState {
         change: impl FnOnce(&mut ActiveTextSession, &mut TileGrid) -> Vec<TileCoord>,
         ctx: &mut EditorGpuCtx<'_>,
     ) {
-        if let Some(touched) = self.with_active_text_session(change)
-            && !touched.is_empty()
-        {
-            self.recomposite_tiles(Some(&touched), ctx);
+        if let Some(touched) = self.with_active_text_session(change) {
+            if !touched.is_empty() {
+                self.recomposite_tiles(Some(&touched), ctx);
+            }
+            self.sync_text_ui_state();
         }
     }
 
-    /// Mirrors the live text session onto [`StudioState`] for the tool HUD.
+    /// Synchronizes live text session editing/spec fields onto [`DocumentReadback`].
     pub fn sync_text_ui_state(&mut self) {
         if let Some(session) = &self.text_session {
-            let spec = session.spec();
-            self.studio.text_session_active = true;
-            self.studio.text_font_name = session.font_name().unwrap_or("Default").to_string();
-            self.studio.text_size_px = spec.font_size_px;
-            self.studio.text_line_height = spec.line_height;
-            self.studio.text_letter_spacing_px = spec.letter_spacing_px;
-            self.studio.text_align = spec.align;
-            self.studio.text_wrap_enabled = spec.max_width_px.is_some();
-            self.studio.text_wrap_width_px = spec.max_width_px.unwrap_or(240.0);
+            let spec = session.spec().clone();
+            let font_name = session.font_name().unwrap_or("Default").to_string();
+            self.studio
+                .readback_mut()
+                .sync_text_from_session(&spec, &font_name);
         } else {
-            self.studio.text_session_active = false;
+            self.studio.readback_mut().clear_text_editing();
         }
     }
 
     /// Returns `true` when the Home launcher or in-app file explorer modal blocks canvas input.
     #[must_use]
     pub fn is_modal_open(&self) -> bool {
-        self.studio.show_home_screen || self.studio.file_browser.is_some()
+        self.studio.view.show_home_screen || self.studio.view.file_browser.is_some()
     }
 
     /// Returns `true` when `canvas_pos` lies inside `[0, document_width) x [0, document_height)`.
     #[must_use]
     pub fn is_inside_canvas(&self, canvas_pos: Vec2) -> bool {
-        can_draw_at_canvas_pos(self.studio.document_size, canvas_pos, ToolKind::Brush)
+        can_draw_at_canvas_pos(
+            self.studio.readback().document_size(),
+            canvas_pos,
+            ToolKind::Brush,
+        )
     }
 
     /// Begins a tool interaction at `screen_pos`.
@@ -1121,7 +1139,7 @@ impl EditorState {
                 [ctx.viewport[0].max(1) as f32, ctx.viewport[1].max(1) as f32],
                 &self.studio.camera_3d,
             )?;
-            let [doc_w, doc_h] = self.studio.document_size;
+            let [doc_w, doc_h] = self.studio.readback().document_size();
             let u = hit.uv[0].rem_euclid(1.0);
             let v = 1.0 - hit.uv[1].rem_euclid(1.0);
             Some(Vec2::new(
@@ -1154,9 +1172,9 @@ impl EditorState {
             self.last_3d_uv_pos = Some(canvas_pos);
         }
         if !can_draw_at_canvas_pos(
-            self.studio.document_size,
+            self.studio.readback().document_size(),
             canvas_pos,
-            self.studio.active_tool,
+            self.studio.readback().active_tool(),
         ) {
             return;
         }
@@ -1165,7 +1183,7 @@ impl EditorState {
             locked_dir: None,
         };
 
-        if self.studio.active_tool == ToolKind::Select {
+        if self.studio.readback().active_tool() == ToolKind::Select {
             self.select_drag = Some(SelectDrag {
                 start: canvas_pos,
                 curr: canvas_pos,
@@ -1174,7 +1192,7 @@ impl EditorState {
             return;
         }
 
-        if self.studio.active_tool == ToolKind::Transform {
+        if self.studio.readback().active_tool() == ToolKind::Transform {
             if self.floating_transform.is_none() {
                 self.begin_transform_session();
             }
@@ -1195,13 +1213,12 @@ impl EditorState {
             return;
         };
         if !matches!(layer.kind, LayerKind::Raster(_)) || !layer.visible {
-            self.studio.status_message =
-                Some("Select a visible raster layer to use this tool.".to_string());
+            self.set_status("Select a visible raster layer to use this tool.".to_string());
             return;
         }
         let alpha_lock = layer.alpha_lock;
 
-        if self.studio.active_tool == ToolKind::Brush {
+        if self.studio.readback().active_tool() == ToolKind::Brush {
             let picked = self.studio.picker.picked_color();
             let mut reservoir = BrushReservoir::new();
             reservoir.load([picked.r, picked.g, picked.b, picked.a], 1.0);
@@ -1221,7 +1238,8 @@ impl EditorState {
                     dispatched_count: 0,
                     last_dab_pos: None,
                     stroke_seed: (timestamp_ms as u32)
-                        ^ (self.studio.total_strokes as u32).wrapping_mul(2_654_435_761),
+                        ^ (self.studio.readback().total_strokes() as u32)
+                            .wrapping_mul(2_654_435_761),
                     step_counter: 0,
                     tilt,
                 },
@@ -1235,8 +1253,8 @@ impl EditorState {
         let picked = self.studio.picker.picked_color();
         let mut params = self.studio.tool_params;
         params.alpha_lock = alpha_lock;
-        let doc_size = self.studio.document_size;
-        let tool = self.studio.active_tool;
+        let doc_size = self.studio.readback().document_size();
+        let tool = self.studio.readback().active_tool();
 
         if let Some(layer) = self.doc.find_layer_mut(active_id)
             && let LayerKind::Raster(grid) = &mut layer.kind
@@ -1292,7 +1310,9 @@ impl EditorState {
             return;
         };
         if self.is_3d_paint_viewport_active() {
-            let seam_jump = (self.studio.document_size[0].max(self.studio.document_size[1]) as f32
+            let seam_jump = (self.studio.readback().document_size()[0]
+                .max(self.studio.readback().document_size()[1])
+                as f32
                 * 0.22)
                 .max(48.0);
             if let Some(prev_uv) = self.last_3d_uv_pos
@@ -1359,7 +1379,7 @@ impl EditorState {
                 self.studio
                     .ruler
                     .snap_stroke_point(anchor, canvas_pos, &mut self.snap_lock);
-            let push = match self.studio.active_tool {
+            let push = match self.studio.readback().active_tool() {
                 ToolKind::LassoFill => self
                     .pending_tool_points
                     .last()
@@ -1434,15 +1454,14 @@ impl EditorState {
                 match commit_brush_stroke_on_target(stroke, &mut target, &mut self.history) {
                     Ok(side) => {
                         if side.stroked {
-                            self.studio.total_strokes += 1;
+                            self.studio.readback_mut().bump_total_strokes();
                         }
                         if side.mutated {
                             self.autosave_dirty = true;
                         }
                     }
                     Err(err) => {
-                        self.studio.status_message =
-                            Some(format!("Brush readback failed (undo skipped): {err}"));
+                        self.set_status(format!("Brush readback failed (undo skipped): {err}"));
                     }
                 }
             }
@@ -1460,10 +1479,10 @@ impl EditorState {
             if let Some(picked) = outcome.picked_color {
                 self.studio.picker.primary = picked;
                 self.studio.picker.set_bridge_t(0.0);
-                self.studio.status_message = Some("Picked color into Primary swatch.".to_string());
+                self.set_status("Picked color into Primary swatch.".to_string());
             }
             if outcome.stroked {
-                self.studio.total_strokes += 1;
+                self.studio.readback_mut().bump_total_strokes();
             }
             if outcome.mutated {
                 self.autosave_dirty = true;
@@ -1664,13 +1683,13 @@ impl EditorState {
     /// Selects the full canvas (`Ctrl+A`).
     pub fn select_all(&mut self) {
         self.selection = SelectionMask::select_all(self.doc.width, self.doc.height);
-        self.studio.status_message = Some("Selected entire canvas.".to_string());
+        self.set_status("Selected entire canvas.".to_string());
     }
 
     /// Clears any active pixel selection (`Ctrl+D`).
     pub fn clear_selection(&mut self) {
         self.selection.clear();
-        self.studio.status_message = Some("Cleared selection.".to_string());
+        self.set_status("Cleared selection.".to_string());
     }
 
     /// Inverts the active pixel selection (`Ctrl+Shift+I`).
@@ -1683,7 +1702,7 @@ impl EditorState {
         self.flush_pending_interactive_work(ctx);
         if let Some((_, ft)) = &self.floating_transform {
             self.clipboard = Some(ft.to_clipboard());
-            self.studio.status_message = Some("Copied floating transform pixels.".to_string());
+            self.set_status("Copied floating transform pixels.".to_string());
             return;
         }
         let active_id = self.doc.active_layer;
@@ -1691,15 +1710,15 @@ impl EditorState {
             return;
         };
         let LayerKind::Raster(grid) = &layer.kind else {
-            self.studio.status_message = Some("Select a raster layer to copy from.".to_string());
+            self.set_status("Select a raster layer to copy from.".to_string());
             return;
         };
         if let Some(clip) = copy_selected_pixels(grid, &self.selection) {
             let [x0, y0, x1, y1] = clip.bounds;
             self.clipboard = Some(clip);
-            self.studio.status_message = Some(format!("Copied {}x{} region.", x1 - x0, y1 - y0));
+            self.set_status(format!("Copied {}x{} region.", x1 - x0, y1 - y0));
         } else {
-            self.studio.status_message = Some("Nothing in selection/layer to copy.".to_string());
+            self.set_status("Nothing in selection/layer to copy.".to_string());
         }
     }
 
@@ -1716,7 +1735,7 @@ impl EditorState {
             return;
         };
         if !layer.visible {
-            self.studio.status_message = Some("Select a visible raster layer to cut.".to_string());
+            self.set_status("Select a visible raster layer to cut.".to_string());
             return;
         }
         let outcome = {
@@ -1733,9 +1752,9 @@ impl EditorState {
             {
                 self.autosave_dirty = true;
             }
-            self.studio.status_message = Some(format!("Cut {}x{} region.", x1 - x0, y1 - y0));
+            self.set_status(format!("Cut {}x{} region.", x1 - x0, y1 - y0));
         } else {
-            self.studio.status_message = Some("Nothing in selection/layer to cut.".to_string());
+            self.set_status("Nothing in selection/layer to cut.".to_string());
         }
     }
 
@@ -1745,7 +1764,7 @@ impl EditorState {
             self.commit_transform_session(ctx);
         }
         let Some(clip) = self.clipboard.clone() else {
-            self.studio.status_message = Some("Clipboard is empty.".to_string());
+            self.set_status("Clipboard is empty.".to_string());
             return;
         };
 
@@ -1770,10 +1789,11 @@ impl EditorState {
         {
             let touched = ft.preview_into(grid);
             self.floating_transform = Some((target_layer_id, ft));
-            self.studio.active_tool = ToolKind::Transform;
+            self.studio
+                .readback_mut()
+                .set_active_tool(ToolKind::Transform);
             self.recomposite_tiles(Some(&touched), ctx);
-            self.studio.status_message =
-                Some("Pasted pixels (drag to position, Enter to commit).".to_string());
+            self.set_status("Pasted pixels (drag to position, Enter to commit).".to_string());
         }
     }
 
@@ -1813,7 +1833,7 @@ impl EditorState {
         if !factor.is_finite() || factor <= 0.0 {
             return;
         }
-        match self.studio.active_tool {
+        match self.studio.readback().active_tool() {
             ToolKind::Brush => {
                 let next = (self.studio.brush.radius_px * factor).clamp(1.0, 128.0);
                 self.studio.brush.radius_px = next;
@@ -1831,7 +1851,7 @@ impl EditorState {
             return;
         }
         if self.studio.studio_mode == StudioMode::TexturePaint3D {
-            let path_str = self.studio.slop3d_path.trim().to_string();
+            let path_str = self.studio.readback().slop3d_path().trim().to_string();
             if path_str.is_empty() {
                 self.open_file_dialog_or_browser(DialogKind::Save3dSlop, "model.3dslop");
             } else {
@@ -1839,7 +1859,7 @@ impl EditorState {
             }
             return;
         }
-        let path_str = self.studio.slop_path.trim().to_string();
+        let path_str = self.studio.readback().slop_path().trim().to_string();
         if path_str.is_empty() {
             self.open_file_dialog_or_browser(DialogKind::SaveSlop, "project.slop");
         } else {
@@ -1851,10 +1871,10 @@ impl EditorState {
     pub fn trigger_save_as_slop_dialog(&mut self) {
         if self.pending_dialog.is_none() {
             if self.studio.studio_mode == StudioMode::TexturePaint3D {
-                let p = self.studio.slop3d_path.clone();
+                let p = self.studio.readback().slop3d_path().to_string();
                 self.open_file_dialog_or_browser(DialogKind::Save3dSlop, &p);
             } else {
-                let p = self.studio.slop_path.clone();
+                let p = self.studio.readback().slop_path().to_string();
                 self.open_file_dialog_or_browser(DialogKind::SaveSlop, &p);
             }
         }
@@ -1864,10 +1884,10 @@ impl EditorState {
     pub fn trigger_open_slop_dialog(&mut self) {
         if self.pending_dialog.is_none() {
             if self.studio.studio_mode == StudioMode::TexturePaint3D {
-                let p = self.studio.slop3d_path.clone();
+                let p = self.studio.readback().slop3d_path().to_string();
                 self.open_file_dialog_or_browser(DialogKind::Open3dSlop, &p);
             } else {
-                let p = self.studio.slop_path.clone();
+                let p = self.studio.readback().slop_path().to_string();
                 self.open_file_dialog_or_browser(DialogKind::OpenSlop, &p);
             }
         }
@@ -1879,29 +1899,29 @@ impl EditorState {
             self.cancel_text_session(ctx);
             return true;
         }
-        if self.studio.file_browser.take().is_some() {
+        if self.studio.view.file_browser.take().is_some() {
             return true;
         }
-        if self.studio.layer_context_menu.take().is_some()
-            || self.studio.layer_rename_target.take().is_some()
-            || self.studio.palette_context_menu.take().is_some()
+        if self.studio.view.layer_context_menu.take().is_some()
+            || self.studio.view.layer_rename_target.take().is_some()
+            || self.studio.palettes.context_menu.take().is_some()
         {
             return true;
         }
-        if self.studio.show_export_menu {
-            self.studio.show_export_menu = false;
+        if self.studio.view.show_export_menu {
+            self.studio.view.show_export_menu = false;
             return true;
         }
-        if self.studio.show_shortcuts_help {
-            self.studio.show_shortcuts_help = false;
+        if self.studio.view.show_shortcuts_help {
+            self.studio.view.show_shortcuts_help = false;
             return true;
         }
-        if self.studio.show_adjustments_window {
-            self.studio.show_adjustments_window = false;
+        if self.studio.view.show_adjustments_window {
+            self.studio.view.show_adjustments_window = false;
             return true;
         }
-        if self.studio.show_brush_editor {
-            self.studio.show_brush_editor = false;
+        if self.studio.view.show_brush_editor {
+            self.studio.view.show_brush_editor = false;
             return true;
         }
         if self.floating_transform.is_some() {
@@ -1921,14 +1941,13 @@ impl EditorState {
             return;
         };
         let LayerKind::Raster(grid) = &layer.kind else {
-            self.studio.status_message =
-                Some("Select a raster layer with pixels to transform.".to_string());
+            self.set_status("Select a raster layer with pixels to transform.".to_string());
             return;
         };
         if let Some(ft) = FloatingTransform::begin(active_id.0, grid, &self.selection) {
             self.floating_transform = Some((active_id, ft));
         } else {
-            self.studio.status_message = Some("Nothing on active layer to transform.".to_string());
+            self.set_status("Nothing on active layer to transform.".to_string());
         }
     }
 
@@ -1957,9 +1976,9 @@ impl EditorState {
         self.camera.rotate_at(screen_x, screen_y, delta_rad);
     }
 
-    /// Sets the bottom/status feedback banner message.
+    /// Sets the bottom/status feedback banner message through [`ToastChannel`].
     pub fn set_status(&mut self, msg: impl Into<String>) {
-        self.studio.status_message = Some(msg.into());
+        self.studio.readback_mut().toast_mut().set(msg);
     }
 
     pub fn build_overlay(&self) -> CanvasOverlay {
@@ -2022,20 +2041,20 @@ impl EditorState {
         };
 
         let show_brush_ring = matches!(
-            self.studio.active_tool,
+            self.studio.readback().active_tool(),
             ToolKind::Brush
                 | ToolKind::Eraser
                 | ToolKind::Smudge
                 | ToolKind::Blur
                 | ToolKind::Liquify
         );
-        let raw_r = if self.studio.active_tool == ToolKind::Brush {
+        let raw_r = if self.studio.readback().active_tool() == ToolKind::Brush {
             self.studio.brush.radius_px
         } else {
             self.studio.tool_params.radius_px
         };
 
-        let [doc_w, doc_h] = self.studio.document_size;
+        let [doc_w, doc_h] = self.studio.readback().document_size();
         let guide_segments_screen: Vec<_> = self
             .studio
             .ruler
@@ -2111,43 +2130,68 @@ impl EditorState {
     }
 
     pub fn apply_ui_actions(&mut self, actions: UiActions, ctx: &mut EditorGpuCtx<'_>) {
-        if self.text_session.is_some() && self.studio.active_tool != ToolKind::Text {
-            self.commit_text_session(ctx);
+        if let Some(toast_cmd) = actions.status_toast {
+            match toast_cmd {
+                Some(msg) => self.set_status(msg),
+                None => self.studio.readback_mut().toast_mut().clear(),
+            }
         }
-        if actions.begin_text_session
-            && let Some(pos) = self.cursor_screen_pos
+        if let Some(idx) = actions.remove_recent_slop
+            && self.studio.readback_mut().remove_recent_slop_at(idx)
         {
-            self.try_begin_text_session(pos, ctx);
+            save_recent_slop_files(self.studio.readback().recent_slop_files());
+        }
+        if let Some(idx) = actions.remove_recent_3dslop
+            && self.studio.readback_mut().remove_recent_3dslop_at(idx)
+        {
+            save_recent_3dslop_files(self.studio.readback().recent_3dslop_files());
+        }
+        if let Some(next_tool) = actions.set_tool {
+            self.set_active_tool(next_tool, ctx);
         }
         if let Some(size_px) = actions.text_set_size_px {
+            self.studio.readback_mut().set_text_size_px_clamped(size_px);
             self.apply_text_spec_change(|session, grid| session.set_font_size(grid, size_px), ctx);
         }
         if let Some(line_height) = actions.text_set_line_height {
+            self.studio
+                .readback_mut()
+                .set_text_line_height_clamped(line_height);
             self.apply_text_spec_change(
                 |session, grid| session.set_line_height(grid, line_height),
                 ctx,
             );
         }
         if let Some(letter_spacing) = actions.text_set_letter_spacing_px {
+            self.studio
+                .readback_mut()
+                .set_text_letter_spacing_clamped(letter_spacing);
             self.apply_text_spec_change(
                 |session, grid| session.set_letter_spacing(grid, letter_spacing),
                 ctx,
             );
         }
         if let Some(align) = actions.text_set_align {
+            self.studio.readback_mut().set_text_align(align);
             self.apply_text_spec_change(|session, grid| session.set_align(grid, align), ctx);
         }
         if actions.text_toggle_wrap {
+            let next_enabled = !self.studio.readback().text_wrap_enabled();
+            let width = self.studio.readback().text_wrap_width_px();
+            self.studio.readback_mut().set_text_wrap(next_enabled, None);
             self.apply_text_spec_change(
                 |session, grid| {
                     let enabled = session.spec().max_width_px.is_none();
-                    let width = session.spec().max_width_px.unwrap_or(240.0);
-                    session.set_wrap(grid, enabled, width)
+                    let w = session.spec().max_width_px.unwrap_or(width);
+                    session.set_wrap(grid, enabled, w)
                 },
                 ctx,
             );
         }
         if let Some(width_px) = actions.text_set_wrap_width_px {
+            self.studio
+                .readback_mut()
+                .set_text_wrap(true, Some(width_px));
             self.apply_text_spec_change(
                 |session, grid| session.set_wrap(grid, true, width_px),
                 ctx,
@@ -2340,10 +2384,9 @@ impl EditorState {
                 apply_correction_to_grid(&corr, grid);
                 self.history.push(builder.finish(grid));
                 need_recomposite = true;
-                self.studio.status_message = Some("Applied value correction.".to_string());
+                self.set_status("Applied value correction.".to_string());
             } else {
-                self.studio.status_message =
-                    Some("Select a raster layer to apply value correction.".to_string());
+                self.set_status("Select a raster layer to apply value correction.".to_string());
             }
         }
         if let Some(path) = actions.save_psd {
@@ -2392,7 +2435,8 @@ impl EditorState {
             self.export_layers_zip_path(std::path::Path::new(&path));
         }
         if let Some(path) = actions.load_model_3d {
-            if self.studio.studio_mode == StudioMode::TexturePaint3D || self.studio.show_home_screen
+            if self.studio.studio_mode == StudioMode::TexturePaint3D
+                || self.studio.view.show_home_screen
             {
                 self.new_3dslop_from_model_path(std::path::Path::new(&path), ctx);
                 need_recomposite = true;
@@ -2416,26 +2460,26 @@ impl EditorState {
             self.open_file_dialog_or_browser(DialogKind::OpenReferenceImage, "");
         }
         if actions.open_brush_dialog && self.pending_dialog.is_none() {
-            let p = self.studio.brush_path.clone();
+            let p = self.studio.readback().brush_path().to_string();
             self.open_file_dialog_or_browser(DialogKind::OpenBrush, &p);
         }
         if actions.open_brush_dir_dialog && self.pending_dialog.is_none() {
-            let p = self.studio.brush_path.clone();
+            let p = self.studio.readback().brush_path().to_string();
             self.open_file_dialog_or_browser(DialogKind::PickBrushDir, &p);
         }
         if actions.open_psd_dialog && self.pending_dialog.is_none() {
-            let p = self.studio.psd_path.clone();
+            let p = self.studio.readback().psd_path().to_string();
             self.open_file_dialog_or_browser(DialogKind::OpenPsd, &p);
         }
         if actions.open_aseprite_dialog && self.pending_dialog.is_none() {
             self.open_file_dialog_or_browser(DialogKind::OpenAseprite, "sprite.aseprite");
         }
         if actions.save_psd_dialog && self.pending_dialog.is_none() {
-            let p = self.studio.psd_path.clone();
+            let p = self.studio.readback().psd_path().to_string();
             self.open_file_dialog_or_browser(DialogKind::SavePsd, &p);
         }
         if actions.save_png_dialog && self.pending_dialog.is_none() {
-            let p = self.studio.png_path.clone();
+            let p = self.studio.readback().png_path().to_string();
             self.open_file_dialog_or_browser(DialogKind::SavePng, &p);
         }
         if let Some(ref path_str) = actions.save_png {
@@ -2445,43 +2489,43 @@ impl EditorState {
             self.reset_new_canvas(w, h, ctx);
         }
         if actions.recent_slop_changed {
-            save_recent_slop_files(&self.studio.recent_slop_files);
+            save_recent_slop_files(self.studio.readback().recent_slop_files());
         }
         if actions.recent_3dslop_changed {
-            save_recent_3dslop_files(&self.studio.recent_3dslop_files);
+            save_recent_3dslop_files(self.studio.readback().recent_3dslop_files());
         }
         if actions.palettes_changed {
-            save_palettes_to_disk(&self.studio.palettes);
+            save_palettes_to_disk(&self.studio.palettes.decks);
         }
         if actions.open_slop_dialog && self.pending_dialog.is_none() {
-            let p = self.studio.slop_path.clone();
+            let p = self.studio.readback().slop_path().to_string();
             self.open_file_dialog_or_browser(DialogKind::OpenSlop, &p);
         }
         if actions.save_slop_dialog && self.pending_dialog.is_none() {
-            let p = self.studio.slop_path.clone();
+            let p = self.studio.readback().slop_path().to_string();
             self.open_file_dialog_or_browser(DialogKind::SaveSlop, &p);
         }
         if actions.open_3dslop_dialog && self.pending_dialog.is_none() {
-            let p = self.studio.slop3d_path.clone();
+            let p = self.studio.readback().slop3d_path().to_string();
             self.open_file_dialog_or_browser(DialogKind::Open3dSlop, &p);
         }
         if actions.save_3dslop_dialog && self.pending_dialog.is_none() {
-            let p = self.studio.slop3d_path.clone();
+            let p = self.studio.readback().slop3d_path().to_string();
             self.open_file_dialog_or_browser(DialogKind::Save3dSlop, &p);
         }
         if actions.new_3dslop_model_dialog && self.pending_dialog.is_none() {
             self.open_file_dialog_or_browser(DialogKind::New3dSlopModel, "");
         }
         if actions.save_3d_render_png_dialog && self.pending_dialog.is_none() {
-            let p = self.studio.png_path.clone();
+            let p = self.studio.readback().png_path().to_string();
             self.open_file_dialog_or_browser(DialogKind::Save3dRenderPng, &p);
         }
         if actions.save_gif_dialog && self.pending_dialog.is_none() {
-            let p = self.studio.gif_path.clone();
+            let p = self.studio.readback().gif_path().to_string();
             self.open_file_dialog_or_browser(DialogKind::SaveGif, &p);
         }
         if actions.export_layers_zip_dialog && self.pending_dialog.is_none() {
-            let p = self.studio.export_zip_path.clone();
+            let p = self.studio.readback().export_zip_path().to_string();
             self.open_file_dialog_or_browser(DialogKind::ExportLayersZip, &p);
         }
         if actions.open_model_3d_dialog && self.pending_dialog.is_none() {
@@ -2494,7 +2538,7 @@ impl EditorState {
             if let Some(ref_3d) = ctx.ref_3d_gpu.as_deref_mut() {
                 ref_3d.upload_mesh(ctx.device, ctx.queue, &self.mesh_3d);
             }
-            self.studio.status_message = Some("Reset 3D Artist Mannequin".to_string());
+            self.set_status("Reset 3D Artist Mannequin".to_string());
         }
         if actions.reset_pose_3d {
             self.mesh_3d.skeleton.reset_pose();
@@ -2536,7 +2580,7 @@ impl EditorState {
                 ref_3d.upload_mesh(ctx.device, ctx.queue, &self.mesh_3d);
             }
             let ms = t0.elapsed().as_millis();
-            self.studio.status_message = Some(format!(
+            self.set_status(format!(
                 "Calculated Auto AO ({} verts, {} samples in {} ms)",
                 self.mesh_3d.vertex_ao.len(),
                 self.studio.ao_quality_samples,
@@ -2548,7 +2592,7 @@ impl EditorState {
             if let Some(ref_3d) = ctx.ref_3d_gpu.as_deref_mut() {
                 ref_3d.upload_mesh(ctx.device, ctx.queue, &self.mesh_3d);
             }
-            self.studio.status_message = Some("Cleared baked Auto AO".to_string());
+            self.set_status("Cleared baked Auto AO".to_string());
         }
         if actions.pick_anim_dir_dialog && self.pending_dialog.is_none() {
             let p = self.studio.anim_export_dir.clone();
@@ -2665,7 +2709,7 @@ impl EditorState {
         }
 
         if actions.reset_view {
-            let [dw, dh] = self.studio.document_size;
+            let [dw, dh] = self.studio.readback().document_size();
             self.camera = Camera2D::fit_document(ctx.viewport[0], ctx.viewport[1], dw, dh);
         }
 
@@ -2719,11 +2763,11 @@ impl EditorState {
     /// Persists an active drawing session on background/suspend/low-memory so an older mobile OS
     /// killing the backgrounded activity can restore the drawing cleanly upon reopening.
     pub fn save_background_session(&mut self) {
-        if self.studio.show_home_screen {
+        if self.studio.view.show_home_screen {
             self.clear_session_restore_flag();
             return;
         }
-        if self.autosave_dirty || self.studio.total_strokes > 0 {
+        if self.autosave_dirty || self.studio.readback().total_strokes() > 0 {
             let saved = self.perform_autosave(false);
             if saved {
                 let target = self.resolved_autosave_target();
@@ -2749,15 +2793,15 @@ impl EditorState {
         if let Ok(project) = load_slop_project(&target) {
             self.install_loaded_project(project, ctx);
             self.recomposite_tiles(None, ctx);
-            self.studio.status_message = Some("Restored drawing session".to_string());
+            self.set_status("Restored drawing session".to_string());
         }
     }
 
     fn resolved_autosave_target(&self) -> std::path::PathBuf {
-        let raw = if self.studio.autosave_path.trim().is_empty() {
+        let raw = if self.studio.readback().autosave_path().trim().is_empty() {
             default_autosave_slop_path()
         } else {
-            std::path::PathBuf::from(self.studio.autosave_path.trim())
+            std::path::PathBuf::from(self.studio.readback().autosave_path().trim())
         };
         if raw.extension().is_none() {
             raw.with_extension("slop")
@@ -2781,8 +2825,10 @@ impl EditorState {
             Ok(()) => {
                 self.autosave_dirty = false;
                 self.last_autosave_at = Instant::now();
-                self.studio.autosave_path = target.display().to_string();
-                self.studio.status_message = Some(if manual_feedback {
+                self.studio
+                    .readback_mut()
+                    .set_autosave_path(target.display().to_string());
+                self.set_status(if manual_feedback {
                     format!("Autosaved to {}", target.display())
                 } else {
                     format!(
@@ -2796,7 +2842,7 @@ impl EditorState {
                 log::error!("autosave failed ({}): {err}", target.display());
                 self.last_autosave_at = Instant::now();
                 if manual_feedback {
-                    self.studio.status_message = Some(format!("Autosave failed: {err}"));
+                    self.set_status(format!("Autosave failed: {err}"));
                 }
                 false
             }
@@ -2841,12 +2887,12 @@ impl EditorState {
             Ok(Some(raw_path)) => match kind.validate_picked_path(raw_path) {
                 Ok(path) => self.apply_validated_dialog_path(kind, &path, ctx),
                 Err(err) => {
-                    self.studio.status_message = Some(err.to_string());
+                    self.set_status(err.to_string());
                 }
             },
             Ok(None) => {}
             Err(err) => {
-                self.studio.status_message = Some(err);
+                self.set_status(err);
                 self.studio.open_inapp_file_browser(kind, "");
             }
         }
@@ -2899,7 +2945,7 @@ impl EditorState {
             DialogKind::Save3dRenderPng => self.save_3d_render_png_path(path),
             DialogKind::PickAnimDir => {
                 self.studio.anim_export_dir = path.display().to_string();
-                self.studio.status_message = Some(format!("Export folder: {}", path.display()));
+                self.set_status(format!("Export folder: {}", path.display()));
             }
             DialogKind::ImportCanvasImage => self.import_image_to_canvas_path(path, ctx),
             DialogKind::OpenReferenceImage => self.load_reference_image_path(path),
@@ -2907,7 +2953,7 @@ impl EditorState {
     }
 
     fn new_empty_frame_doc(&self) -> Document {
-        let [w, h] = self.studio.document_size;
+        let [w, h] = self.studio.readback().document_size();
         let mut doc = Document::new(w.max(1), h.max(1))
             .unwrap_or_else(|_| Document::new(1, 1).unwrap_or_else(|_| unreachable!()));
         // The active document's background is the source of truth for the whole
@@ -2985,6 +3031,7 @@ impl EditorState {
         self.active_brush = None;
         self.active_tool_session = None;
         self.text_session = None;
+        self.studio.readback_mut().clear_text_editing();
         self.floating_transform = None;
         self.transform_drag = None;
         self.transform_preview_dirty = false;
@@ -3004,8 +3051,8 @@ impl EditorState {
     ) {
         let doc_w = doc.width.max(1);
         let doc_h = doc.height.max(1);
-        self.studio.document_size = [doc_w, doc_h];
-        self.studio.show_home_screen = false;
+        self.studio.readback_mut().set_document_size([doc_w, doc_h]);
+        self.studio.view.show_home_screen = false;
         self.doc = doc;
         self.timeline = timeline;
         self.active_anim_frame = active_anim_frame;
@@ -3094,7 +3141,7 @@ impl EditorState {
         self.frame_histories = shifted_hists;
         self.active_anim_frame = next_frame;
         ctx.paint_gpu.clear_gpu_tiles();
-        self.studio.status_message = Some(format!("Deleted frame {}", cur + 1));
+        self.set_status(format!("Deleted frame {}", cur + 1));
     }
 
     pub fn recomposite_tiles(&mut self, coords: Option<&[TileCoord]>, ctx: &mut EditorGpuCtx<'_>) {
@@ -3123,7 +3170,7 @@ impl EditorState {
             .add_cel(track_id, target_frame, 1, Some(layer_id))
             .is_ok()
         {
-            self.studio.status_message = Some(format!(
+            self.set_status(format!(
                 "Added animation keyframe on frame {}",
                 target_frame + 1
             ));
@@ -3141,7 +3188,7 @@ impl EditorState {
         let cel_id = cel.id;
         let next_dur = (cel.duration as i32 + delta).max(1) as u32;
         if let Err(err) = track.set_cel_duration(cel_id, next_dur) {
-            self.studio.status_message = Some(format!("Hold adjust blocked: {err}"));
+            self.set_status(format!("Hold adjust blocked: {err}"));
         } else if let Some(updated) = track.cels.iter().find(|c| c.id == cel_id) {
             let end = updated.end_frame();
             if end > self.timeline.total_frames {
@@ -3177,7 +3224,7 @@ impl EditorState {
                         }
                     }
                 }
-                self.studio.status_message = Some(if let Some(err) = sync_err {
+                self.set_status(if let Some(err) = sync_err {
                     format!(
                         "PNG export saved locally ({} files), Android sync error: {err}",
                         paths.len()
@@ -3189,7 +3236,7 @@ impl EditorState {
                 });
             }
             Err(err) => {
-                self.studio.status_message = Some(format!("PNG sequence export error: {err}"));
+                self.set_status(format!("PNG sequence export error: {err}"));
             }
         }
     }
@@ -3242,7 +3289,7 @@ impl EditorState {
                             }
                         }
                     }
-                    self.studio.status_message = Some(if let Some(err) = sync_err {
+                    self.set_status(if let Some(err) = sync_err {
                         format!(
                             "Exported {} layer sheets ({sw}x{sh}), Android sync error: {err}",
                             written.len()
@@ -3261,7 +3308,7 @@ impl EditorState {
                     });
                 }
                 Err(err) => {
-                    self.studio.status_message = Some(format!("Sprite sheet export error: {err}"));
+                    self.set_status(format!("Sprite sheet export error: {err}"));
                 }
             }
             return;
@@ -3288,7 +3335,7 @@ impl EditorState {
                 let sync_png = crate::mobile_stubs::sync_android_anim_file(&png_p, "image/png");
                 let sync_json =
                     crate::mobile_stubs::sync_android_anim_file(&json_p, "application/json");
-                self.studio.status_message = Some(match (sync_png, sync_json) {
+                self.set_status(match (sync_png, sync_json) {
                     (Ok(true), Ok(true)) => format!(
                         "Exported {}x{} sheet ({} frames) to selected Android folder",
                         manifest.sheet_width,
@@ -3309,7 +3356,7 @@ impl EditorState {
                 });
             }
             Err(err) => {
-                self.studio.status_message = Some(format!("Sprite sheet export error: {err}"));
+                self.set_status(format!("Sprite sheet export error: {err}"));
             }
         }
     }
@@ -3323,11 +3370,11 @@ impl EditorState {
         self.studio.active_preset = Some(idx);
         self.studio.brush = preset.params;
         self.studio.brush_dynamics = preset.dynamics;
-        self.studio.active_tool = ToolKind::Brush;
+        self.studio.readback_mut().set_active_tool(ToolKind::Brush);
         ctx.paint_gpu.set_brush_tip(ctx.device, preset.tip.as_ref());
         ctx.paint_gpu
             .set_brush_grain(ctx.device, preset.texture.as_ref());
-        self.studio.status_message = Some(format!("Selected brush preset \"{}\"", preset.name));
+        self.set_status(format!("Selected brush preset \"{}\"", preset.name));
     }
 
     /// Returns the active preset index, creating a fresh preset from the
@@ -3380,11 +3427,10 @@ impl EditorState {
                 let tip = self.studio.presets[idx].tip.clone();
                 ctx.paint_gpu.set_brush_tip(ctx.device, tip.as_ref());
                 self.save_brush_library_to_disk();
-                self.studio.status_message =
-                    Some(format!("Custom brush tip loaded from {}", path.display()));
+                self.set_status(format!("Custom brush tip loaded from {}", path.display()));
             }
             Err(err) => {
-                self.studio.status_message = Some(err);
+                self.set_status(err);
             }
         }
     }
@@ -3404,11 +3450,10 @@ impl EditorState {
                 let grain = self.studio.presets[idx].texture.clone();
                 ctx.paint_gpu.set_brush_grain(ctx.device, grain.as_ref());
                 self.save_brush_library_to_disk();
-                self.studio.status_message =
-                    Some(format!("Custom brush grain loaded from {}", path.display()));
+                self.set_status(format!("Custom brush grain loaded from {}", path.display()));
             }
             Err(err) => {
-                self.studio.status_message = Some(err);
+                self.set_status(err);
             }
         }
     }
@@ -3424,7 +3469,7 @@ impl EditorState {
             self.studio.presets[idx].set_custom_tip(None);
         }
         ctx.paint_gpu.set_brush_tip(ctx.device, None);
-        self.studio.status_message = Some("Brush tip reset to procedural default".to_string());
+        self.set_status("Brush tip reset to procedural default".to_string());
     }
 
     /// Clears the active brush's custom grain texture back to the procedural
@@ -3438,7 +3483,7 @@ impl EditorState {
             self.studio.presets[idx].set_custom_grain(None);
         }
         ctx.paint_gpu.set_brush_grain(ctx.device, None);
-        self.studio.status_message = Some("Brush grain reset to procedural default".to_string());
+        self.set_status("Brush grain reset to procedural default".to_string());
     }
 
     // ---- Phase C.2: canvas background controls -----------------------------
@@ -3472,7 +3517,7 @@ impl EditorState {
             2 => "tiled texture",
             _ => "transparent checkerboard",
         };
-        self.studio.status_message = Some(format!("Canvas background: {name}"));
+        self.set_status(format!("Canvas background: {name}"));
     }
 
     /// Sets the linear-RGBA tint used by the solid and tiled background modes.
@@ -3530,7 +3575,7 @@ impl EditorState {
                     paper_tooth,
                 };
                 self.apply_canvas_background(ctx);
-                self.studio.status_message = Some(format!(
+                self.set_status(format!(
                     "Canvas background texture {}x{} loaded from {}",
                     img.width,
                     img.height,
@@ -3538,8 +3583,7 @@ impl EditorState {
                 ));
             }
             Err(err) => {
-                self.studio.status_message =
-                    Some(format!("Canvas background texture error: {err}"));
+                self.set_status(format!("Canvas background texture error: {err}"));
             }
         }
     }
@@ -3547,8 +3591,7 @@ impl EditorState {
     fn save_brush_library_to_disk(&mut self) {
         self.studio.sync_active_brush_preset();
         let Some(path) = default_brush_library_path() else {
-            self.studio.status_message =
-                Some("Brush settings synced to session preset memory".to_string());
+            self.set_status("Brush settings synced to session preset memory".to_string());
             return;
         };
         let items: Vec<_> = self
@@ -3563,14 +3606,14 @@ impl EditorState {
             .collect();
         match brush_io::save_brush_library(&path, &items) {
             Ok(()) => {
-                self.studio.status_message = Some(format!(
+                self.set_status(format!(
                     "Saved {} brush preset(s) to {}",
                     items.len(),
                     path.display()
                 ));
             }
             Err(err) => {
-                self.studio.status_message = Some(format!("Brush save error: {err}"));
+                self.set_status(format!("Brush save error: {err}"));
             }
         }
     }
@@ -3586,7 +3629,7 @@ impl EditorState {
             ctx.paint_gpu.set_brush_tip(ctx.device, None);
             ctx.paint_gpu.set_brush_grain(ctx.device, None);
         }
-        self.studio.status_message = Some(format!("Deleted brush preset \"{removed_name}\""));
+        self.set_status(format!("Deleted brush preset \"{removed_name}\""));
     }
 
     /// Removes all presets imported from `source_path`, updating active selection and GPU masks.
@@ -3605,8 +3648,7 @@ impl EditorState {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(source_path);
-        self.studio.status_message =
-            Some(format!("Deleted {removed_count} brush(es) from {label}"));
+        self.set_status(format!("Deleted {removed_count} brush(es) from {label}"));
     }
 
     /// Imports an `.abr`, `.sut`, `.brush`, or `.brushset` file from disk, appends presets, and activates the first.
@@ -3617,8 +3659,7 @@ impl EditorState {
             Ok(pack) => {
                 let count = pack.brushes.len();
                 if count == 0 {
-                    self.studio.status_message =
-                        Some(format!("No brush presets found in {}", clean.display()));
+                    self.set_status(format!("No brush presets found in {}", clean.display()));
                     return;
                 }
                 let src_key = clean.display().to_string();
@@ -3628,15 +3669,15 @@ impl EditorState {
                 self.studio
                     .preset_sources
                     .extend(std::iter::repeat_n(Some(src_key.clone()), count));
-                self.studio.brush_path = src_key;
+                self.studio.readback_mut().set_brush_path(src_key);
                 self.apply_brush_preset(first_idx, ctx);
-                self.studio.status_message = Some(format!(
+                self.set_status(format!(
                     "Imported {count} brush(es) from {}",
                     clean.display()
                 ));
             }
             Err(err) => {
-                self.studio.status_message = Some(format!("Brush import error: {err}"));
+                self.set_status(format!("Brush import error: {err}"));
             }
         }
     }
@@ -3671,7 +3712,7 @@ impl EditorState {
             }
             Some("obj" | "fbx") => {
                 if self.studio.studio_mode == StudioMode::TexturePaint3D
-                    || self.studio.show_home_screen
+                    || self.studio.view.show_home_screen
                 {
                     self.new_3dslop_from_model_path(path, ctx);
                 } else {
@@ -3682,7 +3723,7 @@ impl EditorState {
                 self.import_image_to_canvas_path(path, ctx);
             }
             _ => {
-                self.studio.status_message = Some(format!(
+                self.set_status(format!(
                     "Unsupported file drop: {} (expected .slop, .png/.jpg, .obj/.fbx, .abr/.sut/.brush, or .psd)",
                     path.display()
                 ));
@@ -3715,7 +3756,7 @@ impl EditorState {
                 [off_x, off_y],
             );
         }
-        self.studio.show_home_screen = false;
+        self.studio.view.show_home_screen = false;
         self.autosave_dirty = true;
         self.recomposite_tiles(None, ctx);
     }
@@ -3739,13 +3780,13 @@ impl EditorState {
                     &img.linear,
                     ctx,
                 );
-                self.studio.status_message = Some(format!(
+                self.set_status(format!(
                     "Imported {}x{} image onto layer \"Img: {name}\"",
                     img.width, img.height
                 ));
             }
             Err(err) => {
-                self.studio.status_message = Some(format!("Image import error: {err}"));
+                self.set_status(format!("Image import error: {err}"));
             }
         }
     }
@@ -3777,11 +3818,11 @@ impl EditorState {
                     flip_h: false,
                     version: next_ver,
                 });
-                self.studio.show_reference_window = true;
-                self.studio.status_message = Some(format!("Loaded reference image {name}"));
+                self.studio.view.show_reference_window = true;
+                self.set_status(format!("Loaded reference image {name}"));
             }
             Err(err) => {
-                self.studio.status_message = Some(format!("Reference load error: {err}"));
+                self.set_status(format!("Reference load error: {err}"));
             }
         }
     }
@@ -3797,7 +3838,7 @@ impl EditorState {
             &ref_img.linear_pixels,
             ctx,
         );
-        self.studio.status_message = Some(format!(
+        self.set_status(format!(
             "Placed reference \"{}\" onto new layer",
             ref_img.name
         ));
@@ -3821,30 +3862,27 @@ impl EditorState {
         match save_slop_project(&project, &target) {
             Ok(()) => {
                 let s = target.display().to_string();
-                self.studio.slop_path = s.clone();
+                self.studio.readback_mut().set_slop_path(s.clone());
                 self.studio.record_recent_slop(&s);
-                save_recent_slop_files(&self.studio.recent_slop_files);
+                save_recent_slop_files(self.studio.readback().recent_slop_files());
                 match crate::mobile_stubs::sync_android_saved_file(&target) {
                     Ok(true) => {
                         let name = target
                             .file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or("project.slop");
-                        self.studio.status_message =
-                            Some(format!("Saved {name} to Android storage"));
+                        self.set_status(format!("Saved {name} to Android storage"));
                     }
                     Ok(false) => {
-                        self.studio.status_message =
-                            Some(format!("Saved project {}", target.display()));
+                        self.set_status(format!("Saved project {}", target.display()));
                     }
                     Err(err) => {
-                        self.studio.status_message =
-                            Some(format!("Saved locally, Android write error: {err}"));
+                        self.set_status(format!("Saved locally, Android write error: {err}"));
                     }
                 }
             }
             Err(err) => {
-                self.studio.status_message = Some(format!("Project save error: {err}"));
+                self.set_status(format!("Project save error: {err}"));
             }
         }
     }
@@ -3866,7 +3904,7 @@ impl EditorState {
         self.clear_session_restore_flag();
         self.install_document_state(doc, timeline, 0, BTreeMap::new(), BTreeMap::new(), ctx);
         self.recomposite_tiles(None, ctx);
-        self.studio.status_message = Some(format!("Created {cw}x{ch} canvas"));
+        self.set_status(format!("Created {cw}x{ch} canvas"));
     }
 
     fn install_loaded_project(&mut self, mut project: SlopProject, ctx: &mut EditorGpuCtx<'_>) {
@@ -3898,14 +3936,14 @@ impl EditorState {
         match load_slop_project(path) {
             Ok(project) => {
                 let s = path.display().to_string();
-                self.studio.slop_path = s.clone();
+                self.studio.readback_mut().set_slop_path(s.clone());
                 self.studio.record_recent_slop(&s);
-                save_recent_slop_files(&self.studio.recent_slop_files);
+                save_recent_slop_files(self.studio.readback().recent_slop_files());
                 self.install_loaded_project(project, ctx);
-                self.studio.status_message = Some(format!("Loaded project {}", path.display()));
+                self.set_status(format!("Loaded project {}", path.display()));
             }
             Err(err) => {
-                self.studio.status_message = Some(format!("Project load error: {err}"));
+                self.set_status(format!("Project load error: {err}"));
             }
         }
     }
@@ -3919,7 +3957,7 @@ impl EditorState {
                 let h = imported.project.height;
                 self.install_loaded_project(imported.project, ctx);
                 if frames > 1 {
-                    self.studio.show_timeline_bar = true;
+                    self.studio.view.show_timeline_bar = true;
                 }
                 if !imported.palette.is_empty() {
                     let pal_name = path
@@ -3933,19 +3971,19 @@ impl EditorState {
                         .into_iter()
                         .take(MAX_PALETTE_COLORS)
                         .collect();
-                    self.studio.palettes.push(ColorPalette {
+                    self.studio.palettes.decks.push(ColorPalette {
                         name: pal_name,
                         colors,
                     });
-                    self.studio.active_palette = self.studio.palettes.len() - 1;
-                    save_palettes_to_disk(&self.studio.palettes);
+                    self.studio.palettes.active = self.studio.palettes.decks.len() - 1;
+                    save_palettes_to_disk(&self.studio.palettes.decks);
                 }
-                self.studio.status_message = Some(format!(
+                self.set_status(format!(
                     "Imported Aseprite ({w}x{h}, {layers} layers, {frames} frames)"
                 ));
             }
             Err(err) => {
-                self.studio.status_message = Some(format!("Aseprite import error: {err}"));
+                self.set_status(format!("Aseprite import error: {err}"));
             }
         }
     }
@@ -3956,7 +3994,7 @@ impl EditorState {
                 if self.studio.auto_ao_on_load {
                     loaded.compute_ambient_occlusion(self.studio.ao_quality_samples);
                 }
-                self.studio.status_message = Some(format!(
+                self.set_status(format!(
                     "Loaded 3D model \"{}\" ({} tris, {} parts, {} blendshapes, {} joints)",
                     loaded.name,
                     loaded.indices.len() / 3,
@@ -3973,7 +4011,7 @@ impl EditorState {
                 }
             }
             Err(err) => {
-                self.studio.status_message = Some(format!("3D import error: {err}"));
+                self.set_status(format!("3D import error: {err}"));
             }
         }
     }
@@ -3985,7 +4023,7 @@ impl EditorState {
                 self.create_new_3dslop_from_mesh(loaded, &src, ctx);
             }
             Err(err) => {
-                self.studio.status_message = Some(format!("3D model load error: {err}"));
+                self.set_status(format!("3D model load error: {err}"));
             }
         }
     }
@@ -4008,12 +4046,11 @@ impl EditorState {
         // clamped to >= 256, so failure is unreachable in practice; surface it
         // as a typed status message instead of panicking.
         let Ok(doc) = Document::new(sz.max(1), sz.max(1)) else {
-            self.studio.status_message = Some("3D texture canvas could not be created".to_string());
+            self.set_status("3D texture canvas could not be created".to_string());
             return;
         };
         let Ok(timeline) = Timeline::new(1, 12.0) else {
-            self.studio.status_message =
-                Some("3D texture timeline could not be created".to_string());
+            self.set_status("3D texture timeline could not be created".to_string());
             return;
         };
         self.install_document_state(doc, timeline, 0, BTreeMap::new(), BTreeMap::new(), ctx);
@@ -4022,8 +4059,8 @@ impl EditorState {
         self.model_3d_source = source_label.to_string();
         self.studio.studio_mode = StudioMode::TexturePaint3D;
         self.studio.tex_paint_show_uv_2d = false;
-        self.studio.show_timeline_bar = false;
-        self.studio.show_rulers_3d_window = false;
+        self.studio.view.show_timeline_bar = false;
+        self.studio.view.show_rulers_3d_window = false;
         self.studio.camera_3d.enabled = true;
         self.studio.camera_3d.frame_mesh(&self.mesh_3d);
 
@@ -4033,7 +4070,7 @@ impl EditorState {
             ref_3d.clear_paint_texture(ctx.queue);
         }
         self.recomposite_tiles(None, ctx);
-        self.studio.status_message = Some(format!(
+        self.set_status(format!(
             "3D Texture Paint: \"{}\" ({} tris, {}x{} UV canvas)",
             self.mesh_3d.name,
             self.mesh_3d.indices.len() / 3,
@@ -4059,26 +4096,25 @@ impl EditorState {
         match save_slop3d_project(&proj, &target) {
             Ok(()) => {
                 let s = target.display().to_string();
-                self.studio.slop3d_path = s.clone();
+                self.studio.readback_mut().set_slop3d_path(s.clone());
                 self.studio.record_recent_3dslop(&s);
-                save_recent_3dslop_files(&self.studio.recent_3dslop_files);
+                save_recent_3dslop_files(self.studio.readback().recent_3dslop_files());
                 match crate::mobile_stubs::sync_android_saved_file(&target) {
                     Ok(true) => {
-                        self.studio.status_message =
-                            Some("Saved .3dslop to Android storage".to_string());
+                        self.set_status("Saved .3dslop to Android storage".to_string());
                     }
                     Ok(false) => {
-                        self.studio.status_message =
-                            Some(format!("Saved .3dslop project {}", target.display()));
+                        self.set_status(format!("Saved .3dslop project {}", target.display()));
                     }
                     Err(err) => {
-                        self.studio.status_message =
-                            Some(format!(".3dslop saved locally, Android sync error: {err}"));
+                        self.set_status(format!(
+                            ".3dslop saved locally, Android sync error: {err}"
+                        ));
                     }
                 }
             }
             Err(err) => {
-                self.studio.status_message = Some(format!("Save .3dslop error: {err}"));
+                self.set_status(format!("Save .3dslop error: {err}"));
             }
         }
     }
@@ -4087,9 +4123,9 @@ impl EditorState {
         match load_slop3d_project(path) {
             Ok(mut proj) => {
                 let s = path.display().to_string();
-                self.studio.slop3d_path = s.clone();
+                self.studio.readback_mut().set_slop3d_path(s.clone());
                 self.studio.record_recent_3dslop(&s);
-                save_recent_3dslop_files(&self.studio.recent_3dslop_files);
+                save_recent_3dslop_files(self.studio.readback().recent_3dslop_files());
                 if self.studio.auto_ao_on_load && proj.mesh.vertex_ao.is_empty() {
                     proj.mesh
                         .compute_ambient_occlusion(self.studio.ao_quality_samples);
@@ -4107,12 +4143,14 @@ impl EditorState {
                     ctx,
                 );
 
-                self.studio.document_size = [proj.tex_width, proj.tex_height];
+                self.studio
+                    .readback_mut()
+                    .set_document_size([proj.tex_width, proj.tex_height]);
                 self.studio.camera_3d = proj.camera;
                 self.studio.studio_mode = StudioMode::TexturePaint3D;
                 self.studio.tex_paint_show_uv_2d = false;
-                self.studio.show_timeline_bar = false;
-                self.studio.show_rulers_3d_window = false;
+                self.studio.view.show_timeline_bar = false;
+                self.studio.view.show_rulers_3d_window = false;
 
                 if let Some(ref_3d) = ctx.ref_3d_gpu.as_deref_mut() {
                     ref_3d.upload_mesh(ctx.device, ctx.queue, &self.mesh_3d);
@@ -4127,13 +4165,13 @@ impl EditorState {
                     ref_3d.clear_paint_texture(ctx.queue);
                 }
                 self.recomposite_tiles(None, ctx);
-                self.studio.status_message = Some(format!(
+                self.set_status(format!(
                     "Opened .3dslop \"{}\" ({}x{})",
                     self.mesh_3d.name, proj.tex_width, proj.tex_height
                 ));
             }
             Err(err) => {
-                self.studio.status_message = Some(format!("Open .3dslop error: {err}"));
+                self.set_status(format!("Open .3dslop error: {err}"));
             }
         }
     }
@@ -4165,24 +4203,23 @@ impl EditorState {
             .and_then(|bytes| std::fs::write(&target, bytes).map_err(|e| e.to_string()))
         {
             Ok(()) => {
-                self.studio.png_path = target.display().to_string();
+                self.studio
+                    .readback_mut()
+                    .set_png_path(target.display().to_string());
                 match crate::mobile_stubs::sync_android_saved_file(&target) {
                     Ok(true) => {
-                        self.studio.status_message =
-                            Some("Exported 3D render PNG to Android storage".to_string());
+                        self.set_status("Exported 3D render PNG to Android storage".to_string());
                     }
                     Ok(false) => {
-                        self.studio.status_message =
-                            Some(format!("Exported 3D render PNG {}", target.display()));
+                        self.set_status(format!("Exported 3D render PNG {}", target.display()));
                     }
                     Err(err) => {
-                        self.studio.status_message =
-                            Some(format!("3D PNG saved locally, Android sync error: {err}"));
+                        self.set_status(format!("3D PNG saved locally, Android sync error: {err}"));
                     }
                 }
             }
             Err(err) => {
-                self.studio.status_message = Some(format!("3D PNG export error: {err}"));
+                self.set_status(format!("3D PNG export error: {err}"));
             }
         }
     }
@@ -4208,27 +4245,28 @@ impl EditorState {
         );
         match export_3d_turntable_gif(&frames, sz, sz, self.studio.turntable_fps, &target) {
             Ok(()) => {
-                self.studio.gif_path = target.display().to_string();
+                self.studio
+                    .readback_mut()
+                    .set_gif_path(target.display().to_string());
                 match crate::mobile_stubs::sync_android_saved_file(&target) {
                     Ok(true) => {
-                        self.studio.status_message = Some(format!(
+                        self.set_status(format!(
                             "Exported {n_frames}-frame 3D GIF to Android storage"
                         ));
                     }
                     Ok(false) => {
-                        self.studio.status_message = Some(format!(
+                        self.set_status(format!(
                             "Exported {n_frames}-frame 3D turntable GIF {}",
                             target.display()
                         ));
                     }
                     Err(err) => {
-                        self.studio.status_message =
-                            Some(format!("GIF saved locally, Android sync error: {err}"));
+                        self.set_status(format!("GIF saved locally, Android sync error: {err}"));
                     }
                 }
             }
             Err(err) => {
-                self.studio.status_message = Some(format!("3D GIF export error: {err}"));
+                self.set_status(format!("3D GIF export error: {err}"));
             }
         }
     }
@@ -4265,7 +4303,7 @@ impl EditorState {
                         }
                     }
                 }
-                self.studio.status_message = Some(if let Some(err) = sync_err {
+                self.set_status(if let Some(err) = sync_err {
                     format!(
                         "3D PNG sequence saved locally ({} files), Android sync error: {err}",
                         paths.len()
@@ -4281,7 +4319,7 @@ impl EditorState {
                 });
             }
             Err(err) => {
-                self.studio.status_message = Some(format!("3D PNG sequence error: {err}"));
+                self.set_status(format!("3D PNG sequence error: {err}"));
             }
         }
     }
@@ -4304,28 +4342,25 @@ impl EditorState {
         {
             Ok(()) => {
                 let s = target.display().to_string();
-                self.studio.png_path = s;
+                self.studio.readback_mut().set_png_path(s);
                 match crate::mobile_stubs::sync_android_saved_file(&target) {
                     Ok(true) => {
                         let name = target
                             .file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or("artwork.png");
-                        self.studio.status_message =
-                            Some(format!("Exported {name} to Android storage"));
+                        self.set_status(format!("Exported {name} to Android storage"));
                     }
                     Ok(false) => {
-                        self.studio.status_message =
-                            Some(format!("Exported PNG {}", target.display()));
+                        self.set_status(format!("Exported PNG {}", target.display()));
                     }
                     Err(err) => {
-                        self.studio.status_message =
-                            Some(format!("PNG saved locally, Android write error: {err}"));
+                        self.set_status(format!("PNG saved locally, Android write error: {err}"));
                     }
                 }
             }
             Err(err) => {
-                self.studio.status_message = Some(format!("PNG export error: {err}"));
+                self.set_status(format!("PNG export error: {err}"));
             }
         }
     }
@@ -4343,33 +4378,34 @@ impl EditorState {
             &target,
         ) {
             Ok(entries) => {
-                self.studio.export_zip_path = target.display().to_string();
+                self.studio
+                    .readback_mut()
+                    .set_export_zip_path(target.display().to_string());
                 match crate::mobile_stubs::sync_android_saved_file(&target) {
                     Ok(true) => {
                         let name = target
                             .file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or("layers.zip");
-                        self.studio.status_message = Some(format!(
+                        self.set_status(format!(
                             "Exported {} layer PNG(s) to Android storage ({name})",
                             entries.len()
                         ));
                     }
                     Ok(false) => {
-                        self.studio.status_message = Some(format!(
+                        self.set_status(format!(
                             "Exported {} layer PNG(s) to {}",
                             entries.len(),
                             target.display()
                         ));
                     }
                     Err(err) => {
-                        self.studio.status_message =
-                            Some(format!("Exported locally, Android write error: {err}"));
+                        self.set_status(format!("Exported locally, Android write error: {err}"));
                     }
                 }
             }
             Err(err) => {
-                self.studio.status_message = Some(format!("ZIP layer export error: {err}"));
+                self.set_status(format!("ZIP layer export error: {err}"));
             }
         }
     }
@@ -4384,27 +4420,27 @@ impl EditorState {
             .and_then(|bytes| std::fs::write(&target, bytes).map_err(layer_psd::PsdError::Io))
         {
             Ok(()) => {
-                self.studio.psd_path = target.display().to_string();
+                self.studio
+                    .readback_mut()
+                    .set_psd_path(target.display().to_string());
                 match crate::mobile_stubs::sync_android_saved_file(&target) {
                     Ok(true) => {
                         let name = target
                             .file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or("artwork.psd");
-                        self.studio.status_message =
-                            Some(format!("Saved {name} to Android storage"));
+                        self.set_status(format!("Saved {name} to Android storage"));
                     }
                     Ok(false) => {
-                        self.studio.status_message = Some(format!("Saved {}", target.display()));
+                        self.set_status(format!("Saved {}", target.display()));
                     }
                     Err(err) => {
-                        self.studio.status_message =
-                            Some(format!("Saved locally, Android write error: {err}"));
+                        self.set_status(format!("Saved locally, Android write error: {err}"));
                     }
                 }
             }
             Err(err) => {
-                self.studio.status_message = Some(format!("Save error: {err}"));
+                self.set_status(format!("Save error: {err}"));
             }
         }
     }
@@ -4415,7 +4451,9 @@ impl EditorState {
             .and_then(|bytes| import_psd(&bytes))
         {
             Ok(loaded) => {
-                self.studio.psd_path = path.display().to_string();
+                self.studio
+                    .readback_mut()
+                    .set_psd_path(path.display().to_string());
                 let mut timeline = Timeline::new(4, 12.0)
                     .unwrap_or_else(|_| Timeline::new(1, 12.0).unwrap_or_else(|_| unreachable!()));
                 let track_id = timeline.tracks[0].id;
@@ -4428,10 +4466,10 @@ impl EditorState {
                     BTreeMap::new(),
                     ctx,
                 );
-                self.studio.status_message = Some(format!("Loaded {}", path.display()));
+                self.set_status(format!("Loaded {}", path.display()));
             }
             Err(err) => {
-                self.studio.status_message = Some(format!("Load error: {err}"));
+                self.set_status(format!("Load error: {err}"));
             }
         }
     }
@@ -4826,21 +4864,19 @@ mod tests {
 
     #[test]
     fn per_frame_history_map_and_workspace_layout_helpers_work() {
-        let studio_a = StudioState {
-            mobile_compact_ui: Some(true),
-            show_tools_hud: true,
-            show_brush_editor: true,
-            active_palette: 2,
-            ..Default::default()
-        };
+        let mut studio_a = StudioState::default();
+        studio_a.view.mobile_compact_ui = Some(true);
+        studio_a.view.show_tools_hud = true;
+        studio_a.view.show_brush_editor = true;
+        studio_a.palettes.active = 2;
         let encoded = encode_workspace_layout(&studio_a);
 
         let mut studio_b = StudioState::default();
         apply_workspace_layout(&mut studio_b, &encoded);
-        assert_eq!(studio_b.mobile_compact_ui, Some(true));
-        assert!(studio_b.show_tools_hud);
-        assert!(studio_b.show_brush_editor);
-        assert_eq!(studio_b.active_palette, 2);
+        assert_eq!(studio_b.view.mobile_compact_ui, Some(true));
+        assert!(studio_b.view.show_tools_hud);
+        assert!(studio_b.view.show_brush_editor);
+        assert_eq!(studio_b.palettes.active, 2);
 
         let mut frame_histories: BTreeMap<u32, HistoryStack> = BTreeMap::new();
         let mut h0 = HistoryStack::new(16);
@@ -5388,7 +5424,7 @@ mod tests {
 
         editor.set_active_tool(ToolKind::Eraser, &mut ctx);
         assert!(editor.active_brush.is_none());
-        assert_eq!(editor.studio.active_tool, ToolKind::Eraser);
+        assert_eq!(editor.studio.readback().active_tool(), ToolKind::Eraser);
         assert_eq!(editor.history.undo_len(), 1);
         let committed = read_active_pixel(&mut editor.doc, 64, 64);
         assert!(
@@ -5446,9 +5482,100 @@ mod tests {
         assert!(editor.pending_dialog.is_none());
         let msg = editor
             .studio
-            .status_message
-            .as_deref()
+            .readback()
+            .toast()
+            .current()
             .expect("mismatched extension must report status error");
         assert!(msg.contains("Unsupported file type"), "got: {msg}");
+    }
+
+    #[test]
+    fn editor_state_headless_brush_to_text_to_brush_commits_text_session() {
+        let Some((_guard, device, queue, mut pipe, mut editor)) = setup_headless_editor_256()
+        else {
+            return;
+        };
+        let mut ctx = EditorGpuCtx::headless(&device, &queue, &mut pipe, [256, 256]);
+        let mut ime = crate::studio_state::ImeTracker::new();
+        assert_eq!(editor.studio.readback().active_tool(), ToolKind::Brush);
+        assert!(!editor.is_editing());
+
+        // Switch Brush -> Text via single-source tool switch rule.
+        let mut a1 = UiActions {
+            set_tool: Some(ToolKind::Text),
+            ..Default::default()
+        };
+        editor.apply_ui_actions(std::mem::take(&mut a1), &mut ctx);
+        assert_eq!(editor.studio.readback().active_tool(), ToolKind::Text);
+        assert_eq!(ime.sync(editor.is_editing()), None);
+
+        // Place text session inside canvas and type into it.
+        assert!(editor.try_begin_text_session([40.0, 40.0], &mut ctx));
+        assert!(editor.is_editing());
+        assert!(editor.studio.readback().is_editing());
+        assert_eq!(ime.sync(editor.is_editing()), Some(true));
+        editor.text_insert("Hi", &mut ctx);
+
+        // Switch Text -> Brush via single-source entry point: must commit session & update IME.
+        let mut a2 = UiActions {
+            set_tool: Some(ToolKind::Brush),
+            ..Default::default()
+        };
+        editor.apply_ui_actions(std::mem::take(&mut a2), &mut ctx);
+        assert_eq!(editor.studio.readback().active_tool(), ToolKind::Brush);
+        assert!(!editor.is_editing());
+        assert!(!editor.studio.readback().is_editing());
+        assert_eq!(ime.sync(editor.is_editing()), Some(false));
+        assert_eq!(editor.history.undo_len(), 1);
+        let active_layer = editor.doc.find_layer(editor.doc.active_layer).unwrap();
+        assert_eq!(
+            active_layer.text_data.as_ref().map(|t| t.text.as_str()),
+            Some("Hi")
+        );
+    }
+
+    #[test]
+    fn editor_state_headless_readback_mirrors_converge_under_clamping_and_status_updates() {
+        let Some((_guard, device, queue, mut pipe, mut editor)) = setup_headless_editor_256()
+        else {
+            return;
+        };
+        let mut ctx = EditorGpuCtx::headless(&device, &queue, &mut pipe, [256, 256]);
+        editor.set_active_tool(ToolKind::Text, &mut ctx);
+        assert!(editor.try_begin_text_session([32.0, 32.0], &mut ctx));
+        editor.text_insert("A", &mut ctx);
+
+        // Queue absurd UI values + UI toast; renderer clamps and converges readback.
+        let mut actions = UiActions {
+            text_set_size_px: Some(99_999.0),
+            text_set_line_height: Some(0.01),
+            text_set_letter_spacing_px: Some(-5000.0),
+            text_toggle_wrap: true,
+            text_set_wrap_width_px: Some(5.0),
+            ..Default::default()
+        };
+        actions.push_toast("UI action toast");
+        editor.apply_ui_actions(actions, &mut ctx);
+
+        let rb = editor.studio.readback();
+        assert!(rb.is_editing());
+        assert_eq!(rb.text_size_px(), 512.0);
+        assert_eq!(rb.text_line_height(), 0.1);
+        assert_eq!(rb.text_letter_spacing_px(), -512.0);
+        assert!(rb.text_wrap_enabled());
+        assert_eq!(rb.text_wrap_width_px(), 5.0);
+        assert_eq!(rb.toast().current(), Some("UI action toast"));
+
+        // Dismiss toast through UiActions channel.
+        let mut dismiss = UiActions::default();
+        dismiss.dismiss_toast();
+        editor.apply_ui_actions(dismiss, &mut ctx);
+        assert_eq!(editor.studio.readback().toast().current(), None);
+
+        // Background suspend commits open text cleanly.
+        editor.cancel_or_end_active_input(&mut ctx);
+        assert!(!editor.is_editing());
+        assert!(!editor.studio.readback().is_editing());
+        assert_eq!(editor.history.undo_len(), 1);
     }
 }

@@ -44,7 +44,7 @@ impl Renderer {
         let initial_vp = [size.width.max(1), size.height.max(1)];
         let mut editor = EditorState::new_in_memory(initial_vp);
         editor.load_persisted_workspace(initial_vp);
-        let [doc_w, doc_h] = editor.studio.document_size;
+        let [doc_w, doc_h] = editor.studio.readback().document_size();
         let mut gpu = GpuShell::new_for_window(
             window,
             doc_w,
@@ -101,7 +101,7 @@ impl Renderer {
     /// Returns an [`AppError`] if GPU initialization still fails.
     pub fn rebuild_gpu_for_window(&mut self, window: Arc<Window>) -> Result<(), AppError> {
         self.suspend_surface();
-        let [doc_w, doc_h] = self.editor.studio.document_size;
+        let [doc_w, doc_h] = self.editor.studio.readback().document_size();
         let active_preset = self
             .editor
             .studio
@@ -134,8 +134,8 @@ impl Renderer {
 
     /// `true` while an interactive text-editing session is live.
     #[must_use]
-    pub fn text_session_active(&self) -> bool {
-        self.editor.text_session_active()
+    pub fn is_editing(&self) -> bool {
+        self.editor.is_editing()
     }
 
     /// Starts a text-editing session at `screen_pos` when the Text tool is active.
@@ -565,7 +565,7 @@ impl Renderer {
             window.request_redraw();
         }
 
-        let [doc_w, doc_h] = self.editor.studio.document_size;
+        let [doc_w, doc_h] = self.editor.studio.readback().document_size();
         self.gpu.paint_gpu.update_uniforms(
             &self.gpu.queue,
             [self.gpu.width, self.gpu.height],

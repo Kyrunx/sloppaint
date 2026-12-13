@@ -14,6 +14,7 @@ pub mod paint_gpu;
 pub mod profiling;
 pub mod ref_3d_gpu;
 pub mod renderer;
+pub(crate) mod studio_state;
 pub mod text_session;
 pub mod ui;
 
@@ -31,6 +32,7 @@ use winit::window::{Window, WindowId};
 
 use crate::mobile_stubs::{GestureOutput, TouchGestureRecognizer, normalize_touch_force};
 use crate::renderer::Renderer;
+use crate::studio_state::ImeTracker;
 
 /// Brand display font (Mango Fill, CC0) used for the sloppaint wordmark and headings.
 const BRAND_FONT_BYTES: &[u8] = include_bytes!("fonts/MangoFill.otf");
@@ -117,7 +119,7 @@ pub(crate) struct App {
     modifiers: winit::keyboard::ModifiersState,
     gesture: TouchGestureRecognizer,
     ui_touch_ids: HashSet<u64>,
-    ime_allowed: bool,
+    ime: ImeTracker,
 }
 
 impl Default for App {
@@ -142,12 +144,23 @@ impl App {
             modifiers: winit::keyboard::ModifiersState::empty(),
             gesture: TouchGestureRecognizer::default(),
             ui_touch_ids: HashSet::new(),
-            ime_allowed: false,
+            ime: ImeTracker::new(),
         }
     }
 
     fn elapsed_ms(&self) -> u64 {
         self.start_time.elapsed().as_millis() as u64
+    }
+
+    /// Synchronizes platform IME permission with `renderer.is_editing()`.
+    /// Must run after every UI-swallowed event and every render pass so sessions started
+    /// or ended by UI actions/toolbar buttons update OS IME immediately.
+    fn sync_ime_allowed(&mut self) {
+        if let (Some(window), Some(renderer)) = (&self.window, &self.renderer)
+            && let Some(next) = self.ime.sync(renderer.is_editing())
+        {
+            window.set_ime_allowed(next);
+        }
     }
 
     fn recover_window_surface(&mut self, window: &Arc<Window>) {
@@ -228,10 +241,12 @@ impl ApplicationHandler for App {
         self.gesture.reset();
         self.ui_touch_ids.clear();
         if let Some(renderer) = &mut self.renderer {
+            // Commits open strokes and any live text session cleanly before persisting background state.
             renderer.cancel_or_end_active_input();
             renderer.save_background_session();
             renderer.suspend_surface();
         }
+        self.sync_ime_allowed();
         event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
     }
 
@@ -345,25 +360,19 @@ impl ApplicationHandler for App {
                 response.consumed || touch_hit_ui,
                 over_ui_area,
             ) {
+                self.sync_ime_allowed();
                 return;
             }
         } else if is_modal_blocked_input {
+            self.sync_ime_allowed();
             return;
         }
 
+        self.sync_ime_allowed();
         let ts = self.elapsed_ms();
         let Some(renderer) = &mut self.renderer else {
             return;
         };
-
-        // Keep the OS IME in sync with the live text session.
-        let want_ime = renderer.text_session_active();
-        if want_ime != self.ime_allowed {
-            self.ime_allowed = want_ime;
-            if let Some(window) = &self.window {
-                window.set_ime_allowed(want_ime);
-            }
-        }
 
         match event {
             WindowEvent::CloseRequested => {
@@ -384,6 +393,9 @@ impl ApplicationHandler for App {
                         self.recover_window_surface(&window);
                     }
                 }
+                // Re-sync IME after render in case UI actions (e.g. Apply/Cancel/tool-switch)
+                // opened or ended the text session during the frame.
+                self.sync_ime_allowed();
             }
 
             WindowEvent::Resized(size) => {
@@ -456,7 +468,7 @@ impl ApplicationHandler for App {
             }
 
             WindowEvent::KeyboardInput { event, .. } => {
-                if renderer.text_session_active() {
+                if renderer.is_editing() {
                     // While a text session is live, every key belongs to it.
                     if event.state == ElementState::Pressed {
                         match &event.logical_key {
@@ -595,8 +607,11 @@ impl ApplicationHandler for App {
             }
 
             WindowEvent::Ime(ime) => {
+                // Deliberate scope choice: `Ime::Preedit` composition underlines are intentionally
+                // ignored because `TextBoxSpec` stores plain committed UTF-8 without transient
+                // preedit styling; finalized strings arrive via `Ime::Commit`.
                 if let Ime::Commit(text) = ime
-                    && renderer.text_session_active()
+                    && renderer.is_editing()
                 {
                     renderer.text_insert(&text);
                 }
@@ -730,14 +745,14 @@ impl ApplicationHandler for App {
                     }
                     GestureOutput::TwoFingerTapUndo => {
                         self.painting = false;
-                        if should_allow_touch_history_shortcut(renderer.text_session_active()) {
+                        if should_allow_touch_history_shortcut(renderer.is_editing()) {
                             renderer.undo();
                             renderer.set_status("2-Finger Tap: Undo".to_string());
                         }
                     }
                     GestureOutput::ThreeFingerTapRedo => {
                         self.painting = false;
-                        if should_allow_touch_history_shortcut(renderer.text_session_active()) {
+                        if should_allow_touch_history_shortcut(renderer.is_editing()) {
                             renderer.redo();
                             renderer.set_status("3-Finger Tap: Redo".to_string());
                         }
@@ -750,6 +765,7 @@ impl ApplicationHandler for App {
 
             _ => {}
         }
+        self.sync_ime_allowed();
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -875,6 +891,19 @@ mod tests {
     fn touch_history_shortcut_blocked_during_text_session() {
         assert!(should_allow_touch_history_shortcut(false));
         assert!(!should_allow_touch_history_shortcut(true));
+    }
+
+    #[test]
+    fn ime_tracker_emits_only_on_edit_state_transitions() {
+        let mut tracker = ImeTracker::new();
+        assert!(!tracker.is_allowed());
+        assert_eq!(tracker.sync(false), None);
+        assert_eq!(tracker.sync(true), Some(true));
+        assert!(tracker.is_allowed());
+        assert_eq!(tracker.sync(true), None);
+        assert_eq!(tracker.sync(false), Some(false));
+        assert!(!tracker.is_allowed());
+        assert_eq!(tracker.sync(false), None);
     }
 
     #[test]

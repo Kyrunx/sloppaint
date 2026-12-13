@@ -184,25 +184,28 @@ impl ActiveTextSession {
         self.set_caret(count)
     }
 
-    /// Changes the font size (px per em) and re-renders the preview.
+    /// Changes the font size (px per em), clamping via [`TextBoxSpec::sanitized`], and re-renders.
     pub fn set_font_size(&mut self, grid: &mut TileGrid, size_px: f32) -> Vec<TileCoord> {
         self.spec.font_size_px = size_px;
+        self.spec = self.spec.sanitized();
         self.refresh_preview(grid)
     }
 
-    /// Changes the line-height multiplier and re-renders the preview.
+    /// Changes the line-height multiplier, clamping via [`TextBoxSpec::sanitized`], and re-renders.
     pub fn set_line_height(&mut self, grid: &mut TileGrid, line_height: f32) -> Vec<TileCoord> {
         self.spec.line_height = line_height;
+        self.spec = self.spec.sanitized();
         self.refresh_preview(grid)
     }
 
-    /// Changes the letter spacing (px) and re-renders the preview.
+    /// Changes the letter spacing (px), clamping via [`TextBoxSpec::sanitized`], and re-renders.
     pub fn set_letter_spacing(
         &mut self,
         grid: &mut TileGrid,
         letter_spacing_px: f32,
     ) -> Vec<TileCoord> {
         self.spec.letter_spacing_px = letter_spacing_px;
+        self.spec = self.spec.sanitized();
         self.refresh_preview(grid)
     }
 
@@ -212,7 +215,7 @@ impl ActiveTextSession {
         self.refresh_preview(grid)
     }
 
-    /// Enables/disables word wrap at `width_px` and re-renders the preview.
+    /// Enables/disables word wrap at `width_px`, clamping via [`TextBoxSpec::sanitized`], and re-renders.
     pub fn set_wrap(
         &mut self,
         grid: &mut TileGrid,
@@ -220,6 +223,7 @@ impl ActiveTextSession {
         width_px: f32,
     ) -> Vec<TileCoord> {
         self.spec.max_width_px = if enabled { Some(width_px) } else { None };
+        self.spec = self.spec.sanitized();
         self.refresh_preview(grid)
     }
 
