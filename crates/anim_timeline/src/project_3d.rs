@@ -6,8 +6,11 @@ use std::path::Path;
 use layer_psd::Document;
 use rulers_3d::{BlendShape3D, Camera3D, Mesh3D, MeshPart3D, Skeleton3D};
 
-use crate::project::{Reader, decode_document, encode_document, write_f32, write_str, write_u32};
-use crate::timeline::AnimError;
+use crate::binio::{
+    BinReader, write_f32, write_file_ensuring_parent, write_str, write_u8, write_u32,
+};
+use crate::error::AnimError;
+use crate::project::{decode_document, encode_document};
 
 const PROJECT_3D_MAGIC_V1: &[u8; 8] = b"3DSLP001";
 const PROJECT_3D_MAGIC_V2: &[u8; 8] = b"3DSLP002";
@@ -32,13 +35,7 @@ pub struct Slop3dProject {
 /// Saves `project` to `path` in the lossless binary `.3dslop` format.
 pub fn save_slop3d_project(project: &Slop3dProject, path: &Path) -> Result<(), AnimError> {
     let bytes = encode_slop3d_project(project)?;
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, bytes)?;
-    Ok(())
+    write_file_ensuring_parent(path, &bytes)
 }
 
 /// Loads a [`Slop3dProject`] from disk, validating headers and bounds.
@@ -104,7 +101,7 @@ pub fn encode_slop3d_project(project: &Slop3dProject) -> Result<Vec<u8>, AnimErr
         write_str(&mut w, &pt.name);
         write_u32(&mut w, pt.first_index);
         write_u32(&mut w, pt.index_count);
-        w.push(u8::from(pt.visible));
+        write_u8(&mut w, u8::from(pt.visible));
     }
     write_u32(&mut w, m.blendshapes.len() as u32);
     for bs in &m.blendshapes {
@@ -130,15 +127,16 @@ pub fn encode_slop3d_project(project: &Slop3dProject) -> Result<Vec<u8>, AnimErr
 
 /// Deserializes a `.3dslop` project buffer safely with explicit bounds checking.
 pub fn decode_slop3d_project(bytes: &[u8]) -> Result<Slop3dProject, AnimError> {
-    let mut r = Reader::new(bytes);
+    let mut r = BinReader::for_section(bytes, ".3dslop");
     let magic = r.read_bytes(8)?;
     let is_v2 = match magic {
         m if m == PROJECT_3D_MAGIC_V1 => false,
         m if m == PROJECT_3D_MAGIC_V2 => true,
         _ => {
-            return Err(AnimError::InvalidConfig(
-                "invalid .3dslop project magic header",
-            ));
+            return Err(AnimError::CorruptData {
+                section: ".3dslop header",
+                reason: "invalid project header magic",
+            });
         }
     };
     let tex_width = r.read_u32()?;
@@ -175,23 +173,23 @@ pub fn decode_slop3d_project(bytes: &[u8]) -> Result<Slop3dProject, AnimError> {
 
     let name = r.read_str()?;
     let material_color = [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?];
-    let pos_count = (r.read_u32()? as usize).min(2_000_000);
-    let mut bind_positions = Vec::with_capacity(pos_count);
+    let pos_count = r.read_checked_count(2_000_000)?;
+    let mut bind_positions = Vec::with_capacity(pos_count.min(4096));
     for _ in 0..pos_count {
         bind_positions.push([r.read_f32()?, r.read_f32()?, r.read_f32()?]);
     }
-    let norm_count = (r.read_u32()? as usize).min(2_000_000);
-    let mut bind_normals = Vec::with_capacity(norm_count);
+    let norm_count = r.read_checked_count(2_000_000)?;
+    let mut bind_normals = Vec::with_capacity(norm_count.min(4096));
     for _ in 0..norm_count {
         bind_normals.push([r.read_f32()?, r.read_f32()?, r.read_f32()?]);
     }
-    let uv_count = (r.read_u32()? as usize).min(2_000_000);
-    let mut uvs = Vec::with_capacity(uv_count);
+    let uv_count = r.read_checked_count(2_000_000)?;
+    let mut uvs = Vec::with_capacity(uv_count.min(4096));
     for _ in 0..uv_count {
         uvs.push([r.read_f32()?, r.read_f32()?]);
     }
-    let idx_count = (r.read_u32()? as usize).min(6_000_000);
-    let mut indices = Vec::with_capacity(idx_count);
+    let idx_count = r.read_checked_count(6_000_000)?;
+    let mut indices = Vec::with_capacity(idx_count.min(4096));
     for _ in 0..idx_count {
         indices.push(r.read_u32()?);
     }
@@ -201,7 +199,7 @@ pub fn decode_slop3d_project(bytes: &[u8]) -> Result<Slop3dProject, AnimError> {
     let mut vertex_ao = Vec::new();
     if is_v2 {
         camera.ao_strength = r.read_f32()?.clamp(0.0, 1.0);
-        let p_cnt = (r.read_u32()? as usize).min(100_000);
+        let p_cnt = r.read_checked_count(100_000)?;
         for _ in 0..p_cnt {
             let pname = r.read_str()?;
             let first_index = r.read_u32()?;
@@ -214,12 +212,12 @@ pub fn decode_slop3d_project(bytes: &[u8]) -> Result<Slop3dProject, AnimError> {
                 visible: vis_b != 0,
             });
         }
-        let bs_cnt = (r.read_u32()? as usize).min(10_000);
+        let bs_cnt = r.read_checked_count(10_000)?;
         for _ in 0..bs_cnt {
             let bname = r.read_str()?;
             let weight = r.read_f32()?;
-            let d_cnt = (r.read_u32()? as usize).min(2_000_000);
-            let mut deltas = Vec::with_capacity(d_cnt);
+            let d_cnt = r.read_checked_count(2_000_000)?;
+            let mut deltas = Vec::with_capacity(d_cnt.min(4096));
             for _ in 0..d_cnt {
                 let vi = r.read_u32()?;
                 deltas.push((vi, [r.read_f32()?, r.read_f32()?, r.read_f32()?]));
@@ -230,8 +228,8 @@ pub fn decode_slop3d_project(bytes: &[u8]) -> Result<Slop3dProject, AnimError> {
                 weight,
             });
         }
-        let ao_cnt = (r.read_u32()? as usize).min(2_000_000);
-        vertex_ao.reserve(ao_cnt);
+        let ao_cnt = r.read_checked_count(2_000_000)?;
+        vertex_ao.reserve(ao_cnt.min(4096));
         for _ in 0..ao_cnt {
             vertex_ao.push(r.read_f32()?.clamp(0.0, 1.0));
         }
@@ -342,32 +340,103 @@ mod tests {
             b.extend_from_slice(&h.to_le_bytes());
             b
         };
-        // 8192² Rgba32Float would need ~1 GiB VRAM and desynced the paint texture
-        // from `ensure_paint_texture`'s 4096 clamp — must reject instead of clamp.
-        let err = decode_slop3d_project(&header(8192, 256)).unwrap_err();
-        let AnimError::InvalidConfig(msg) = &err else {
-            panic!("expected InvalidConfig, got {err:?}");
-        };
-        assert!(
-            msg.contains("outside the supported"),
-            "unexpected msg: {msg}"
-        );
+        assert!(matches!(
+            decode_slop3d_project(&header(8192, 256)),
+            Err(AnimError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            decode_slop3d_project(&header(32, 256)),
+            Err(AnimError::InvalidConfig(_))
+        ));
+        // Valid dim bounds (64..=4096) advance into payload reading and fail on EOF.
+        assert!(matches!(
+            decode_slop3d_project(&header(64, 64)),
+            Err(AnimError::CorruptData {
+                section: ".3dslop",
+                ..
+            })
+        ));
+        assert!(matches!(
+            decode_slop3d_project(&header(4096, 4096)),
+            Err(AnimError::CorruptData {
+                section: ".3dslop",
+                ..
+            })
+        ));
+    }
 
-        // Too-small dims are rejected the same way.
-        let err = decode_slop3d_project(&header(32, 256)).unwrap_err();
-        assert!(matches!(err, AnimError::InvalidConfig(_)));
+    #[test]
+    fn slop3d_v1_decode_truncation_sweep_and_corrupt_count_rejection() {
+        // 1. Minimal 3DSLP001 (v1) payload decodes with default AO and empty v2 metadata.
+        let mut v1 = Vec::from(&b"3DSLP001"[..]);
+        write_u32(&mut v1, 128);
+        write_u32(&mut v1, 128);
+        write_str(&mut v1, "legacy.obj");
+        for v in [0.0f32, 0.5, 0.0, 10.0, 5.0, 0.0, 3.0, 45.0, 0.0, 1.0, 0.0] {
+            write_f32(&mut v1, v);
+        }
+        write_str(&mut v1, "LegacyTri");
+        for c in [0.8f32, 0.8, 0.82, 1.0] {
+            write_f32(&mut v1, c);
+        }
+        write_u32(&mut v1, 3);
+        for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            write_f32(&mut v1, f);
+        }
+        write_u32(&mut v1, 0); // norm_count
+        write_u32(&mut v1, 0); // uv_count
+        write_u32(&mut v1, 3); // idx_count
+        for i in [0u32, 1, 2] {
+            write_u32(&mut v1, i);
+        }
+        let doc = Document::new(128, 128).unwrap();
+        encode_document(&mut v1, &doc).unwrap();
+        let parsed = decode_slop3d_project(&v1).unwrap();
+        assert_eq!(parsed.tex_width, 128);
+        assert_eq!(parsed.model_source, "legacy.obj");
+        assert!(parsed.mesh.parts.is_empty());
 
-        // Boundary values pass the dimension check (they then fail on the truncated
-        // buffer with the EOF error, which proves the dims were accepted).
-        let err = decode_slop3d_project(&header(64, 64)).unwrap_err();
-        let AnimError::InvalidConfig(msg) = &err else {
-            panic!("expected InvalidConfig, got {err:?}");
-        };
-        assert!(msg.contains("unexpected EOF"), "unexpected msg: {msg}");
-        let err = decode_slop3d_project(&header(4096, 4096)).unwrap_err();
-        let AnimError::InvalidConfig(msg) = &err else {
-            panic!("expected InvalidConfig, got {err:?}");
-        };
-        assert!(msg.contains("unexpected EOF"), "unexpected msg: {msg}");
+        // 2. Truncation sweep across 14 cut points on full v2 payload.
+        let mut full_proj = parsed.clone();
+        full_proj.tex_width = 64;
+        full_proj.tex_height = 64;
+        full_proj.document = Document::new(64, 64).unwrap();
+        let v2 = encode_slop3d_project(&full_proj).unwrap();
+        let mut cuts = vec![0usize, 1, 4, 8, 9, 12, 16, 24, 32, 64];
+        cuts.push(v2.len() / 4);
+        cuts.push(v2.len() / 2);
+        cuts.push((v2.len() * 3) / 4);
+        cuts.push(v2.len() - 1);
+        for cut in cuts {
+            assert!(
+                matches!(
+                    decode_slop3d_project(&v2[..cut]),
+                    Err(AnimError::CorruptData { .. })
+                ),
+                "cut {cut} of {} unexpectedly succeeded or misclassified",
+                v2.len()
+            );
+        }
+
+        // 3. Corrupt count exceeding cap rejects with CorruptData instead of silently clamping.
+        let mut bad_cnt = Vec::from(&b"3DSLP002"[..]);
+        write_u32(&mut bad_cnt, 128);
+        write_u32(&mut bad_cnt, 128);
+        write_str(&mut bad_cnt, "x");
+        for _ in 0..11 {
+            write_f32(&mut bad_cnt, 0.0);
+        }
+        write_str(&mut bad_cnt, "M");
+        for _ in 0..4 {
+            write_f32(&mut bad_cnt, 1.0);
+        }
+        write_u32(&mut bad_cnt, u32::MAX); // corrupt pos_count
+        assert!(matches!(
+            decode_slop3d_project(&bad_cnt),
+            Err(AnimError::CorruptData {
+                section: ".3dslop",
+                ..
+            })
+        ));
     }
 }

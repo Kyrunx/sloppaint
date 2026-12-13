@@ -31,12 +31,12 @@ use layer_psd::{Document, Layer, LayerId, LayerKind, TextAlign, TextBoxSpec};
 use paint_core::wet_paint::SurfaceMedium;
 use paint_core::{CanvasBackground, CanvasTile, TILE_SIZE, TileCoord, TileGrid};
 
+use crate::binio::{BinReader, write_f32, write_i32, write_str, write_u8, write_u32, write_u64};
+use crate::error::AnimError;
 use crate::project::{
-    Reader, SlopProject, blend_to_u8, decode_correction, decode_exclusions, decode_timeline_meta,
-    encode_correction, encode_exclusions, encode_timeline_meta, u8_to_blend, write_f32, write_i32,
-    write_str, write_u32, write_u64,
+    SlopProject, blend_to_u8, decode_correction, decode_exclusions, decode_timeline_meta,
+    encode_correction, encode_exclusions, encode_timeline_meta, u8_to_blend,
 };
-use crate::timeline::AnimError;
 
 /// `.slop` v2 magic: `SLOP` + version byte `0x02`.
 pub(crate) const V2_MAGIC: &[u8; 5] = b"SLOP\x02";
@@ -74,8 +74,38 @@ const FLAG_INLINE: u8 = 0x08;
 const DRY8_RAW_LEN: usize = 4 * TILE_PIXELS;
 const F16_RAW_LEN: usize = 7 * TILE_PIXELS * 2;
 
-/// Decoded asset map: content hash -> deflate-compressed planar tile bytes.
-type AssetMap = HashMap<u64, Vec<u8>>;
+/// Section feature flags stored in `.slop` v2 header flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct V2SectionFlags {
+    has_background: bool,
+    has_text: bool,
+}
+
+impl V2SectionFlags {
+    const fn all() -> Self {
+        Self {
+            has_background: true,
+            has_text: true,
+        }
+    }
+
+    const fn from_bits(bits: u32) -> Self {
+        Self {
+            has_background: bits & V2_HEADER_HAS_BACKGROUND != 0,
+            has_text: bits & V2_HEADER_HAS_TEXT != 0,
+        }
+    }
+
+    const fn to_bits(self) -> u32 {
+        let bg = if self.has_background {
+            V2_HEADER_HAS_BACKGROUND
+        } else {
+            0
+        };
+        let txt = if self.has_text { V2_HEADER_HAS_TEXT } else { 0 };
+        V2_HEADER_FLAGS | bg | txt
+    }
+}
 
 // ── half-float (RGBA16F) helpers ────────────────────────────────────────────
 
@@ -188,91 +218,227 @@ fn compress_block(raw: &[u8]) -> Result<Vec<u8>, AnimError> {
     Ok(out)
 }
 
-fn decompress_block(compressed: &[u8], expected_len: usize) -> Result<Vec<u8>, AnimError> {
-    let mut out = Vec::with_capacity(expected_len);
+fn decompress_block(
+    compressed: &[u8],
+    expected_len: usize,
+    section: &'static str,
+) -> Result<Vec<u8>, AnimError> {
+    let mut out = Vec::with_capacity(expected_len.min(64 * 1024));
     let mut dec = flate2::read::DeflateDecoder::new(compressed);
     // Cap expansion one byte past the expected length so a corrupt stream
     // cannot inflate unboundedly before being rejected.
     let mut limited = dec.by_ref().take(expected_len as u64 + 1);
     limited
         .read_to_end(&mut out)
-        .map_err(|_| AnimError::InvalidConfig("corrupt .slop v2 compressed tile payload"))?;
+        .map_err(|_| AnimError::CorruptData {
+            section,
+            reason: "corrupt compressed blob payload",
+        })?;
     if out.len() != expected_len {
-        return Err(AnimError::InvalidConfig(
-            "corrupt .slop v2 compressed tile payload",
-        ));
+        return Err(AnimError::CorruptData {
+            section,
+            reason: "decompressed blob length mismatch",
+        });
     }
     Ok(out)
 }
 
-// ── content-addressed asset table ───────────────────────────────────────────
+// ── unified content-addressed blob table ────────────────────────────────────
 
-struct AssetEntry {
+struct BlobEntry {
     hash: u64,
-    /// Raw (uncompressed) planar payload bytes; compressed at table encode.
-    data: Vec<u8>,
+    original_len: u32,
+    compressed: Vec<u8>,
 }
 
-/// Result of checking a candidate tile payload against the asset table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AssetDedup {
-    /// No entry with this hash yet — caller should [`AssetTable::insert`].
-    Absent,
-    /// An entry with this hash and identical bytes exists — reuse it.
-    Duplicate,
-    /// Hash collides with differing content — caller must fall back to
-    /// inline storage (astronomically rare for FNV-1a-64 over tile payloads).
-    Collision,
+/// Outcome of inserting raw bytes into a [`BlobTable`].
+enum BlobSlot {
+    /// Stored once in the shared blob table under `hash`.
+    Asset(u64),
+    /// FNV-1a collision with distinct existing entry: inline compressed fallback.
+    Inline(Vec<u8>),
 }
 
-/// Content-addressed, deduplicated blob table for `.slop` v2.
-pub(crate) struct AssetTable {
-    entries: Vec<AssetEntry>,
+/// Content-addressed, deduplicated blob table shared by tiles, backgrounds, and fonts.
+pub(crate) struct BlobTable {
+    entries: Vec<BlobEntry>,
     index: HashMap<u64, usize>,
+    /// Pre-compression raw bytes cached during encoding for collision detection.
+    raw_encode_cache: Vec<Vec<u8>>,
 }
 
-impl AssetTable {
+impl BlobTable {
     pub(crate) fn new() -> Self {
         Self {
             entries: Vec::new(),
             index: HashMap::new(),
+            raw_encode_cache: Vec::new(),
         }
     }
 
-    pub(crate) fn classify(&self, hash: u64, raw: &[u8]) -> AssetDedup {
+    /// Inserts `raw` into the table if new, reuses identical entries, or returns
+    /// [`BlobSlot::Inline`] compressed bytes if an FNV-1a-64 collision occurs.
+    fn insert_or_inline(&mut self, raw: &[u8]) -> Result<BlobSlot, AnimError> {
+        let hash = fnv1a64(raw);
         match self.index.get(&hash) {
-            None => AssetDedup::Absent,
-            Some(&i) if self.entries[i].data == raw => AssetDedup::Duplicate,
-            Some(_) => AssetDedup::Collision,
+            None => {
+                let compressed = compress_block(raw)?;
+                self.index.insert(hash, self.entries.len());
+                self.entries.push(BlobEntry {
+                    hash,
+                    original_len: raw.len() as u32,
+                    compressed,
+                });
+                self.raw_encode_cache.push(raw.to_vec());
+                Ok(BlobSlot::Asset(hash))
+            }
+            Some(&i)
+                if self
+                    .raw_encode_cache
+                    .get(i)
+                    .is_some_and(|b| b.as_slice() == raw) =>
+            {
+                Ok(BlobSlot::Asset(hash))
+            }
+            Some(_) => Ok(BlobSlot::Inline(compress_block(raw)?)),
         }
     }
 
-    pub(crate) fn insert(&mut self, hash: u64, data: Vec<u8>) {
+    fn insert_unique_with_hash(&mut self, hash: u64, raw: &[u8]) -> Result<(), AnimError> {
+        if let Some(&idx) = self.index.get(&hash) {
+            if self
+                .raw_encode_cache
+                .get(idx)
+                .is_some_and(|b| b.as_slice() == raw)
+            {
+                return Ok(());
+            }
+            return Err(AnimError::InvalidConfig(
+                "duplicate hash with mismatched bytes in font table",
+            ));
+        }
+        let compressed = compress_block(raw)?;
         self.index.insert(hash, self.entries.len());
-        self.entries.push(AssetEntry { hash, data });
-    }
-
-    fn encode(&self, w: &mut Vec<u8>) -> Result<(), AnimError> {
-        write_u32(w, self.entries.len() as u32);
-        for entry in &self.entries {
-            let compressed = compress_block(&entry.data)?;
-            write_u64(w, entry.hash);
-            write_u32(w, compressed.len() as u32);
-            w.extend_from_slice(&compressed);
-        }
+        self.entries.push(BlobEntry {
+            hash,
+            original_len: raw.len() as u32,
+            compressed,
+        });
+        self.raw_encode_cache.push(raw.to_vec());
         Ok(())
     }
 
-    fn decode(r: &mut Reader<'_>) -> Result<AssetMap, AnimError> {
+    fn encode(&self, w: &mut Vec<u8>) {
+        write_u32(w, self.entries.len() as u32);
+        for entry in &self.entries {
+            write_u64(w, entry.hash);
+            write_u32(w, entry.original_len);
+            write_u32(w, entry.compressed.len() as u32);
+            w.extend_from_slice(&entry.compressed);
+        }
+    }
+
+    fn decode(r: &mut BinReader<'_, AnimError>, section: &'static str) -> Result<Self, AnimError> {
         let count = r.read_u32()? as usize;
-        let mut map = HashMap::with_capacity(count.min(4096));
+        let mut entries = Vec::with_capacity(count.min(4096));
+        let mut index = HashMap::with_capacity(count.min(4096));
         for _ in 0..count {
             let hash = r.read_u64()?;
-            let len = r.read_u32()? as usize;
-            let data = r.read_bytes(len)?.to_vec();
-            map.insert(hash, data);
+            let original_len = r.read_u32()?;
+            let compressed_len = r.read_u32()? as usize;
+            let compressed = r.read_bytes(compressed_len)?.to_vec();
+            index.insert(hash, entries.len());
+            entries.push(BlobEntry {
+                hash,
+                original_len,
+                compressed,
+            });
         }
-        Ok(map)
+        if entries.len() != index.len() {
+            return Err(AnimError::CorruptData {
+                section,
+                reason: "duplicate asset hash in blob table",
+            });
+        }
+        Ok(Self {
+            entries,
+            index,
+            raw_encode_cache: Vec::new(),
+        })
+    }
+
+    /// Resolves and decompresses `hash` with length verification and FNV-1a hash check.
+    fn resolve(
+        &self,
+        hash: u64,
+        expected_len: Option<usize>,
+        section: &'static str,
+    ) -> Result<Vec<u8>, AnimError> {
+        let Some(&idx) = self.index.get(&hash) else {
+            return Err(AnimError::CorruptData {
+                section,
+                reason: "missing referenced asset hash",
+            });
+        };
+        let entry = &self.entries[idx];
+        let orig_len = entry.original_len as usize;
+        if let Some(exp) = expected_len
+            && orig_len != exp
+        {
+            return Err(AnimError::CorruptData {
+                section,
+                reason: "asset byte length mismatch",
+            });
+        }
+        let raw = decompress_block(&entry.compressed, orig_len, section)?;
+        if fnv1a64(&raw) != hash {
+            return Err(AnimError::CorruptData {
+                section,
+                reason: "asset content hash mismatch",
+            });
+        }
+        Ok(raw)
+    }
+
+    /// Reads either an inline compressed payload (`is_inline == true`) or a table hash ref (`false`).
+    fn resolve_slot(
+        &self,
+        r: &mut BinReader<'_, AnimError>,
+        is_inline: bool,
+        expected_len: usize,
+        section: &'static str,
+    ) -> Result<Vec<u8>, AnimError> {
+        if is_inline {
+            let len = r.read_u32()? as usize;
+            let compressed = r.read_bytes(len)?;
+            decompress_block(compressed, expected_len, section)
+        } else {
+            let hash = r.read_u64()?;
+            self.resolve(hash, Some(expected_len), section)
+        }
+    }
+
+    fn resolve_all(&self, section: &'static str) -> Result<BTreeMap<u64, Vec<u8>>, AnimError> {
+        let mut out = BTreeMap::new();
+        for entry in &self.entries {
+            let raw = self.resolve(entry.hash, None, section)?;
+            out.insert(entry.hash, raw);
+        }
+        Ok(out)
+    }
+}
+
+fn write_blob_slot(w: &mut Vec<u8>, slot: BlobSlot, asset_tag: u8, inline_tag: u8) {
+    match slot {
+        BlobSlot::Asset(hash) => {
+            write_u8(w, asset_tag);
+            write_u64(w, hash);
+        }
+        BlobSlot::Inline(compressed) => {
+            write_u8(w, inline_tag);
+            write_u32(w, compressed.len() as u32);
+            w.extend_from_slice(&compressed);
+        }
     }
 }
 
@@ -390,9 +556,10 @@ fn unpack_tile(tile: &mut CanvasTile, kind: u8, raw: &[u8]) -> Result<(), AnimEr
             }
         }
         _ => {
-            return Err(AnimError::InvalidConfig(
-                "unknown .slop v2 tile payload kind",
-            ));
+            return Err(AnimError::CorruptData {
+                section: ".slop v2 tile",
+                reason: "unknown tile payload kind",
+            });
         }
     }
     Ok(())
@@ -403,38 +570,37 @@ fn unpack_tile(tile: &mut CanvasTile, kind: u8, raw: &[u8]) -> Result<(), AnimEr
 pub(crate) fn encode_document_v2(
     w: &mut Vec<u8>,
     doc: &Document,
-    assets: &mut AssetTable,
-    has_text: bool,
+    assets: &mut BlobTable,
+    flags: V2SectionFlags,
 ) -> Result<(), AnimError> {
     write_u64(w, doc.active_layer.0);
     write_u64(w, doc.next_layer_id());
-    w.push(u8::from(doc.value_check_overlay));
-    encode_background_v2(w, &doc.background, assets)?;
+    write_u8(w, u8::from(doc.value_check_overlay));
+    if flags.has_background {
+        encode_background_v2(w, &doc.background, assets)?;
+    }
     write_u32(w, doc.layers.len() as u32);
     for layer in &doc.layers {
-        encode_layer_v2(w, layer, assets, has_text)?;
+        encode_layer_v2(w, layer, assets, flags)?;
     }
     Ok(())
 }
 
 /// Background texture storage flag: `0` = content-hash reference into the
-/// shared asset table, `1` = inline deflate-compressed RGBA (hash-collision
-/// fallback, mirroring tile payloads).
+/// shared blob table, `1` = inline deflate-compressed RGBA (hash-collision fallback).
 const BG_TEX_ASSET: u8 = 0;
 const BG_TEX_INLINE: u8 = 1;
 
-/// Encodes a [`CanvasBackground`] (Phase C.2). Tiled-texture pixels are
-/// deduplicated through the shared [`AssetTable`] exactly like tile payloads,
-/// so the same texture across many frames is stored once.
+/// Encodes a [`CanvasBackground`] through the shared [`BlobTable`].
 fn encode_background_v2(
     w: &mut Vec<u8>,
     bg: &CanvasBackground,
-    assets: &mut AssetTable,
+    assets: &mut BlobTable,
 ) -> Result<(), AnimError> {
     match bg {
-        CanvasBackground::TransparentCheckerboard => w.push(0),
+        CanvasBackground::TransparentCheckerboard => write_u8(w, 0),
         CanvasBackground::SolidColor { tint } => {
-            w.push(1);
+            write_u8(w, 1);
             for &c in tint {
                 write_f32(w, c);
             }
@@ -447,7 +613,7 @@ fn encode_background_v2(
             tint,
             paper_tooth,
         } => {
-            w.push(2);
+            write_u8(w, 2);
             write_f32(w, *tile_scale);
             write_f32(w, *paper_tooth);
             for &c in tint {
@@ -455,24 +621,8 @@ fn encode_background_v2(
             }
             write_u32(w, *width);
             write_u32(w, *height);
-            let hash = fnv1a64(rgba);
-            match assets.classify(hash, rgba) {
-                AssetDedup::Absent => {
-                    assets.insert(hash, rgba.clone());
-                    w.push(BG_TEX_ASSET);
-                    write_u64(w, hash);
-                }
-                AssetDedup::Duplicate => {
-                    w.push(BG_TEX_ASSET);
-                    write_u64(w, hash);
-                }
-                AssetDedup::Collision => {
-                    let compressed = compress_block(rgba)?;
-                    w.push(BG_TEX_INLINE);
-                    write_u32(w, compressed.len() as u32);
-                    w.extend_from_slice(&compressed);
-                }
-            }
+            let slot = assets.insert_or_inline(rgba)?;
+            write_blob_slot(w, slot, BG_TEX_ASSET, BG_TEX_INLINE);
         }
     }
     Ok(())
@@ -481,19 +631,19 @@ fn encode_background_v2(
 fn encode_layer_v2(
     w: &mut Vec<u8>,
     layer: &Layer,
-    assets: &mut AssetTable,
-    has_text: bool,
+    assets: &mut BlobTable,
+    flags: V2SectionFlags,
 ) -> Result<(), AnimError> {
     write_u64(w, layer.id.0);
     write_str(w, &layer.name);
-    w.push(u8::from(layer.visible));
+    write_u8(w, u8::from(layer.visible));
     write_f32(w, layer.opacity);
-    w.push(blend_to_u8(layer.blend_mode));
-    w.push(u8::from(layer.alpha_lock));
-    w.push(u8::from(layer.clipping_mask));
-    w.push(u8::from(layer.wetness_locked));
-    if has_text {
-        w.push(u8::from(layer.text_data.is_some()));
+    write_u8(w, blend_to_u8(layer.blend_mode));
+    write_u8(w, u8::from(layer.alpha_lock));
+    write_u8(w, u8::from(layer.clipping_mask));
+    write_u8(w, u8::from(layer.wetness_locked));
+    if flags.has_text {
+        write_u8(w, u8::from(layer.text_data.is_some()));
         if let Some(spec) = &layer.text_data {
             encode_text_spec_v2(w, spec);
         }
@@ -501,7 +651,7 @@ fn encode_layer_v2(
 
     match &layer.kind {
         LayerKind::Raster(grid) => {
-            w.push(0);
+            write_u8(w, 0);
             let tiles = grid.tiles();
             write_u32(w, tiles.len() as u32);
             for (&coord, tile) in tiles {
@@ -509,42 +659,22 @@ fn encode_layer_v2(
                 write_i32(w, coord.y);
                 let (kind, raw) = pack_tile(tile);
                 if kind == KIND_EMPTY {
-                    // Elided: coordinate + kind flag only; load recreates a
-                    // fresh default (transparent, zeroed-medium) tile.
-                    w.push(KIND_EMPTY);
+                    write_u8(w, KIND_EMPTY);
                     continue;
                 }
-                let hash = fnv1a64(&raw);
-                match assets.classify(hash, &raw) {
-                    AssetDedup::Absent => {
-                        assets.insert(hash, raw);
-                        w.push(kind); // Asset reference: u64 content hash.
-                        write_u64(w, hash);
-                    }
-                    AssetDedup::Duplicate => {
-                        w.push(kind);
-                        write_u64(w, hash);
-                    }
-                    AssetDedup::Collision => {
-                        // Hash collision with differing bytes: fall back to an
-                        // inline compressed payload so decoding stays unambiguous.
-                        let compressed = compress_block(&raw)?;
-                        w.push(kind | FLAG_INLINE);
-                        write_u32(w, compressed.len() as u32);
-                        w.extend_from_slice(&compressed);
-                    }
-                }
+                let slot = assets.insert_or_inline(&raw)?;
+                write_blob_slot(w, slot, kind, kind | FLAG_INLINE);
             }
         }
         LayerKind::Group { children } => {
-            w.push(1);
+            write_u8(w, 1);
             write_u32(w, children.len() as u32);
             for child in children {
-                encode_layer_v2(w, child, assets, has_text)?;
+                encode_layer_v2(w, child, assets, flags)?;
             }
         }
         LayerKind::Adjustment(corr) => {
-            w.push(2);
+            write_u8(w, 2);
             encode_correction(w, corr);
         }
     }
@@ -585,7 +715,7 @@ fn encode_text_spec_v2(w: &mut Vec<u8>, spec: &TextBoxSpec) {
     }
 }
 
-fn decode_text_spec_v2(r: &mut Reader<'_>) -> Result<TextBoxSpec, AnimError> {
+fn decode_text_spec_v2(r: &mut BinReader<'_, AnimError>) -> Result<TextBoxSpec, AnimError> {
     let text = r.read_str()?;
     let origin_px = [r.read_f32()?, r.read_f32()?];
     let max_width_px = if r.read_u8()? != 0 {
@@ -601,7 +731,10 @@ fn decode_text_spec_v2(r: &mut Reader<'_>) -> Result<TextBoxSpec, AnimError> {
         1 => TextAlign::Center,
         2 => TextAlign::Right,
         _ => {
-            return Err(AnimError::InvalidConfig("unknown .slop v2 text alignment"));
+            return Err(AnimError::CorruptData {
+                section: ".slop v2 text",
+                reason: "unknown text alignment",
+            });
         }
     };
     let color = [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?];
@@ -624,23 +757,25 @@ fn decode_text_spec_v2(r: &mut Reader<'_>) -> Result<TextBoxSpec, AnimError> {
 }
 
 pub(crate) fn decode_document_v2(
-    r: &mut Reader<'_>,
+    r: &mut BinReader<'_, AnimError>,
     width: u32,
     height: u32,
-    assets: &AssetMap,
-    has_background: bool,
-    has_text: bool,
+    assets: &BlobTable,
+    flags: V2SectionFlags,
 ) -> Result<Document, AnimError> {
-    let mut doc = Document::new(width.max(1), height.max(1))
-        .map_err(|_| AnimError::InvalidConfig("invalid frame document dimensions"))?;
+    let mut doc =
+        Document::new(width.max(1), height.max(1)).map_err(|_| AnimError::CorruptData {
+            section: ".slop v2 document",
+            reason: "invalid frame document dimensions",
+        })?;
     doc.layers.clear();
     let active_id = LayerId(r.read_u64()?);
     let next_id = r.read_u64()?;
     doc.value_check_overlay = r.read_u8()? != 0;
-    doc.background = decode_background_v2(r, assets, has_background)?;
+    doc.background = decode_background_v2(r, assets, flags)?;
     let layer_count = r.read_u32()? as usize;
     for _ in 0..layer_count {
-        doc.layers.push(decode_layer_v2(r, assets, has_text)?);
+        doc.layers.push(decode_layer_v2(r, assets, flags)?);
     }
     if doc.layers.is_empty() {
         doc.add_raster_layer("Layer 1");
@@ -652,14 +787,13 @@ pub(crate) fn decode_document_v2(
 }
 
 /// Decodes a [`CanvasBackground`] written by [`encode_background_v2`]. When
-/// the project header lacked the `V2_HEADER_HAS_BACKGROUND` flag (older v2
-/// files), returns the default transparent-checkerboard background.
+/// the header lacked `V2_HEADER_HAS_BACKGROUND`, returns default checkerboard.
 fn decode_background_v2(
-    r: &mut Reader<'_>,
-    assets: &AssetMap,
-    has_background: bool,
+    r: &mut BinReader<'_, AnimError>,
+    assets: &BlobTable,
+    flags: V2SectionFlags,
 ) -> Result<CanvasBackground, AnimError> {
-    if !has_background {
+    if !flags.has_background {
         return Ok(CanvasBackground::default());
     }
     let mode = r.read_u8()?;
@@ -679,27 +813,21 @@ fn decode_background_v2(
                 .checked_mul(height as usize)
                 .and_then(|p| p.checked_mul(4))
                 .filter(|&len| len > 0)
-                .ok_or(AnimError::InvalidConfig(
-                    "invalid .slop v2 background texture dimensions",
-                ))?;
-            let compressed = match r.read_u8()? {
-                BG_TEX_ASSET => {
-                    let hash = r.read_u64()?;
-                    assets.get(&hash).cloned().ok_or(AnimError::InvalidConfig(
-                        ".slop v2 background references a missing asset hash",
-                    ))?
-                }
-                BG_TEX_INLINE => {
-                    let len = r.read_u32()? as usize;
-                    r.read_bytes(len)?.to_vec()
-                }
+                .ok_or(AnimError::CorruptData {
+                    section: ".slop v2 background",
+                    reason: "invalid background texture dimensions",
+                })?;
+            let is_inline = match r.read_u8()? {
+                BG_TEX_ASSET => false,
+                BG_TEX_INLINE => true,
                 _ => {
-                    return Err(AnimError::InvalidConfig(
-                        "unknown .slop v2 background texture flag",
-                    ));
+                    return Err(AnimError::CorruptData {
+                        section: ".slop v2 background",
+                        reason: "unknown background texture storage flag",
+                    });
                 }
             };
-            let rgba = decompress_block(&compressed, expected_len)?;
+            let rgba = assets.resolve_slot(r, is_inline, expected_len, ".slop v2 background")?;
             Ok(CanvasBackground::TiledTexture {
                 rgba,
                 width,
@@ -709,14 +837,17 @@ fn decode_background_v2(
                 paper_tooth,
             })
         }
-        _ => Err(AnimError::InvalidConfig("unknown .slop v2 background mode")),
+        _ => Err(AnimError::CorruptData {
+            section: ".slop v2 background",
+            reason: "unknown background mode",
+        }),
     }
 }
 
 fn decode_layer_v2(
-    r: &mut Reader<'_>,
-    assets: &AssetMap,
-    has_text: bool,
+    r: &mut BinReader<'_, AnimError>,
+    assets: &BlobTable,
+    flags: V2SectionFlags,
 ) -> Result<Layer, AnimError> {
     let id = LayerId(r.read_u64()?);
     let name = r.read_str()?;
@@ -726,7 +857,7 @@ fn decode_layer_v2(
     let alpha_lock = r.read_u8()? != 0;
     let clipping_mask = r.read_u8()? != 0;
     let wetness_locked = r.read_u8()? != 0;
-    let text_data = if has_text && r.read_u8()? != 0 {
+    let text_data = if flags.has_text && r.read_u8()? != 0 {
         Some(decode_text_spec_v2(r)?)
     } else {
         None
@@ -745,24 +876,16 @@ fn decode_layer_v2(
                 let coord = TileCoord { x: tx, y: ty };
                 let tile = grid.get_or_create_tile(coord);
                 if tile_kind == KIND_EMPTY {
-                    // Elided tile: the fresh default tile is already in place.
                     continue;
                 }
                 let Some(expected_len) = expected_raw_len(tile_kind) else {
-                    return Err(AnimError::InvalidConfig(
-                        "unknown .slop v2 tile payload kind",
-                    ));
+                    return Err(AnimError::CorruptData {
+                        section: ".slop v2 tile",
+                        reason: "unknown tile payload kind",
+                    });
                 };
-                let compressed = if flag & FLAG_INLINE != 0 {
-                    let len = r.read_u32()? as usize;
-                    r.read_bytes(len)?.to_vec()
-                } else {
-                    let hash = r.read_u64()?;
-                    assets.get(&hash).cloned().ok_or(AnimError::InvalidConfig(
-                        ".slop v2 tile references a missing asset hash",
-                    ))?
-                };
-                let raw = decompress_block(&compressed, expected_len)?;
+                let is_inline = (flag & FLAG_INLINE) != 0;
+                let raw = assets.resolve_slot(r, is_inline, expected_len, ".slop v2 tile")?;
                 unpack_tile(tile, tile_kind, &raw)?;
             }
             LayerKind::Raster(grid)
@@ -771,15 +894,16 @@ fn decode_layer_v2(
             let child_count = r.read_u32()? as usize;
             let mut children = Vec::with_capacity(child_count.min(256));
             for _ in 0..child_count {
-                children.push(decode_layer_v2(r, assets, has_text)?);
+                children.push(decode_layer_v2(r, assets, flags)?);
             }
             LayerKind::Group { children }
         }
         2 => LayerKind::Adjustment(decode_correction(r)?),
         _ => {
-            return Err(AnimError::InvalidConfig(
-                "unknown layer kind tag in .slop v2",
-            ));
+            return Err(AnimError::CorruptData {
+                section: ".slop v2 layer",
+                reason: "unknown layer kind tag",
+            });
         }
     };
 
@@ -814,29 +938,14 @@ fn collect_text_font_ids(layers: &[Layer], out: &mut Vec<u64>) {
 
 /// Serializes `project` into a compact `.slop` v2 buffer (magic `SLOP\x02`).
 pub(crate) fn encode_slop_project_v2(project: &SlopProject) -> Result<Vec<u8>, AnimError> {
-    encode_slop_project_v2_with_text(project, true)
-}
-
-/// Shared v2 encoder body. `has_text` controls the [`V2_HEADER_HAS_TEXT`]
-/// header bit and whether layers carry editable text metadata; production
-/// saves always pass `true`, while the `false` path reproduces pre-Phase-D
-/// v2 byte streams for backward-compatibility tests.
-fn encode_slop_project_v2_with_text(
-    project: &SlopProject,
-    has_text: bool,
-) -> Result<Vec<u8>, AnimError> {
-    // Validate every text layer's font reference up front and collect the
-    // referenced font blobs (deduplicated by content hash) into a dedicated
-    // font-table section emitted after the tile asset table.
+    let flags = V2SectionFlags::all();
     let mut font_ids = Vec::new();
-    if has_text {
-        for doc in project.frame_docs.values() {
-            collect_text_font_ids(&doc.layers, &mut font_ids);
-        }
-        font_ids.sort_unstable();
-        font_ids.dedup();
+    for doc in project.frame_docs.values() {
+        collect_text_font_ids(&doc.layers, &mut font_ids);
     }
-    let mut font_entries: Vec<(u64, &[u8])> = Vec::with_capacity(font_ids.len());
+    font_ids.sort_unstable();
+    font_ids.dedup();
+    let mut font_table = BlobTable::new();
     for &id in &font_ids {
         let bytes = project.fonts.get(&id).ok_or(AnimError::InvalidConfig(
             "text layer references a font asset missing from the project font table",
@@ -846,90 +955,58 @@ fn encode_slop_project_v2_with_text(
                 "project font table entry does not match its content hash",
             ));
         }
-        font_entries.push((id, bytes));
+        font_table.insert_unique_with_hash(id, bytes)?;
     }
 
-    // Encode frame documents while collecting deduplicated tile assets,
-    // then emit header + timeline + asset table + font table + documents.
-    let mut assets = AssetTable::new();
+    let mut assets = BlobTable::new();
     let mut docs_buf: Vec<u8> = Vec::new();
     write_u32(&mut docs_buf, project.frame_docs.len() as u32);
     for (&frame_idx, doc) in &project.frame_docs {
         write_u32(&mut docs_buf, frame_idx);
-        encode_document_v2(&mut docs_buf, doc, &mut assets, has_text)?;
+        encode_document_v2(&mut docs_buf, doc, &mut assets, flags)?;
     }
 
-    let text_bit = if has_text { V2_HEADER_HAS_TEXT } else { 0 };
     let mut w = Vec::with_capacity(64 * 1024);
     w.extend_from_slice(V2_MAGIC);
-    write_u32(
-        &mut w,
-        V2_HEADER_FLAGS | V2_HEADER_HAS_BACKGROUND | text_bit,
-    );
+    write_u32(&mut w, flags.to_bits());
     write_u32(&mut w, project.width);
     write_u32(&mut w, project.height);
     encode_timeline_meta(&mut w, &project.timeline);
     encode_exclusions(&mut w, &project.export_excluded);
-    assets.encode(&mut w)?;
-    if has_text {
-        write_u32(&mut w, font_entries.len() as u32);
-        for &(hash, bytes) in &font_entries {
-            let compressed = compress_block(bytes)?;
-            write_u64(&mut w, hash);
-            write_u32(&mut w, bytes.len() as u32);
-            write_u32(&mut w, compressed.len() as u32);
-            w.extend_from_slice(&compressed);
-        }
-    }
+    assets.encode(&mut w);
+    font_table.encode(&mut w);
     w.extend_from_slice(&docs_buf);
     Ok(w)
 }
 
 /// Deserializes a `.slop` v2 buffer with explicit bounds checking.
 pub(crate) fn decode_slop_project_v2(bytes: &[u8]) -> Result<SlopProject, AnimError> {
-    let mut r = Reader::new(bytes);
+    let mut r = BinReader::for_section(bytes, ".slop v2");
     let magic = r.read_bytes(V2_MAGIC.len())?;
     if magic != V2_MAGIC {
-        return Err(AnimError::InvalidConfig(
-            "invalid .slop project header magic",
-        ));
+        return Err(AnimError::CorruptData {
+            section: ".slop v2 header",
+            reason: "invalid project header magic",
+        });
     }
-    let flags = r.read_u32()?;
-    let has_background = flags & V2_HEADER_HAS_BACKGROUND != 0;
-    let has_text = flags & V2_HEADER_HAS_TEXT != 0;
+    let flags = V2SectionFlags::from_bits(r.read_u32()?);
     let width = r.read_u32()?;
     let height = r.read_u32()?;
     let timeline = decode_timeline_meta(&mut r)?;
     let export_excluded = decode_exclusions(&mut r)?;
-    let assets = AssetTable::decode(&mut r)?;
+    let assets = BlobTable::decode(&mut r, ".slop v2 assets")?;
 
-    // Font-table section (gated by V2_HEADER_HAS_TEXT): content-hashed,
-    // deflate-compressed font blobs referenced by text layers. The original
-    // length is stored per entry so `decompress_block` can bound expansion,
-    // and the content hash is re-verified after decompression.
-    let mut fonts = BTreeMap::new();
-    if has_text {
-        let font_count = r.read_u32()? as usize;
-        for _ in 0..font_count {
-            let hash = r.read_u64()?;
-            let original_len = r.read_u32()? as usize;
-            let compressed_len = r.read_u32()? as usize;
-            let compressed = r.read_bytes(compressed_len)?.to_vec();
-            let raw = decompress_block(&compressed, original_len)?;
-            if fnv1a64(&raw) != hash {
-                return Err(AnimError::InvalidConfig(
-                    ".slop v2 font table entry does not match its content hash",
-                ));
-            }
-            fonts.insert(hash, raw);
-        }
-    }
+    let fonts = if flags.has_text {
+        BlobTable::decode(&mut r, ".slop v2 fonts")?.resolve_all(".slop v2 fonts")?
+    } else {
+        BTreeMap::new()
+    };
 
     let doc_count = r.read_u32()? as usize;
     let mut frame_docs = BTreeMap::new();
     for _ in 0..doc_count {
         let frame_idx = r.read_u32()?;
-        let doc = decode_document_v2(&mut r, width, height, &assets, has_background, has_text)?;
+        let doc = decode_document_v2(&mut r, width, height, &assets, flags)?;
         frame_docs.insert(frame_idx, doc);
     }
 
@@ -986,37 +1063,65 @@ mod tests {
     }
 
     #[test]
-    fn asset_table_dedups_by_content_hash() {
-        let mut table = AssetTable::new();
-        let hash = fnv1a64(b"payload-a");
-        assert_eq!(table.classify(hash, b"payload-a"), AssetDedup::Absent);
-        table.insert(hash, b"payload-a".to_vec());
-        assert_eq!(table.classify(hash, b"payload-a"), AssetDedup::Duplicate);
-        assert_eq!(
-            table.classify(fnv1a64(b"payload-b"), b"payload-b"),
-            AssetDedup::Absent
-        );
-        // Same hash with different bytes -> collision (inline fallback trigger).
-        assert_eq!(
-            table.classify(hash, b"payload-different"),
-            AssetDedup::Collision
-        );
+    fn blob_table_dedups_collides_and_verifies_hashes() {
+        let mut table = BlobTable::new();
+        let a = b"payload-a";
+        let hash = fnv1a64(a);
+        assert!(matches!(
+            table.insert_or_inline(a).unwrap(),
+            BlobSlot::Asset(h) if h == hash
+        ));
+        // Duplicate resolves to existing asset hash.
+        assert!(matches!(
+            table.insert_or_inline(a).unwrap(),
+            BlobSlot::Asset(h) if h == hash
+        ));
+        assert!(matches!(
+            table.insert_or_inline(b"payload-b").unwrap(),
+            BlobSlot::Asset(_)
+        ));
+        assert_eq!(table.entries.len(), 2);
+
+        // Encode/decode table and verify resolve + corruption rejection.
+        let mut enc = Vec::new();
+        table.encode(&mut enc);
+        let mut decoded =
+            BlobTable::decode(&mut BinReader::for_section(&enc, "blob"), "blob").unwrap();
+        assert_eq!(decoded.resolve(hash, Some(a.len()), "blob").unwrap(), a);
+        assert!(matches!(
+            decoded.resolve(0xDEAD, Some(1), "blob"),
+            Err(AnimError::CorruptData {
+                section: "blob",
+                ..
+            })
+        ));
+        // Tamper with compressed payload hash or stored hash -> CorruptData.
+        let orig_hash = decoded.entries[0].hash;
+        decoded.entries[0].hash = orig_hash ^ 1;
+        decoded.index.insert(orig_hash ^ 1, 0);
+        assert!(matches!(
+            decoded.resolve(orig_hash ^ 1, None, "blob"),
+            Err(AnimError::CorruptData {
+                section: "blob",
+                ..
+            })
+        ));
     }
 
     #[test]
     fn compression_round_trips_and_rejects_corruption() {
         let raw = vec![7u8; 4096];
         let compressed = compress_block(&raw).unwrap();
-        assert_eq!(decompress_block(&compressed, 4096).unwrap(), raw);
+        assert_eq!(decompress_block(&compressed, 4096, "test").unwrap(), raw);
 
         // Flat content must compress to almost nothing.
         let flat = vec![0u8; 65536];
         assert!(compress_block(&flat).unwrap().len() < 200);
 
         // Truncated / garbage / wrong-length payloads all error, never panic.
-        assert!(decompress_block(&compressed[..compressed.len() / 2], 4096).is_err());
-        assert!(decompress_block(&[0xFF, 0xFE, 0xFD, 0xFC, 0xFB, 0xFD], 4096).is_err());
-        assert!(decompress_block(&compressed, 4095).is_err());
+        assert!(decompress_block(&compressed[..compressed.len() / 2], 4096, "test").is_err());
+        assert!(decompress_block(&[0xFF, 0xFE, 0xFD, 0xFC, 0xFB, 0xFD], 4096, "test").is_err());
+        assert!(decompress_block(&compressed, 4095, "test").is_err());
     }
 
     #[test]
@@ -1077,7 +1182,13 @@ mod tests {
     fn unpack_tile_rejects_unknown_kind() {
         let mut tile = CanvasTile::new();
         let err = unpack_tile(&mut tile, 9, &[]).unwrap_err();
-        assert!(matches!(err, AnimError::InvalidConfig(_)));
+        assert!(matches!(
+            err,
+            AnimError::CorruptData {
+                section: ".slop v2 tile",
+                ..
+            }
+        ));
     }
 
     // ── Phase D: text-layer metadata + font asset table ─────────────────────
@@ -1222,13 +1333,42 @@ mod tests {
         );
     }
 
+    /// Builds a legacy `.slop` v2 fixture with custom [`V2SectionFlags`] directly in test code
+    /// so backward-compatibility branches remain verified without keeping flags in prod encoders.
+    fn encode_legacy_v2_fixture(project: &SlopProject, flags: V2SectionFlags) -> Vec<u8> {
+        let mut assets = BlobTable::new();
+        let mut docs_buf = Vec::new();
+        write_u32(&mut docs_buf, project.frame_docs.len() as u32);
+        for (&frame_idx, doc) in &project.frame_docs {
+            write_u32(&mut docs_buf, frame_idx);
+            encode_document_v2(&mut docs_buf, doc, &mut assets, flags).unwrap();
+        }
+        let mut w = Vec::new();
+        w.extend_from_slice(V2_MAGIC);
+        write_u32(&mut w, flags.to_bits());
+        write_u32(&mut w, project.width);
+        write_u32(&mut w, project.height);
+        encode_timeline_meta(&mut w, &project.timeline);
+        encode_exclusions(&mut w, &project.export_excluded);
+        assets.encode(&mut w);
+        if flags.has_text {
+            BlobTable::new().encode(&mut w);
+        }
+        w.extend_from_slice(&docs_buf);
+        w
+    }
+
     #[test]
     fn flagless_v2_files_decode_without_text_metadata() {
-        // Emulate a pre-Phase-D v2 file: encode with the text path disabled
-        // (no HAS_TEXT header bit, no per-layer text flags, no font-table
-        // section). Tiles and backgrounds are unaffected.
+        // Emulate a pre-Phase-D v2 file (`HAS_BACKGROUND=true, HAS_TEXT=false`).
         let (project, _, _) = text_project();
-        let bytes = encode_slop_project_v2_with_text(&project, false).unwrap();
+        let bytes = encode_legacy_v2_fixture(
+            &project,
+            V2SectionFlags {
+                has_background: true,
+                has_text: false,
+            },
+        );
         let flags = u32::from_le_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]);
         assert_eq!(flags & V2_HEADER_HAS_TEXT, 0);
         assert_ne!(flags & V2_HEADER_HAS_BACKGROUND, 0);
@@ -1240,7 +1380,6 @@ mod tests {
                 assert!(layer.text_data.is_none());
             }
         }
-        // Tiles and backgrounds from the same file still decode.
         let doc = &loaded.frame_docs[&0];
         let LayerKind::Raster(grid) = &doc.find_layer(LayerId(1)).unwrap().kind else {
             panic!("base layer must stay raster");
@@ -1248,5 +1387,28 @@ mod tests {
         let (coord, lx, ly) = TileGrid::canvas_to_tile(5, 6);
         let pixel = grid.get_tile(coord).unwrap().get_pixel(lx, ly).unwrap();
         assert!((pixel[0] - 0.25).abs() < 1.0 / 255.0);
+    }
+
+    #[test]
+    fn backgroundless_v2_files_decode_to_default_checkerboard() {
+        // Emulate an early v2 file written before Phase C.2 (`HAS_BACKGROUND=false`).
+        let (mut project, _, _) = text_project();
+        project.frame_docs.get_mut(&0).unwrap().background = CanvasBackground::SolidColor {
+            tint: [0.2, 0.3, 0.4, 1.0],
+        };
+        let bytes = encode_legacy_v2_fixture(
+            &project,
+            V2SectionFlags {
+                has_background: false,
+                has_text: false,
+            },
+        );
+        let flags = u32::from_le_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]);
+        assert_eq!(flags & V2_HEADER_HAS_BACKGROUND, 0);
+        let loaded = decode_slop_project(&bytes).unwrap();
+        assert_eq!(
+            loaded.frame_docs[&0].background,
+            CanvasBackground::TransparentCheckerboard
+        );
     }
 }

@@ -7,8 +7,10 @@ use std::path::{Path, PathBuf};
 use layer_psd::Document;
 use paint_pigment::LinearRgba;
 
+use crate::binio::write_file_ensuring_parent;
+use crate::error::AnimError;
 use crate::onion_skin::render_clean_frame_rgba;
-use crate::timeline::{AnimError, FrameTag, Timeline};
+use crate::timeline::{FrameTag, Timeline};
 
 /// Packing strategy for sprite sheet atlas generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -677,12 +679,7 @@ pub fn export_3d_turntable_gif(
 ) -> Result<(), AnimError> {
     let delay_cs = (100.0 / fps.clamp(1.0, 60.0)).round().clamp(2.0, 500.0) as u16;
     let gif_bytes = crate::gif::encode_animated_gif(frames_rgba8, width, height, delay_cs)?;
-    if let Some(parent) = out_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(out_path, gif_bytes)?;
+    write_file_ensuring_parent(out_path, &gif_bytes)?;
     Ok(())
 }
 
@@ -842,12 +839,7 @@ pub fn export_layers_zip(
 
     let exported_names: Vec<String> = entries.iter().map(|(n, _)| n.clone()).collect();
     let zip_bytes = build_zip_archive(&entries);
-    if let Some(parent) = zip_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(zip_path, zip_bytes)?;
+    write_file_ensuring_parent(zip_path, &zip_bytes)?;
     Ok(exported_names)
 }
 
@@ -995,4 +987,41 @@ fn crc32_ieee(data: &[u8]) -> u32 {
         }
     }
     !crc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zip_archive_structural_invariants_and_crc32_match_spec() {
+        // Known IEEE CRC-32 test vector: CRC32(b"123456789") == 0xCBF43926.
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+
+        let entries = vec![
+            ("layer_a.txt".to_string(), b"123456789".to_vec()),
+            ("layer_b.txt".to_string(), b"hello-zip".to_vec()),
+        ];
+        let zip = build_zip_archive(&entries);
+
+        // End of Central Directory (EOCD) signature sits at tail (`len - 22`).
+        assert!(zip.len() >= 22);
+        let eocd_start = zip.len() - 22;
+        assert_eq!(&zip[eocd_start..eocd_start + 4], b"PK\x05\x06");
+
+        let disk_entries = u16::from_le_bytes([zip[eocd_start + 8], zip[eocd_start + 9]]);
+        let total_entries = u16::from_le_bytes([zip[eocd_start + 10], zip[eocd_start + 11]]);
+        let cd_size = u32::from_le_bytes(zip[eocd_start + 12..eocd_start + 16].try_into().unwrap());
+        let cd_offset =
+            u32::from_le_bytes(zip[eocd_start + 16..eocd_start + 20].try_into().unwrap()) as usize;
+
+        assert_eq!(disk_entries, 2);
+        assert_eq!(total_entries, 2);
+        assert_eq!(cd_offset + cd_size as usize, eocd_start);
+
+        // Central directory starts directly with PK\x01\x02 and matching first-entry CRC.
+        assert_eq!(&zip[cd_offset..cd_offset + 4], b"PK\x01\x02");
+        let cd_crc = u32::from_le_bytes(zip[cd_offset + 16..cd_offset + 20].try_into().unwrap());
+        assert_eq!(cd_crc, 0xCBF4_3926);
+    }
 }

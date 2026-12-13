@@ -2,58 +2,10 @@
 //! audio cue markers, playback transport (`Loop`, `PingPong`, `Once`), and
 //! layer-visibility syncing with [`layer_psd::Document`].
 
-use layer_psd::{Document, LayerId};
-use thiserror::Error;
+use layer_psd::LayerId;
 
+use crate::error::AnimError;
 use crate::onion_skin::OnionSkinConfig;
-
-/// Typed error enum for timeline mutations and animation rendering/export.
-#[derive(Debug, Error)]
-pub enum AnimError {
-    /// Timeline contains zero tracks or zero frames.
-    #[error("timeline has no frames to process")]
-    EmptyTimeline,
-
-    /// Requested frame index is outside `0..total_frames`.
-    #[error("frame {frame} out of range (total frames: {total_frames})")]
-    FrameOutOfRange { frame: u32, total_frames: u32 },
-
-    /// Track ID did not match any track in the timeline.
-    #[error("track {0} not found")]
-    TrackNotFound(u64),
-
-    /// Cel ID did not match any cel on the track.
-    #[error("cel {0} not found")]
-    CelNotFound(u64),
-
-    /// Cel placement overlaps an existing cel on the same track.
-    #[error("cel range [{start}, {end}) overlaps existing cel {existing_id}")]
-    OverlappingCel {
-        start: u32,
-        end: u32,
-        existing_id: u64,
-    },
-
-    /// Invalid configuration (e.g. non-positive FPS, zero sheet dimensions).
-    #[error("invalid timeline or export configuration: {0}")]
-    InvalidConfig(&'static str),
-
-    /// Numeric overflow computing buffer or atlas layout dimensions.
-    #[error("numeric overflow: {0}")]
-    Overflow(&'static str),
-
-    /// Filesystem write error during PNG sequence or sprite sheet export.
-    #[error("I/O error writing animation export: {0}")]
-    Io(#[from] std::io::Error),
-
-    /// PNG encoding failure.
-    #[error("PNG encoding error: {0}")]
-    PngEncode(String),
-
-    /// Aseprite binary import error.
-    #[error("Aseprite import error: {0}")]
-    AsepriteParse(String),
-}
 
 /// Looping behavior for real-time timeline playback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -565,17 +517,5 @@ impl Timeline {
             }
         }
         out
-    }
-
-    /// Toggles layer visibility in `doc` so layers linked to timeline cels are visible ONLY
-    /// when active at `frame` (unreferenced static/background layers remain untouched).
-    pub fn sync_document_visibility(&self, doc: &mut Document, frame: u32) {
-        let all_cel_layers = self.referenced_layer_ids();
-        let active = self.active_layer_ids_at(frame);
-        for id in all_cel_layers {
-            if let Some(layer) = doc.find_layer_mut(id) {
-                layer.visible = active.contains(&id);
-            }
-        }
     }
 }

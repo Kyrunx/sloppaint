@@ -19,13 +19,15 @@ use std::path::Path;
 use layer_psd::{BlendMode, Document, Layer, LayerId, LayerKind, ValueCorrection};
 use paint_core::wet_paint::SurfaceMedium;
 use paint_core::{TILE_SIZE, TileCoord, TileGrid};
-use paint_pigment::LinearRgba;
 
+use crate::binio::{
+    BinReader, write_f32, write_file_ensuring_parent, write_i32, write_opt_range, write_rgba,
+    write_str, write_u32, write_u64,
+};
+use crate::error::AnimError;
 use crate::onion_skin::OnionStepMode;
 use crate::project_v2;
-use crate::timeline::{
-    AnimCel, AnimError, AnimTrack, AudioCueMarker, FrameTag, PlaybackLoopMode, Timeline,
-};
+use crate::timeline::{AnimCel, AnimTrack, AudioCueMarker, FrameTag, PlaybackLoopMode, Timeline};
 
 const PROJECT_MAGIC: &[u8; 8] = b"SLOP0001";
 
@@ -58,13 +60,7 @@ pub fn slop_font_asset_id(bytes: &[u8]) -> u64 {
 /// Saves `project` to disk in the lossless custom `.slop` binary format.
 pub fn save_slop_project(project: &SlopProject, path: &Path) -> Result<(), AnimError> {
     let bytes = encode_slop_project(project)?;
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, bytes)?;
-    Ok(())
+    write_file_ensuring_parent(path, &bytes)
 }
 
 /// Loads a [`SlopProject`] from disk, validating headers and chunk bounds.
@@ -196,16 +192,18 @@ pub(crate) fn encode_exclusions(w: &mut Vec<u8>, excluded: &HashSet<LayerId>) {
 /// payloads all return typed [`AnimError`]s without panicking.
 pub fn decode_slop_project(bytes: &[u8]) -> Result<SlopProject, AnimError> {
     if !bytes.starts_with(b"SLOP") {
-        return Err(AnimError::InvalidConfig(
-            "invalid .slop project header magic",
-        ));
+        return Err(AnimError::CorruptData {
+            section: ".slop header",
+            reason: "invalid project header magic",
+        });
     }
     match bytes.get(4) {
         Some(0x02) => project_v2::decode_slop_project_v2(bytes),
         Some(0x30) if bytes.get(4..8) == Some(&b"0001"[..]) => decode_slop_project_v1(bytes),
-        _ => Err(AnimError::InvalidConfig(
-            "invalid .slop project header magic",
-        )),
+        _ => Err(AnimError::CorruptData {
+            section: ".slop header",
+            reason: "unsupported project version",
+        }),
     }
 }
 
@@ -214,12 +212,13 @@ pub fn decode_slop_project(bytes: &[u8]) -> Result<SlopProject, AnimError> {
 /// — layers, pixels, `SurfaceMedium`, timeline/ruler metadata, and export
 /// exclusions — with no migration step.
 fn decode_slop_project_v1(bytes: &[u8]) -> Result<SlopProject, AnimError> {
-    let mut r = Reader::new(bytes);
+    let mut r = BinReader::for_section(bytes, ".slop v1");
     let magic = r.read_bytes(8)?;
     if magic != PROJECT_MAGIC {
-        return Err(AnimError::InvalidConfig(
-            "invalid .slop project header magic",
-        ));
+        return Err(AnimError::CorruptData {
+            section: ".slop v1 header",
+            reason: "invalid project header magic",
+        });
     }
 
     let width = r.read_u32()?;
@@ -248,7 +247,9 @@ fn decode_slop_project_v1(bytes: &[u8]) -> Result<SlopProject, AnimError> {
 
 /// Reads timeline metadata (playback, onion skin, tracks/cels, tags, cues)
 /// in the shared v1/v2 field order.
-pub(crate) fn decode_timeline_meta(r: &mut Reader<'_>) -> Result<Timeline, AnimError> {
+pub(crate) fn decode_timeline_meta(
+    r: &mut BinReader<'_, AnimError>,
+) -> Result<Timeline, AnimError> {
     let fps = r.read_f32()?;
     let total_frames = r.read_u32()?;
     let mut timeline = Timeline::new(total_frames.max(1), if fps > 0.0 { fps } else { 24.0 })?;
@@ -343,7 +344,9 @@ pub(crate) fn decode_timeline_meta(r: &mut Reader<'_>) -> Result<Timeline, AnimE
 }
 
 /// Reads the export-exclusion set in the shared v1/v2 field order.
-pub(crate) fn decode_exclusions(r: &mut Reader<'_>) -> Result<HashSet<LayerId>, AnimError> {
+pub(crate) fn decode_exclusions(
+    r: &mut BinReader<'_, AnimError>,
+) -> Result<HashSet<LayerId>, AnimError> {
     let excl_count = r.read_u32()? as usize;
     let mut export_excluded = HashSet::with_capacity(excl_count.min(4096));
     for _ in 0..excl_count {
@@ -417,12 +420,15 @@ fn encode_layer(w: &mut Vec<u8>, layer: &Layer) -> Result<(), AnimError> {
 }
 
 pub(crate) fn decode_document(
-    r: &mut Reader<'_>,
+    r: &mut BinReader<'_, AnimError>,
     width: u32,
     height: u32,
 ) -> Result<Document, AnimError> {
-    let mut doc = Document::new(width.max(1), height.max(1))
-        .map_err(|_| AnimError::InvalidConfig("invalid frame document dimensions"))?;
+    let mut doc =
+        Document::new(width.max(1), height.max(1)).map_err(|_| AnimError::CorruptData {
+            section: ".slop document",
+            reason: "invalid frame document dimensions",
+        })?;
     doc.layers.clear();
     let active_id = LayerId(r.read_u64()?);
     let next_id = r.read_u64()?;
@@ -440,7 +446,7 @@ pub(crate) fn decode_document(
     Ok(doc)
 }
 
-fn decode_layer(r: &mut Reader<'_>) -> Result<Layer, AnimError> {
+fn decode_layer(r: &mut BinReader<'_, AnimError>) -> Result<Layer, AnimError> {
     let id = LayerId(r.read_u64()?);
     let name = r.read_str()?;
     let visible = r.read_u8()? != 0;
@@ -485,7 +491,12 @@ fn decode_layer(r: &mut Reader<'_>) -> Result<Layer, AnimError> {
             LayerKind::Group { children }
         }
         2 => LayerKind::Adjustment(decode_correction(r)?),
-        _ => return Err(AnimError::InvalidConfig("unknown layer kind tag in .slop")),
+        _ => {
+            return Err(AnimError::CorruptData {
+                section: ".slop v1 layer",
+                reason: "unknown layer kind tag",
+            });
+        }
     };
 
     Ok(Layer {
@@ -561,7 +572,9 @@ pub(crate) fn encode_correction(w: &mut Vec<u8>, corr: &ValueCorrection) {
     }
 }
 
-pub(crate) fn decode_correction(r: &mut Reader<'_>) -> Result<ValueCorrection, AnimError> {
+pub(crate) fn decode_correction(
+    r: &mut BinReader<'_, AnimError>,
+) -> Result<ValueCorrection, AnimError> {
     match r.read_u8()? {
         0 => Ok(ValueCorrection::BrightnessContrast {
             brightness: r.read_f32()?,
@@ -644,106 +657,6 @@ pub(crate) fn u8_to_blend(v: u8) -> BlendMode {
     }
 }
 
-pub(crate) fn write_u32(w: &mut Vec<u8>, v: u32) {
-    w.extend_from_slice(&v.to_le_bytes());
-}
-pub(crate) fn write_i32(w: &mut Vec<u8>, v: i32) {
-    w.extend_from_slice(&v.to_le_bytes());
-}
-pub(crate) fn write_u64(w: &mut Vec<u8>, v: u64) {
-    w.extend_from_slice(&v.to_le_bytes());
-}
-pub(crate) fn write_f32(w: &mut Vec<u8>, v: f32) {
-    w.extend_from_slice(&v.to_le_bytes());
-}
-pub(crate) fn write_str(w: &mut Vec<u8>, s: &str) {
-    let b = s.as_bytes();
-    write_u32(w, b.len() as u32);
-    w.extend_from_slice(b);
-}
-pub(crate) fn write_rgba(w: &mut Vec<u8>, c: LinearRgba) {
-    write_f32(w, c.r);
-    write_f32(w, c.g);
-    write_f32(w, c.b);
-    write_f32(w, c.a);
-}
-pub(crate) fn write_opt_range(w: &mut Vec<u8>, r: Option<(u32, u32)>) {
-    match r {
-        Some((s, e)) => {
-            w.push(1);
-            write_u32(w, s);
-            write_u32(w, e);
-        }
-        None => w.push(0),
-    }
-}
-
-pub(crate) struct Reader<'a> {
-    data: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Reader<'a> {
-    pub(crate) fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
-    }
-    pub(crate) fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], AnimError> {
-        let end = self
-            .pos
-            .checked_add(n)
-            .ok_or(AnimError::Overflow("project offset"))?;
-        let slice = self
-            .data
-            .get(self.pos..end)
-            .ok_or(AnimError::InvalidConfig(
-                "unexpected EOF reading .slop project",
-            ))?;
-        self.pos = end;
-        Ok(slice)
-    }
-    pub(crate) fn read_u8(&mut self) -> Result<u8, AnimError> {
-        Ok(self.read_bytes(1)?[0])
-    }
-    pub(crate) fn read_u32(&mut self) -> Result<u32, AnimError> {
-        let b = self.read_bytes(4)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-    pub(crate) fn read_i32(&mut self) -> Result<i32, AnimError> {
-        let b = self.read_bytes(4)?;
-        Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-    pub(crate) fn read_u64(&mut self) -> Result<u64, AnimError> {
-        let b = self.read_bytes(8)?;
-        Ok(u64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
-    }
-    pub(crate) fn read_f32(&mut self) -> Result<f32, AnimError> {
-        let b = self.read_bytes(4)?;
-        Ok(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-    pub(crate) fn read_str(&mut self) -> Result<String, AnimError> {
-        let len = self.read_u32()? as usize;
-        let b = self.read_bytes(len)?;
-        Ok(String::from_utf8_lossy(b).into_owned())
-    }
-    pub(crate) fn read_rgba(&mut self) -> Result<LinearRgba, AnimError> {
-        Ok(LinearRgba {
-            r: self.read_f32()?,
-            g: self.read_f32()?,
-            b: self.read_f32()?,
-            a: self.read_f32()?,
-        })
-    }
-    pub(crate) fn read_opt_range(&mut self) -> Result<Option<(u32, u32)>, AnimError> {
-        if self.read_u8()? == 0 {
-            Ok(None)
-        } else {
-            Ok(Some((self.read_u32()?, self.read_u32()?)))
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -751,6 +664,7 @@ mod tests {
     use crate::timeline::{AudioCueMarker, FrameTag, PlaybackLoopMode};
     use layer_psd::Layer;
     use paint_core::{CanvasBackground, TileCoord};
+    use paint_pigment::LinearRgba;
     use std::collections::{BTreeMap, HashSet};
 
     /// Rich project exercising groups, adjustments, blend modes, opacity,

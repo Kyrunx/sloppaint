@@ -11,8 +11,10 @@ use layer_psd::{BlendMode, Document, Layer, LayerId, LayerKind};
 use paint_core::TileGrid;
 use paint_pigment::LinearRgba;
 
+use crate::binio::BinReader;
+use crate::error::AnimError;
 use crate::project::SlopProject;
-use crate::timeline::{AnimError, FrameTag, Timeline};
+use crate::timeline::{FrameTag, Timeline};
 
 const ASE_MAGIC_HEADER: u16 = 0xA5E0;
 const ASE_MAGIC_FRAME: u16 = 0xF1FA;
@@ -75,61 +77,6 @@ struct ResolvedCel<'a> {
     opacity: f32,
 }
 
-struct BinCursor<'a> {
-    data: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> BinCursor<'a> {
-    const fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
-    }
-
-    const fn remaining(&self) -> usize {
-        self.data.len().saturating_sub(self.pos)
-    }
-
-    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], AnimError> {
-        let end = self
-            .pos
-            .checked_add(len)
-            .ok_or_else(|| AnimError::AsepriteParse("offset overflow".to_string()))?;
-        if end > self.data.len() {
-            return Err(AnimError::AsepriteParse(
-                "unexpected end of Aseprite binary stream".to_string(),
-            ));
-        }
-        let slice = &self.data[self.pos..end];
-        self.pos = end;
-        Ok(slice)
-    }
-
-    fn read_u8(&mut self) -> Result<u8, AnimError> {
-        Ok(self.read_bytes(1)?[0])
-    }
-
-    fn read_u16(&mut self) -> Result<u16, AnimError> {
-        let b = self.read_bytes(2)?;
-        Ok(u16::from_le_bytes([b[0], b[1]]))
-    }
-
-    fn read_i16(&mut self) -> Result<i16, AnimError> {
-        let b = self.read_bytes(2)?;
-        Ok(i16::from_le_bytes([b[0], b[1]]))
-    }
-
-    fn read_u32(&mut self) -> Result<u32, AnimError> {
-        let b = self.read_bytes(4)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-
-    fn read_string(&mut self) -> Result<String, AnimError> {
-        let len = usize::from(self.read_u16()?);
-        let bytes = self.read_bytes(len)?;
-        Ok(String::from_utf8_lossy(bytes).into_owned())
-    }
-}
-
 fn map_ase_blend_mode(code: u16) -> BlendMode {
     match code {
         0 => BlendMode::Normal,
@@ -167,7 +114,7 @@ pub fn import_aseprite(bytes: &[u8]) -> Result<ImportedAseprite, AnimError> {
         ));
     }
 
-    let mut hdr = BinCursor::new(&bytes[..128]);
+    let mut hdr = BinReader::aseprite(&bytes[..128]);
     let _file_size = hdr.read_u32()?;
     let magic = hdr.read_u16()?;
     if magic != ASE_MAGIC_HEADER {
@@ -214,7 +161,7 @@ pub fn import_aseprite(bytes: &[u8]) -> Result<ImportedAseprite, AnimError> {
     let _grid_w = hdr.read_u16()?;
     let _grid_h = hdr.read_u16()?;
 
-    let mut cur = BinCursor::new(&bytes[128..]);
+    let mut cur = BinReader::aseprite(&bytes[128..]);
     let mut palette = vec![[0u8, 0, 0, 255]; num_palette_colors.max(256)];
     let mut has_new_palette = false;
     let mut palette_entries_seen = 0usize;
@@ -280,7 +227,7 @@ pub fn import_aseprite(bytes: &[u8]) -> Result<ImportedAseprite, AnimError> {
                 ));
             }
             let payload = cur.read_bytes(payload_len)?;
-            let mut pc = BinCursor::new(payload);
+            let mut pc = BinReader::aseprite(payload);
 
             match chunk_type {
                 CHUNK_PALETTE => {
@@ -305,7 +252,7 @@ pub fn import_aseprite(bytes: &[u8]) -> Result<ImportedAseprite, AnimError> {
                                 *entry = [r, g, b, a];
                                 palette_entries_seen = palette_entries_seen.max(first + offset + 1);
                                 if (e_flags & 1) != 0 && pc.remaining() >= 2 {
-                                    let _ = pc.read_string();
+                                    let _ = pc.read_str_u16();
                                 }
                             }
                             has_new_palette = true;
@@ -362,7 +309,7 @@ pub fn import_aseprite(bytes: &[u8]) -> Result<ImportedAseprite, AnimError> {
                     let blend_code = pc.read_u16()?;
                     let raw_op = pc.read_u8()?;
                     let _reserved = pc.read_bytes(3)?;
-                    let name = pc.read_string()?;
+                    let name = pc.read_str_u16()?;
                     layers_meta.push(AseLayerMeta {
                         visible: (flags & 1) != 0,
                         layer_type,
@@ -460,7 +407,7 @@ pub fn import_aseprite(bytes: &[u8]) -> Result<ImportedAseprite, AnimError> {
                         let g = pc.read_u8()?;
                         let b = pc.read_u8()?;
                         let _extra = pc.read_u8()?;
-                        let name = pc.read_string()?;
+                        let name = pc.read_str_u16()?;
                         tags.push(FrameTag {
                             name,
                             start_frame: from,

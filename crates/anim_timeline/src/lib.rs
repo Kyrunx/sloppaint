@@ -5,6 +5,8 @@
 //! exporters run headlessly across all platforms.
 
 pub mod aseprite;
+pub(crate) mod binio;
+pub mod error;
 pub mod export;
 pub mod gif;
 pub mod onion_skin;
@@ -13,16 +15,15 @@ pub mod project_3d;
 pub(crate) mod project_v2;
 pub mod timeline;
 
-pub use aseprite::{ImportedAseprite, import_aseprite, load_aseprite_file};
+pub use aseprite::{ImportedAseprite, load_aseprite_file};
+pub use error::AnimError;
 
 pub use export::{
     LayerSpriteSheetOutput, RenderedFrame, SpriteFrameRect, SpriteSheetConfig, SpriteSheetLayout,
     SpriteSheetManifest, SpriteSheetOutput, build_per_layer_sprite_sheets, build_sprite_sheet,
-    build_zip_archive, encode_rgba8_png, export_3d_png_sequence, export_3d_turntable_gif,
-    export_layers_zip, export_png_sequence, export_sprite_sheet_files, render_animation_frames,
-    render_per_frame_animation_frames,
+    encode_rgba8_png, export_3d_png_sequence, export_3d_turntable_gif, export_layers_zip,
+    export_png_sequence, render_per_frame_animation_frames,
 };
-pub use gif::encode_animated_gif;
 pub use onion_skin::{
     OnionSkinConfig, OnionSlice, OnionStepMode, compute_onion_slices, render_clean_frame_rgba,
     render_frame_with_onion_skin,
@@ -36,13 +37,13 @@ pub use project_3d::{
     save_slop3d_project,
 };
 pub use timeline::{
-    AnimCel, AnimError, AnimTrack, AudioCueMarker, FrameTag, PlaybackLoopMode, PlaybackState,
-    Timeline,
+    AnimCel, AnimTrack, AudioCueMarker, FrameTag, PlaybackLoopMode, PlaybackState, Timeline,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::export::{export_sprite_sheet_files, render_animation_frames};
     use layer_psd::{Document, LayerKind};
     use paint_pigment::LinearRgba;
 
