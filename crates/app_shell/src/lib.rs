@@ -677,7 +677,12 @@ impl ApplicationHandler for App {
 
             WindowEvent::Touch(touch) => {
                 self.gesture.palm_rejection = renderer.palm_rejection_enabled();
-                match self.gesture.on_touch(&touch, ts) {
+                let gesture_out = self.gesture.on_touch(&touch, ts);
+                if let Some(pos) = primary_touch_pointer_pos(&gesture_out) {
+                    self.pointer_pos = pos;
+                    renderer.set_cursor_pos(pos);
+                }
+                match gesture_out {
                     GestureOutput::None => {}
                     GestureOutput::BeginStroke { pos, stylus } => {
                         if !renderer.try_begin_text_session(pos) {
@@ -786,6 +791,18 @@ fn should_allow_touch_history_shortcut(text_session_active: bool) -> bool {
     !text_session_active
 }
 
+fn primary_touch_pointer_pos(output: &GestureOutput) -> Option<[f32; 2]> {
+    match *output {
+        GestureOutput::BeginStroke { pos, .. } | GestureOutput::MoveStroke { pos, .. } => Some(pos),
+        GestureOutput::None
+        | GestureOutput::EndStroke
+        | GestureOutput::CancelStrokeForGesture
+        | GestureOutput::ViewportTransform { .. }
+        | GestureOutput::TwoFingerTapUndo
+        | GestureOutput::ThreeFingerTapRedo => None,
+    }
+}
+
 fn should_swallow_for_ui(
     active_canvas_drag: bool,
     is_redraw_or_resize: bool,
@@ -856,5 +873,58 @@ mod tests {
     fn touch_history_shortcut_blocked_during_text_session() {
         assert!(should_allow_touch_history_shortcut(false));
         assert!(!should_allow_touch_history_shortcut(true));
+    }
+
+    #[test]
+    fn primary_touch_updates_pointer_pos_only_on_primary_stroke_events() {
+        use winit::dpi::PhysicalPosition;
+        use winit::event::{DeviceId, Force, Touch, TouchPhase};
+
+        let mut rec = TouchGestureRecognizer::default();
+        let down = Touch {
+            device_id: DeviceId::dummy(),
+            phase: TouchPhase::Started,
+            location: PhysicalPosition::new(312.5, 428.0),
+            force: None,
+            id: 1,
+        };
+        let out_down = rec.on_touch(&down, 10);
+        assert_eq!(primary_touch_pointer_pos(&out_down), Some([312.5, 428.0]));
+
+        let mv = Touch {
+            device_id: DeviceId::dummy(),
+            phase: TouchPhase::Moved,
+            location: PhysicalPosition::new(340.0, 450.0),
+            force: None,
+            id: 1,
+        };
+        let out_mv = rec.on_touch(&mv, 20);
+        assert_eq!(primary_touch_pointer_pos(&out_mv), Some([340.0, 450.0]));
+
+        let up = Touch {
+            device_id: DeviceId::dummy(),
+            phase: TouchPhase::Ended,
+            location: PhysicalPosition::new(340.0, 450.0),
+            force: None,
+            id: 1,
+        };
+        let out_up = rec.on_touch(&up, 30);
+        assert_eq!(primary_touch_pointer_pos(&out_up), None);
+
+        // Palm resting with palm rejection enabled must not hijack pointer position.
+        rec.palm_rejection = true;
+        let palm = Touch {
+            device_id: DeviceId::dummy(),
+            phase: TouchPhase::Started,
+            location: PhysicalPosition::new(10.0, 10.0),
+            force: Some(Force::Normalized(1.0)),
+            id: 2,
+        };
+        let out_palm = rec.on_touch(&palm, 40);
+        assert_eq!(primary_touch_pointer_pos(&out_palm), None);
+        assert_eq!(
+            primary_touch_pointer_pos(&GestureOutput::TwoFingerTapUndo),
+            None
+        );
     }
 }
