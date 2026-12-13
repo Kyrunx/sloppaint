@@ -3,29 +3,38 @@
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 
+/// Canonical tilt angle (radians) of the lopsided 5-point sloppaint brand star.
+pub const STAR_TILT_RAD: f32 = -0.18;
+/// Per-point outer tip radial asymmetry shared between the app icon and UI brand star.
+pub const STAR_OUTER_SCALES: [f32; 5] = [1.04, 0.94, 1.00, 0.96, 1.05];
+/// Per-valley inner vertex radial asymmetry shared between the app icon and UI brand star.
+pub const STAR_INNER_SCALES: [f32; 5] = [0.49, 0.46, 0.48, 0.47, 0.50];
+
+/// Returns the 10 alternating outer/inner polygon vertices of the lopsided 5-point
+/// brand star centered at `(cx, cy)` scaled by `base_r`.
+#[must_use]
+pub fn unit_star_points(cx: f32, cy: f32, base_r: f32) -> [(f32, f32); 10] {
+    let mut star = [(0.0f32, 0.0f32); 10];
+    for (i, slot) in star.iter_mut().enumerate() {
+        let ang = -FRAC_PI_2 + (i as f32) * (TAU / 10.0) + STAR_TILT_RAD;
+        let rad = if i % 2 == 0 {
+            base_r * STAR_OUTER_SCALES[i / 2]
+        } else {
+            base_r * STAR_INNER_SCALES[i / 2]
+        };
+        *slot = (cx + ang.cos() * rad, cy + ang.sin() * rad);
+    }
+    star
+}
+
 /// Renders the lopsided warm-cream 5-point star app icon (`RGBA8` row-major, `size x size`).
 #[must_use]
 pub fn render_app_icon_rgba(size: u32) -> Vec<u8> {
     let sz = size.max(1) as usize;
     let mut out = vec![0u8; sz * sz * 4];
 
-    // Precompute lopsided 5-point star matching `draw_brand_star` (-0.18 rad tilt) with slight
-    // hand-painted radial asymmetry across points matching the uploaded icon reference.
-    let star_tilt = -0.18f32;
-    let outer_scales = [1.04f32, 0.94, 1.00, 0.96, 1.05];
-    let inner_scales = [0.49f32, 0.46, 0.48, 0.47, 0.50];
-    let base_r = 0.37f32;
-    let mut star = [(0.0f32, 0.0f32); 10];
-    for i in 0..10 {
-        let ang = -FRAC_PI_2 + (i as f32) * (TAU / 10.0) + star_tilt;
-        let rad = if i % 2 == 0 {
-            base_r * outer_scales[i / 2]
-        } else {
-            base_r * inner_scales[i / 2]
-        };
-        // Nudge visual center slightly so the lopsided silhouette feels centered inside badge.
-        star[i] = (0.49 + ang.cos() * rad, 0.515 + ang.sin() * rad);
-    }
+    // Nudge visual center slightly so the lopsided silhouette feels centered inside badge.
+    let star = unit_star_points(0.49, 0.515, 0.37);
 
     for py in 0..sz {
         for px in 0..sz {

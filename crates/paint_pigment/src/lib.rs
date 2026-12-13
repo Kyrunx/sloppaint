@@ -60,19 +60,25 @@ impl LinearRgba {
     }
 }
 
-fn srgb_to_linear(c: f32) -> f32 {
-    if c <= 0.04045 {
-        c / 12.92
+/// Converts a normalized sRGB component in `[0.0, 1.0]` to linear light.
+#[must_use]
+pub fn srgb_to_linear(c: f32) -> f32 {
+    let x = c.clamp(0.0, 1.0);
+    if x <= 0.04045 {
+        x / 12.92
     } else {
-        ((c + 0.055) / 1.055).powf(2.4)
+        ((x + 0.055) / 1.055).powf(2.4)
     }
 }
 
-fn linear_to_srgb(c: f32) -> f32 {
-    if c <= 0.0031308 {
-        c * 12.92
+/// Converts a normalized linear-light component in `[0.0, 1.0]` to sRGB.
+#[must_use]
+pub fn linear_to_srgb(c: f32) -> f32 {
+    let x = c.clamp(0.0, 1.0);
+    if x <= 0.0031308 {
+        x * 12.92
     } else {
-        1.055 * c.powf(1.0 / 2.4) - 0.055
+        1.055 * x.powf(1.0 / 2.4) - 0.055
     }
 }
 

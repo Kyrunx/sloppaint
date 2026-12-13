@@ -30,6 +30,61 @@ pub enum BrushEditorTab {
     Presets,
 }
 
+/// Sub-tab inside the Color & Palettes panel.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ColorPanelTab {
+    #[default]
+    Colors,
+    Palettes,
+}
+
+impl ColorPanelTab {
+    #[must_use]
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::Colors => 0,
+            Self::Palettes => 1,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Palettes,
+            _ => Self::Colors,
+        }
+    }
+}
+
+/// Sub-tab inside the Rulers & 3D Reference window.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Rulers3dTab {
+    #[default]
+    Perspective,
+    Model3d,
+}
+
+/// Active drawer tab in compact mobile bottom chrome.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum MobileDrawerTab {
+    #[default]
+    Closed,
+    Color,
+    Layers,
+    Brush,
+    Tools,
+    More,
+    Palettes,
+}
+
+/// Top-level tab on the Home launcher modal.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum LauncherTab {
+    #[default]
+    Canvas2D,
+    TexturePaint3D,
+}
+
 /// Top-level studio workspace separation: standard 2D canvas/animation vs 3D `.3dslop` texture paint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StudioMode {
@@ -223,20 +278,20 @@ pub struct ViewChrome {
     pub show_export_menu: bool,
     pub export_menu_anim_open: bool,
     pub show_rulers_3d_window: bool,
-    pub rulers_3d_tab: u8,
+    pub rulers_3d_tab: Rulers3dTab,
     pub mobile_compact_ui: Option<bool>,
     pub show_profiler_hud: bool,
-    pub mobile_drawer_tab: u8,
+    pub mobile_drawer_tab: MobileDrawerTab,
     pub show_home_screen: bool,
     pub file_browser: Option<FileBrowserModal>,
     pub show_reference_window: bool,
-    pub color_panel_tab: u8,
+    pub color_panel_tab: ColorPanelTab,
     pub color_panel_mode: RightPanelMode,
     pub layers_panel_mode: RightPanelMode,
     pub layer_context_menu: Option<(LayerId, [f32; 2], u64)>,
     pub layer_rename_target: Option<(LayerId, String)>,
     pub layer_drag_source: Option<LayerId>,
-    pub launcher_tab: u8,
+    pub launcher_tab: LauncherTab,
     pub show_3d_scene_panel: bool,
     /// UI-owned text box draft on Home Launcher for importing a brush by path.
     pub brush_import_draft: String,
@@ -256,20 +311,20 @@ impl Default for ViewChrome {
             show_export_menu: false,
             export_menu_anim_open: false,
             show_rulers_3d_window: false,
-            rulers_3d_tab: 0,
+            rulers_3d_tab: Rulers3dTab::Perspective,
             mobile_compact_ui: None,
             show_profiler_hud: false,
-            mobile_drawer_tab: 0,
+            mobile_drawer_tab: MobileDrawerTab::Closed,
             show_home_screen: true,
             file_browser: None,
             show_reference_window: false,
-            color_panel_tab: 0,
+            color_panel_tab: ColorPanelTab::Colors,
             color_panel_mode: RightPanelMode::Docked,
             layers_panel_mode: RightPanelMode::Docked,
             layer_context_menu: None,
             layer_rename_target: None,
             layer_drag_source: None,
-            launcher_tab: 0,
+            launcher_tab: LauncherTab::Canvas2D,
             show_3d_scene_panel: false,
             brush_import_draft: String::new(),
         }
@@ -1229,7 +1284,7 @@ pub fn encode_workspace_layout(state: &StudioState) -> String {
         state.palm_rejection,
         state.autosave_enabled,
         state.autosave_interval_secs.clamp(15, 1800),
-        v.color_panel_tab,
+        v.color_panel_tab.to_u8(),
         encode_right_panel_mode(v.color_panel_mode),
         encode_right_panel_mode(v.layers_panel_mode),
         state.palettes.active,
@@ -1306,7 +1361,7 @@ pub fn apply_workspace_layout(state: &mut StudioState, text: &str) {
             }
             "color_panel_tab" => {
                 if let Ok(tab) = v.parse::<u8>() {
-                    state.view.color_panel_tab = tab.min(1);
+                    state.view.color_panel_tab = ColorPanelTab::from_u8(tab);
                 }
             }
             "color_panel_mode" => {

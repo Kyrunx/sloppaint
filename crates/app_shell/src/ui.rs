@@ -20,7 +20,20 @@ use tools_engine::{
     LiquifyMode, SelectShape, SelectionMask, SelectionOp, SmudgeMixMode, TextAlign, ToolKind,
 };
 
-// ── Palette Constants (sloppaint dark glassmorphism) ──────────────────────────────────────────────
+// ── Design Tokens (sloppaint dark glassmorphism) ─────────────────────────────────────────────────
+
+const RADIUS_CARD: u8 = 16;
+const RADIUS_DOCK: u8 = 14;
+const RADIUS_TOAST: u8 = 10;
+const RADIUS_INNER: u8 = 8;
+const CARD_PADDING: i8 = 8;
+const RADIUS_SWATCH_SM: f32 = 3.0;
+const CARD_SHADOW: egui::epaint::Shadow = egui::epaint::Shadow {
+    offset: [0, 8],
+    blur: 20,
+    spread: 0,
+    color: egui::Color32::from_black_alpha(130),
+};
 
 const BG_TOP_BAR: egui::Color32 = egui::Color32::from_rgb(20, 24, 40);
 const BG_CARD: egui::Color32 = egui::Color32::from_rgba_premultiplied(24, 29, 46, 242);
@@ -28,22 +41,68 @@ const BG_CARD_ALT: egui::Color32 = egui::Color32::from_rgb(31, 37, 58);
 const BG_WELL: egui::Color32 = egui::Color32::from_rgb(16, 20, 34);
 const BORDER_CARD: egui::Color32 = egui::Color32::from_rgba_premultiplied(64, 75, 112, 130);
 const ACCENT_VIOLET: egui::Color32 = egui::Color32::from_rgb(138, 108, 255);
+const ACCENT_VIOLET_BRIGHT: egui::Color32 = egui::Color32::from_rgb(164, 128, 255);
+const ACCENT_VIOLET_DEEP: egui::Color32 = egui::Color32::from_rgb(142, 106, 255);
+const ACCENT_GLOW_BG: egui::Color32 = egui::Color32::from_rgb(154, 114, 255);
 const ACCENT_INDIGO: egui::Color32 = egui::Color32::from_rgb(104, 126, 255);
 const ACCENT_SOFT: egui::Color32 = egui::Color32::from_rgba_premultiplied(128, 106, 255, 58);
+const BUTTON_BORDER_GLOW: egui::Color32 = egui::Color32::from_rgba_premultiplied(220, 210, 255, 70);
+const DOCK_ACTIVE_BORDER: egui::Color32 =
+    egui::Color32::from_rgba_premultiplied(240, 232, 255, 110);
 const TEXT_PRIMARY: egui::Color32 = egui::Color32::from_rgb(234, 238, 249);
 const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(142, 152, 180);
+const INK_LIGHT_ALT: egui::Color32 = egui::Color32::from_rgb(232, 230, 245);
+const DIM_SLATE: egui::Color32 = egui::Color32::from_rgb(86, 94, 122);
 
 /// Single hover fill for every widget role (theme, icon buttons, dock tiles).
 const HOVER_FILL: egui::Color32 = egui::Color32::from_rgb(46, 54, 84);
 /// Warm gold of the lopsided brand star (matches the app icon).
 const STAR_GOLD: egui::Color32 = egui::Color32::from_rgb(248, 198, 132);
+const GOLD_HILIGHT: egui::Color32 = egui::Color32::from_rgb(250, 210, 100);
+const GOLD_STROKE: egui::Color32 = egui::Color32::from_rgb(250, 210, 90);
 /// Wordmark lavender shared by the top bar and launcher title.
 const BRAND_WORDMARK: egui::Color32 = egui::Color32::from_rgb(198, 180, 255);
 /// Dark ink drawn on top of bright accent fills (gradient CTAs, dock tiles).
 const INK_ON_ACCENT: egui::Color32 = egui::Color32::from_rgb(20, 22, 36);
-/// Error treatment shared by the status toast and launcher status line.
+/// Error / status / overlay treatments contained cleanly inside the token block.
 const ERROR_TEXT: egui::Color32 = egui::Color32::from_rgb(255, 196, 200);
 const ERROR_STROKE: egui::Color32 = egui::Color32::from_rgb(240, 100, 110);
+const STATUS_ERR_SOFT: egui::Color32 = egui::Color32::from_rgb(245, 115, 115);
+const STATUS_WARN: egui::Color32 = egui::Color32::from_rgb(245, 110, 110);
+const STATUS_OK: egui::Color32 = egui::Color32::from_rgb(100, 220, 155);
+const TOAST_FILL: egui::Color32 = egui::Color32::from_rgba_premultiplied(20, 24, 38, 240);
+
+#[inline]
+fn drop_highlight_fill() -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(110, 95, 240, 48)
+}
+
+#[inline]
+fn backdrop_deep() -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(12, 15, 28, 224)
+}
+
+#[inline]
+fn text_box_stroke() -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(138, 108, 255, 140)
+}
+
+#[inline]
+fn brush_ring_stroke() -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(235, 240, 255, 165)
+}
+
+#[inline]
+fn guide_stroke_color(kind: GuideKind) -> egui::Color32 {
+    match kind {
+        GuideKind::Horizon => egui::Color32::from_rgba_unmultiplied(255, 200, 96, 175),
+        GuideKind::VanishingRay(0) => egui::Color32::from_rgba_unmultiplied(120, 210, 255, 110),
+        GuideKind::VanishingRay(1) => egui::Color32::from_rgba_unmultiplied(186, 134, 255, 110),
+        GuideKind::VanishingRay(_) => egui::Color32::from_rgba_unmultiplied(255, 148, 210, 110),
+        GuideKind::CurvilinearArc => egui::Color32::from_rgba_unmultiplied(130, 165, 255, 120),
+        GuideKind::SymmetryAxis => egui::Color32::from_rgba_unmultiplied(90, 245, 180, 175),
+    }
+}
 
 /// Named font family of the bundled brand display font (Mango Fill, CC0),
 /// registered by `sloppaint_egui_context`. Used for the wordmark and headings.
@@ -189,15 +248,10 @@ fn apply_sloppaint_theme(ctx: &egui::Context, compact_ui: bool) {
     v.panel_fill = BG_TOP_BAR;
     v.window_fill = BG_CARD;
     v.window_stroke = egui::Stroke::new(1.0, BORDER_CARD);
-    // Concentric with the 8px inner widgets + ~8px card padding (outer = inner + padding).
-    v.window_corner_radius = egui::CornerRadius::same(16);
-    v.window_shadow = egui::epaint::Shadow {
-        offset: [0, 8],
-        blur: 22,
-        spread: 0,
-        color: egui::Color32::from_black_alpha(135),
-    };
-    v.menu_corner_radius = egui::CornerRadius::same(8);
+    // Concentric with the RADIUS_INNER widgets + CARD_PADDING (RADIUS_CARD == RADIUS_INNER + CARD_PADDING).
+    v.window_corner_radius = egui::CornerRadius::same(RADIUS_CARD);
+    v.window_shadow = CARD_SHADOW;
+    v.menu_corner_radius = egui::CornerRadius::same(RADIUS_INNER);
     v.popup_shadow = v.window_shadow;
     v.selection.bg_fill = ACCENT_VIOLET;
     v.selection.stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
@@ -206,19 +260,19 @@ fn apply_sloppaint_theme(ctx: &egui::Context, compact_ui: bool) {
     v.widgets.noninteractive.weak_bg_fill = BG_CARD_ALT;
     v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, BORDER_CARD);
     v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, TEXT_PRIMARY);
-    v.widgets.noninteractive.corner_radius = egui::CornerRadius::same(8);
+    v.widgets.noninteractive.corner_radius = egui::CornerRadius::same(RADIUS_INNER);
 
     v.widgets.inactive.bg_fill = BG_CARD_ALT;
     v.widgets.inactive.weak_bg_fill = BG_CARD_ALT;
     v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, BORDER_CARD);
     v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, TEXT_PRIMARY);
-    v.widgets.inactive.corner_radius = egui::CornerRadius::same(8);
+    v.widgets.inactive.corner_radius = egui::CornerRadius::same(RADIUS_INNER);
 
     v.widgets.hovered.bg_fill = HOVER_FILL;
     v.widgets.hovered.weak_bg_fill = HOVER_FILL;
     v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, ACCENT_VIOLET);
     v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
-    v.widgets.hovered.corner_radius = egui::CornerRadius::same(8);
+    v.widgets.hovered.corner_radius = egui::CornerRadius::same(RADIUS_INNER);
 
     v.widgets.active.bg_fill = ACCENT_VIOLET;
     v.widgets.active.weak_bg_fill = ACCENT_VIOLET;
@@ -226,7 +280,7 @@ fn apply_sloppaint_theme(ctx: &egui::Context, compact_ui: bool) {
     // of a wall of outlined blocks next to the single gradient primary action.
     v.widgets.active.bg_stroke = egui::Stroke::NONE;
     v.widgets.active.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
-    v.widgets.active.corner_radius = egui::CornerRadius::same(8);
+    v.widgets.active.corner_radius = egui::CornerRadius::same(RADIUS_INNER);
 
     v.override_text_color = Some(TEXT_PRIMARY);
     style.visuals = v;
@@ -259,14 +313,90 @@ fn glass_card_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(BG_CARD)
         .stroke(egui::Stroke::new(1.0, BORDER_CARD))
-        .corner_radius(egui::CornerRadius::same(16))
-        .inner_margin(egui::Margin::same(10))
-        .shadow(egui::epaint::Shadow {
-            offset: [0, 8],
-            blur: 20,
-            spread: 0,
-            color: egui::Color32::from_black_alpha(125),
+        .corner_radius(egui::CornerRadius::same(RADIUS_CARD))
+        .inner_margin(egui::Margin::same(CARD_PADDING))
+        .shadow(CARD_SHADOW)
+}
+
+fn dock_card_frame(margin_x: i8, margin_y: i8) -> egui::Frame {
+    glass_card_frame()
+        .corner_radius(egui::CornerRadius::same(RADIUS_DOCK))
+        .inner_margin(egui::Margin::symmetric(margin_x, margin_y))
+}
+
+fn popup_frame(
+    ctx: &egui::Context,
+    id_salt: &str,
+    pos: egui::Pos2,
+    inner_width: f32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> egui::InnerResponse<()> {
+    egui::Area::new(egui::Id::unique(id_salt))
+        .fixed_pos(pos)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            glass_card_frame().show(ui, |ui| {
+                ui.set_width(inner_width);
+                add_contents(ui);
+            });
         })
+}
+
+struct StudioWindowSpec<'a> {
+    title: &'a str,
+    width: f32,
+    max_width: f32,
+    default_pos: Option<[f32; 2]>,
+    resizable: bool,
+    scroll_salt_and_height: Option<(&'a str, f32)>,
+}
+
+fn studio_window(
+    ctx: &egui::Context,
+    spec: StudioWindowSpec<'_>,
+    open: Option<&mut bool>,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let mut win = egui::Window::new(brand_rich(spec.title, 15.0))
+        .default_width(spec.width)
+        .max_width(spec.max_width)
+        .resizable(spec.resizable)
+        .collapsible(false)
+        .movable(true)
+        .frame(glass_card_frame());
+    if let Some(pos) = spec.default_pos {
+        win = win.default_pos(pos);
+    }
+    if let Some((_salt, max_h)) = spec.scroll_salt_and_height {
+        win = win.max_height(max_h + 36.0);
+    }
+    if let Some(open_flag) = open {
+        win = win.open(open_flag);
+    }
+    win.show(ctx, |ui| {
+        if let Some((salt, max_h)) = spec.scroll_salt_and_height {
+            egui::ScrollArea::vertical()
+                .id_salt(salt)
+                .max_height(max_h)
+                .scroll_source(egui::scroll_area::ScrollSource::ALL)
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                .show(ui, add_contents);
+        } else {
+            add_contents(ui);
+        }
+    });
+}
+
+fn step_color_channel(ch: u8, delta: i16) -> u8 {
+    (i16::from(ch) + delta).clamp(0, 255) as u8
+}
+
+fn shift_color_brightness(c: egui::Color32, delta: i16) -> egui::Color32 {
+    egui::Color32::from_rgb(
+        step_color_channel(c.r(), delta),
+        step_color_channel(c.g(), delta),
+        step_color_channel(c.b(), delta),
+    )
 }
 
 fn draw_gradient_button(
@@ -286,26 +416,15 @@ fn draw_gradient_button(
         } else {
             0
         };
-        let left_c = egui::Color32::from_rgb(
-            (i16::from(ACCENT_INDIGO.r()) + bright).clamp(0, 255) as u8,
-            (i16::from(ACCENT_INDIGO.g()) + bright).clamp(0, 255) as u8,
-            (i16::from(ACCENT_INDIGO.b()) + bright).clamp(0, 255) as u8,
-        );
-        let right_c = egui::Color32::from_rgb(
-            (i16::from(ACCENT_VIOLET.r()) + bright).clamp(0, 255) as u8,
-            (i16::from(ACCENT_VIOLET.g()) + bright).clamp(0, 255) as u8,
-            (i16::from(ACCENT_VIOLET.b()) + bright).clamp(0, 255) as u8,
-        );
+        let left_c = shift_color_brightness(ACCENT_INDIGO, bright);
+        let right_c = shift_color_brightness(ACCENT_VIOLET, bright);
         let cr = egui::CornerRadius::same(rounding);
         p.rect_filled(rect, cr, left_c.lerp_to_gamma(right_c, 0.5));
         add_h_gradient_quad(p, rect.shrink(1.0), left_c, right_c);
         p.rect_stroke(
             rect,
             cr,
-            egui::Stroke::new(
-                1.0,
-                egui::Color32::from_rgba_premultiplied(220, 210, 255, 70),
-            ),
+            egui::Stroke::new(1.0, BUTTON_BORDER_GLOW),
             egui::StrokeKind::Inside,
         );
         // Dark ink on the bright violet gradient: ~5:1 contrast, matching the
@@ -330,13 +449,10 @@ pub fn is_non_mobile_portrait(screen_w: f32, screen_h: f32, compact_ui: bool) ->
 // ── Top Header Bar ───────────────────────────────────────────────────────────────────────────────
 
 fn draw_brand_star(p: &egui::Painter, c: egui::Pos2, r: f32, col: egui::Color32) {
-    let inner = r * 0.48;
-    let mut pts = Vec::with_capacity(10);
-    for i in 0..10 {
-        let ang = -std::f32::consts::FRAC_PI_2 + i as f32 * (TAU / 10.0) - 0.18;
-        let rad = if i % 2 == 0 { r } else { inner };
-        pts.push(egui::pos2(c.x + ang.cos() * rad, c.y + ang.sin() * rad));
-    }
+    let pts = crate::app_icon::unit_star_points(c.x, c.y, r)
+        .into_iter()
+        .map(|(x, y)| egui::pos2(x, y))
+        .collect();
     p.add(egui::Shape::convex_polygon(pts, col, egui::Stroke::NONE));
 }
 
@@ -388,7 +504,7 @@ fn icon_action_button(
             p.rect_filled(rect, 7.0, HOVER_FILL);
         }
         let fg = if !enabled {
-            egui::Color32::from_rgb(86, 94, 122)
+            DIM_SLATE
         } else if resp.hovered() {
             egui::Color32::WHITE
         } else {
@@ -1015,90 +1131,86 @@ fn draw_left_tool_dock(ctx: &egui::Context, state: &mut StudioState, actions: &m
     egui::Area::new(egui::Id::unique("sloppaint_left_dock"))
         .fixed_pos(egui::pos2(14.0, 56.0))
         .show(ctx, |ui| {
-            glass_card_frame()
-                .corner_radius(egui::CornerRadius::same(14))
-                .inner_margin(egui::Margin::symmetric(6, 8))
-                .show(ui, |ui| {
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 5.0);
-                        let dock_tools = [
-                            (ToolKind::Transform, "Transform (Ctrl+T)"),
-                            (ToolKind::Brush, "Brush (B)"),
-                            (ToolKind::LassoFill, "Lasso Fill (L)"),
-                            (ToolKind::Eyedropper, "Eyedropper (I)"),
-                            (ToolKind::Eraser, "Eraser (E)"),
-                            (ToolKind::Smudge, "Smudge (S)"),
-                            (ToolKind::Liquify, "Liquify (Q)"),
-                            (ToolKind::BucketFill, "Bucket Fill (G)"),
-                            (ToolKind::Blur, "Blur (U)"),
-                            (ToolKind::Select, "Select (M)"),
-                            (ToolKind::Text, "Text (T)"),
-                        ];
+            dock_card_frame(6, 8).show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 5.0);
+                    let dock_tools = [
+                        (ToolKind::Transform, "Transform (Ctrl+T)"),
+                        (ToolKind::Brush, "Brush (B)"),
+                        (ToolKind::LassoFill, "Lasso Fill (L)"),
+                        (ToolKind::Eyedropper, "Eyedropper (I)"),
+                        (ToolKind::Eraser, "Eraser (E)"),
+                        (ToolKind::Smudge, "Smudge (S)"),
+                        (ToolKind::Liquify, "Liquify (Q)"),
+                        (ToolKind::BucketFill, "Bucket Fill (G)"),
+                        (ToolKind::Blur, "Blur (U)"),
+                        (ToolKind::Select, "Select (M)"),
+                        (ToolKind::Text, "Text (T)"),
+                    ];
 
-                        for (kind, tip) in dock_tools {
-                            let active = state.readback().active_tool() == kind;
-                            if dock_icon_button(ui, active, |p, rect, fg| {
-                                draw_tool_glyph(p, rect, kind, fg);
+                    for (kind, tip) in dock_tools {
+                        let active = state.readback().active_tool() == kind;
+                        if dock_icon_button(ui, active, |p, rect, fg| {
+                            draw_tool_glyph(p, rect, kind, fg);
+                        })
+                        .on_hover_text(tip)
+                        .clicked()
+                        {
+                            actions.set_tool = Some(kind);
+                        }
+                    }
+
+                    ui.add_space(2.0);
+                    ui.separator();
+                    ui.add_space(2.0);
+
+                    if dock_icon_button(ui, state.view.show_tools_hud, |p, r, fg| {
+                        p.rect_stroke(
+                            r.shrink(9.0),
+                            2.0,
+                            egui::Stroke::new(1.5, fg),
+                            egui::StrokeKind::Inside,
+                        );
+                        p.line_segment(
+                            [
+                                egui::pos2(r.center().x - 5.0, r.center().y),
+                                egui::pos2(r.center().x + 5.0, r.center().y),
+                            ],
+                            egui::Stroke::new(1.5, fg),
+                        );
+                    })
+                    .on_hover_text("Toggle Tools mini-HUD")
+                    .clicked()
+                    {
+                        state.view.show_tools_hud = !state.view.show_tools_hud;
+                    }
+
+                    if dock_icon_button(ui, state.view.show_brush_editor, |p, r, fg| {
+                        let c = r.center();
+                        let wave: Vec<egui::Pos2> = (0..=8)
+                            .map(|i| {
+                                let t = i as f32 / 8.0;
+                                egui::pos2(c.x - 8.0 + t * 16.0, c.y - (t * TAU).sin() * 4.5)
                             })
-                            .on_hover_text(tip)
-                            .clicked()
-                            {
-                                actions.set_tool = Some(kind);
-                            }
-                        }
+                            .collect();
+                        p.add(egui::Shape::line(wave, egui::Stroke::new(2.0, fg)));
+                    })
+                    .on_hover_text("Toggle Brush Editor")
+                    .clicked()
+                    {
+                        state.view.show_brush_editor = !state.view.show_brush_editor;
+                    }
 
-                        ui.add_space(2.0);
-                        ui.separator();
-                        ui.add_space(2.0);
-
-                        if dock_icon_button(ui, state.view.show_tools_hud, |p, r, fg| {
-                            p.rect_stroke(
-                                r.shrink(9.0),
-                                2.0,
-                                egui::Stroke::new(1.5, fg),
-                                egui::StrokeKind::Inside,
-                            );
-                            p.line_segment(
-                                [
-                                    egui::pos2(r.center().x - 5.0, r.center().y),
-                                    egui::pos2(r.center().x + 5.0, r.center().y),
-                                ],
-                                egui::Stroke::new(1.5, fg),
-                            );
-                        })
-                        .on_hover_text("Toggle Tools mini-HUD")
-                        .clicked()
-                        {
-                            state.view.show_tools_hud = !state.view.show_tools_hud;
-                        }
-
-                        if dock_icon_button(ui, state.view.show_brush_editor, |p, r, fg| {
-                            let c = r.center();
-                            let wave: Vec<egui::Pos2> = (0..=8)
-                                .map(|i| {
-                                    let t = i as f32 / 8.0;
-                                    egui::pos2(c.x - 8.0 + t * 16.0, c.y - (t * TAU).sin() * 4.5)
-                                })
-                                .collect();
-                            p.add(egui::Shape::line(wave, egui::Stroke::new(2.0, fg)));
-                        })
-                        .on_hover_text("Toggle Brush Editor")
-                        .clicked()
-                        {
-                            state.view.show_brush_editor = !state.view.show_brush_editor;
-                        }
-
-                        if dock_icon_button(ui, state.view.show_adjustments_window, |p, r, fg| {
-                            draw_gear_glyph(p, r, fg);
-                        })
-                        .on_hover_text("Toggle Adjustments & Filters")
-                        .clicked()
-                        {
-                            state.view.show_adjustments_window =
-                                !state.view.show_adjustments_window;
-                        }
-                    });
+                    if dock_icon_button(ui, state.view.show_adjustments_window, |p, r, fg| {
+                        draw_gear_glyph(p, r, fg);
+                    })
+                    .on_hover_text("Toggle Adjustments & Filters")
+                    .clicked()
+                    {
+                        state.view.show_adjustments_window = !state.view.show_adjustments_window;
+                    }
                 });
+            });
         });
 }
 
@@ -1112,21 +1224,17 @@ fn dock_icon_button(
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         if active {
-            let glow_bg = egui::Color32::from_rgb(154, 114, 255);
-            p.rect_filled(rect, 9.0, glow_bg);
+            p.rect_filled(rect, 9.0, ACCENT_GLOW_BG);
             add_h_gradient_quad(
                 p,
                 rect.shrink(1.0),
-                egui::Color32::from_rgb(164, 128, 255),
-                egui::Color32::from_rgb(138, 96, 248),
+                ACCENT_VIOLET_BRIGHT,
+                ACCENT_VIOLET_DEEP,
             );
             p.rect_stroke(
                 rect,
                 9.0,
-                egui::Stroke::new(
-                    1.0,
-                    egui::Color32::from_rgba_premultiplied(240, 232, 255, 110),
-                ),
+                egui::Stroke::new(1.0, DOCK_ACTIVE_BORDER),
                 egui::StrokeKind::Inside,
             );
         } else if resp.hovered() {
@@ -1134,11 +1242,11 @@ fn dock_icon_button(
         }
         // Active tiles use crisp dark ink silhouette over lavender pill; inactive use cozy cream/lavender silhouette.
         let fg = if active {
-            egui::Color32::from_rgb(20, 22, 36)
+            INK_ON_ACCENT
         } else if resp.hovered() {
             egui::Color32::WHITE
         } else {
-            egui::Color32::from_rgb(232, 230, 245)
+            INK_LIGHT_ALT
         };
         draw_glyph(p, rect, fg);
     }
@@ -1537,35 +1645,32 @@ fn draw_right_dock_rail(ctx: &egui::Context, state: &mut StudioState) {
     egui::Area::new(egui::Id::unique("sloppaint_right_dock_rail"))
         .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 46.0))
         .show(ctx, |ui| {
-            glass_card_frame()
-                .corner_radius(egui::CornerRadius::same(14))
-                .inner_margin(egui::Margin::symmetric(5, 7))
-                .show(ui, |ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 4.0);
-                        if state.view.color_panel_mode == RightPanelMode::Collapsed {
-                            draw_collapsed_rail_entry(
-                                ui,
-                                &mut state.view.color_panel_mode,
-                                "Color & Palettes",
-                                draw_color_dock_glyph,
-                            );
-                        }
-                        if state.view.color_panel_mode == RightPanelMode::Collapsed
-                            && state.view.layers_panel_mode == RightPanelMode::Collapsed
-                        {
-                            ui.separator();
-                        }
-                        if state.view.layers_panel_mode == RightPanelMode::Collapsed {
-                            draw_collapsed_rail_entry(
-                                ui,
-                                &mut state.view.layers_panel_mode,
-                                "Layers",
-                                draw_layers_dock_glyph,
-                            );
-                        }
-                    });
+            dock_card_frame(5, 7).show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(0.0, 4.0);
+                    if state.view.color_panel_mode == RightPanelMode::Collapsed {
+                        draw_collapsed_rail_entry(
+                            ui,
+                            &mut state.view.color_panel_mode,
+                            "Color & Palettes",
+                            draw_color_dock_glyph,
+                        );
+                    }
+                    if state.view.color_panel_mode == RightPanelMode::Collapsed
+                        && state.view.layers_panel_mode == RightPanelMode::Collapsed
+                    {
+                        ui.separator();
+                    }
+                    if state.view.layers_panel_mode == RightPanelMode::Collapsed {
+                        draw_collapsed_rail_entry(
+                            ui,
+                            &mut state.view.layers_panel_mode,
+                            "Layers",
+                            draw_layers_dock_glyph,
+                        );
+                    }
                 });
+            });
         });
 }
 
@@ -1623,17 +1728,21 @@ fn draw_right_panels(
     if state.view.color_panel_mode == RightPanelMode::Floating {
         let default_x = (screen.width() - 486.0).max(76.0);
         let mut open = true;
-        egui::Window::new(brand_rich("Color & Palettes", 15.0))
-            .open(&mut open)
-            .default_pos([default_x, 56.0])
-            .default_width(232.0)
-            .max_width(240.0)
-            .resizable(false)
-            .collapsible(false)
-            .frame(glass_card_frame())
-            .show(ctx, |ui| {
+        studio_window(
+            ctx,
+            StudioWindowSpec {
+                title: "Color & Palettes",
+                width: 232.0,
+                max_width: 240.0,
+                default_pos: Some([default_x, 56.0]),
+                resizable: false,
+                scroll_salt_and_height: None,
+            },
+            Some(&mut open),
+            |ui| {
                 draw_color_card_contents(ui, state, actions, true);
-            });
+            },
+        );
         if !open {
             state.view.color_panel_mode = RightPanelMode::Collapsed;
         }
@@ -1647,17 +1756,21 @@ fn draw_right_panels(
             56.0
         };
         let mut open = true;
-        egui::Window::new(brand_rich("Layers", 15.0))
-            .open(&mut open)
-            .default_pos([default_x, default_y])
-            .default_width(232.0)
-            .max_width(240.0)
-            .resizable(false)
-            .collapsible(false)
-            .frame(glass_card_frame())
-            .show(ctx, |ui| {
+        studio_window(
+            ctx,
+            StudioWindowSpec {
+                title: "Layers",
+                width: 232.0,
+                max_width: 240.0,
+                default_pos: Some([default_x, default_y]),
+                resizable: false,
+                scroll_salt_and_height: None,
+            },
+            Some(&mut open),
+            |ui| {
                 draw_layers_card_contents(ui, state, doc, actions, 210.0, true);
-            });
+            },
+        );
         if !open {
             state.view.layers_panel_mode = RightPanelMode::Collapsed;
         }
@@ -1691,8 +1804,16 @@ fn draw_color_card_contents(
     ui.set_width(card_w);
     ui.spacing_mut().item_spacing.y = 2.5;
     ui.horizontal(|ui| {
-        ui.selectable_value(&mut state.view.color_panel_tab, 0, "Colors");
-        ui.selectable_value(&mut state.view.color_panel_tab, 1, "Palettes");
+        ui.selectable_value(
+            &mut state.view.color_panel_tab,
+            ColorPanelTab::Colors,
+            "Colors",
+        );
+        ui.selectable_value(
+            &mut state.view.color_panel_tab,
+            ColorPanelTab::Palettes,
+            "Palettes",
+        );
         if allow_dock_controls {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 draw_right_panel_mode_controls(
@@ -1701,7 +1822,7 @@ fn draw_color_card_contents(
                     "Color & Palettes",
                 );
             });
-        } else if state.view.color_panel_tab == 0 {
+        } else if state.view.color_panel_tab == ColorPanelTab::Colors {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.selectable_value(&mut state.picker.mode, MixMode::Oklab, "Lab");
                 ui.selectable_value(&mut state.picker.mode, MixMode::Pigment, "KM");
@@ -1709,7 +1830,7 @@ fn draw_color_card_contents(
         }
     });
 
-    if state.view.color_panel_tab == 1 {
+    if state.view.color_panel_tab == ColorPanelTab::Palettes {
         draw_palettes_contents(ui, state, false, actions);
         return;
     }
@@ -2012,7 +2133,7 @@ fn draw_palettes_contents(
                     "Gradient from slot {} — double-tap 2nd tile",
                     anchor_slot + 1
                 ))
-                .color(egui::Color32::from_rgb(250, 210, 100)),
+                .color(GOLD_HILIGHT),
             );
             if ui.small_button("Cancel").clicked() {
                 state.palettes.grad_anchor = None;
@@ -2095,7 +2216,7 @@ fn draw_palettes_contents(
                             p.rect_stroke(
                                 rect,
                                 4.0,
-                                egui::Stroke::new(2.2, egui::Color32::from_rgb(250, 210, 90)),
+                                egui::Stroke::new(2.2, GOLD_STROKE),
                                 egui::StrokeKind::Inside,
                             );
                         } else if is_selected {
@@ -2249,7 +2370,7 @@ fn draw_palettes_contents(
         ui.horizontal(|ui| {
             let (sw_r, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
             ui.painter()
-                .rect_filled(sw_r, 3.0, egui::Color32::from_rgb(r, g, b));
+                .rect_filled(sw_r, RADIUS_SWATCH_SM, egui::Color32::from_rgb(r, g, b));
             ui.monospace(egui::RichText::new(format!("#{r:02X}{g:02X}{b:02X}")).small());
             if ui.small_button("Set Active").clicked() {
                 let (ok, toast) = state.palettes.replace_slot(sel, &state.picker);
@@ -2812,7 +2933,7 @@ fn draw_layer_rows(
         let frame_resp = egui::Frame::new()
             .fill(row_fill)
             .stroke(row_stroke)
-            .corner_radius(egui::CornerRadius::same(8))
+            .corner_radius(egui::CornerRadius::same(RADIUS_INNER))
             .inner_margin(egui::Margin::symmetric(6, 4))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -2977,12 +3098,12 @@ fn draw_layer_rows(
                 LayerDropZone::GroupOnto(_) => {
                     p.rect_filled(
                         row_rect,
-                        egui::CornerRadius::same(8),
-                        egui::Color32::from_rgba_unmultiplied(110, 95, 240, 48),
+                        egui::CornerRadius::same(RADIUS_INNER),
+                        drop_highlight_fill(),
                     );
                     p.rect_stroke(
                         row_rect,
-                        egui::CornerRadius::same(8),
+                        egui::CornerRadius::same(RADIUS_INNER),
                         egui::Stroke::new(2.0, ACCENT_INDIGO),
                         egui::StrokeKind::Inside,
                     );
@@ -3038,128 +3159,128 @@ fn draw_layer_context_menu(
     );
 
     let mut close_menu = false;
-    let resp = egui::Area::new(egui::Id::unique("sloppaint_layer_context_menu"))
-        .fixed_pos(egui::pos2(x, y))
-        .order(egui::Order::Foreground)
-        .show(ctx, |ui| {
-            glass_card_frame().show(ui, |ui| {
-                ui.set_width(menu_w - 16.0);
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(&layer_name).strong().size(12.5))
-                            .truncate(),
+    let resp = popup_frame(
+        ctx,
+        "sloppaint_layer_context_menu",
+        egui::pos2(x, y),
+        menu_w - 16.0,
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(&layer_name).strong().size(12.5))
+                        .truncate(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("x").clicked() {
+                        close_menu = true;
+                    }
+                });
+            });
+            ui.separator();
+
+            let is_renaming = state
+                .view
+                .layer_rename_target
+                .as_ref()
+                .is_some_and(|(id, _)| *id == target_id);
+            if is_renaming {
+                let mut commit_name: Option<String> = None;
+                let mut cancel_rename = false;
+                if let Some((_, buf)) = &mut state.view.layer_rename_target {
+                    let edit_resp = ui.add(
+                        egui::TextEdit::singleline(buf)
+                            .desired_width(ui.available_width() - 12.0)
+                            .hint_text("Layer name"),
                     );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("x").clicked() {
-                            close_menu = true;
+                    edit_resp.request_focus();
+                    let mut commit =
+                        edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    ui.horizontal(|ui| {
+                        if ui.small_button("OK").clicked() {
+                            commit = true;
+                        }
+                        if ui.small_button("Cancel").clicked() {
+                            cancel_rename = true;
                         }
                     });
-                });
-                ui.separator();
-
-                let is_renaming = state
-                    .view
-                    .layer_rename_target
-                    .as_ref()
-                    .is_some_and(|(id, _)| *id == target_id);
-                if is_renaming {
-                    let mut commit_name: Option<String> = None;
-                    let mut cancel_rename = false;
-                    if let Some((_, buf)) = &mut state.view.layer_rename_target {
-                        let edit_resp = ui.add(
-                            egui::TextEdit::singleline(buf)
-                                .desired_width(ui.available_width() - 12.0)
-                                .hint_text("Layer name"),
-                        );
-                        edit_resp.request_focus();
-                        let mut commit =
-                            edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        ui.horizontal(|ui| {
-                            if ui.small_button("OK").clicked() {
-                                commit = true;
-                            }
-                            if ui.small_button("Cancel").clicked() {
-                                cancel_rename = true;
-                            }
-                        });
-                        if commit {
-                            commit_name = Some(buf.trim().to_string());
-                        }
-                    }
-                    if let Some(clean) = commit_name {
-                        if !clean.is_empty()
-                            && let Some(l) = doc.find_layer_mut(target_id)
-                        {
-                            l.name = clean;
-                        }
-                        state.view.layer_rename_target = None;
-                        close_menu = true;
-                    } else if cancel_rename {
-                        state.view.layer_rename_target = None;
-                    }
-                } else {
-                    if ui
-                        .add_sized([ui.available_width(), 24.0], egui::Button::new("Rename"))
-                        .clicked()
-                    {
-                        state.view.layer_rename_target = Some((target_id, layer_name.clone()));
-                    }
-                    let clip_label = if is_clipped {
-                        "Release Clipping Mask"
-                    } else {
-                        "Clip to Below"
-                    };
-                    if ui
-                        .add_sized([ui.available_width(), 24.0], egui::Button::new(clip_label))
-                        .clicked()
-                    {
-                        if let Some(l) = doc.find_layer_mut(target_id) {
-                            l.clipping_mask = !l.clipping_mask;
-                        }
-                        actions.recomposite_all = true;
-                        close_menu = true;
-                    }
-                    let lock_label = if is_locked {
-                        "Unlock Alpha"
-                    } else {
-                        "Lock Alpha"
-                    };
-                    if ui
-                        .add_sized([ui.available_width(), 24.0], egui::Button::new(lock_label))
-                        .clicked()
-                    {
-                        if let Some(l) = doc.find_layer_mut(target_id) {
-                            l.alpha_lock = !l.alpha_lock;
-                        }
-                        close_menu = true;
-                    }
-                    if ui
-                        .add_sized(
-                            [ui.available_width(), 24.0],
-                            egui::Button::new("Adjustments"),
-                        )
-                        .clicked()
-                    {
-                        doc.active_layer = target_id;
-                        state.view.show_adjustments_window = true;
-                        close_menu = true;
-                    }
-                    if ui
-                        .add_sized(
-                            [ui.available_width(), 24.0],
-                            egui::Button::new("Delete Layer"),
-                        )
-                        .clicked()
-                    {
-                        match doc.remove_layer(target_id) {
-                            Ok(_) => actions.recomposite_all = true,
-                            Err(e) => actions.push_toast(format!("Cannot delete: {e}")),
-                        }
-                        close_menu = true;
+                    if commit {
+                        commit_name = Some(buf.trim().to_string());
                     }
                 }
-            });
-        });
+                if let Some(clean) = commit_name {
+                    if !clean.is_empty()
+                        && let Some(l) = doc.find_layer_mut(target_id)
+                    {
+                        l.name = clean;
+                    }
+                    state.view.layer_rename_target = None;
+                    close_menu = true;
+                } else if cancel_rename {
+                    state.view.layer_rename_target = None;
+                }
+            } else {
+                if ui
+                    .add_sized([ui.available_width(), 24.0], egui::Button::new("Rename"))
+                    .clicked()
+                {
+                    state.view.layer_rename_target = Some((target_id, layer_name.clone()));
+                }
+                let clip_label = if is_clipped {
+                    "Release Clipping Mask"
+                } else {
+                    "Clip to Below"
+                };
+                if ui
+                    .add_sized([ui.available_width(), 24.0], egui::Button::new(clip_label))
+                    .clicked()
+                {
+                    if let Some(l) = doc.find_layer_mut(target_id) {
+                        l.clipping_mask = !l.clipping_mask;
+                    }
+                    actions.recomposite_all = true;
+                    close_menu = true;
+                }
+                let lock_label = if is_locked {
+                    "Unlock Alpha"
+                } else {
+                    "Lock Alpha"
+                };
+                if ui
+                    .add_sized([ui.available_width(), 24.0], egui::Button::new(lock_label))
+                    .clicked()
+                {
+                    if let Some(l) = doc.find_layer_mut(target_id) {
+                        l.alpha_lock = !l.alpha_lock;
+                    }
+                    close_menu = true;
+                }
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 24.0],
+                        egui::Button::new("Adjustments"),
+                    )
+                    .clicked()
+                {
+                    doc.active_layer = target_id;
+                    state.view.show_adjustments_window = true;
+                    close_menu = true;
+                }
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 24.0],
+                        egui::Button::new("Delete Layer"),
+                    )
+                    .clicked()
+                {
+                    match doc.remove_layer(target_id) {
+                        Ok(_) => actions.recomposite_all = true,
+                        Err(e) => actions.push_toast(format!("Cannot delete: {e}")),
+                    }
+                    close_menu = true;
+                }
+            }
+        },
+    );
 
     if ctx.cumulative_frame_nr() > opened_frame {
         let clicked_outside = ctx.input(|i| {
@@ -3208,277 +3329,277 @@ fn draw_palette_context_menu(
     );
 
     let mut close_menu = false;
-    let resp = egui::Area::new(egui::Id::unique("sloppaint_palette_context_menu"))
-        .fixed_pos(egui::pos2(x, y))
-        .order(egui::Order::Foreground)
-        .show(ctx, |ui| {
-            glass_card_frame().show(ui, |ui| {
-                ui.set_width(menu_w - 16.0);
-                ui.horizontal(|ui| {
-                    if let Some(slot) = valid_slot {
-                        let [r, g, b, _] = pal_snap.colors[slot];
-                        let (sr, _) =
-                            ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-                        ui.painter()
-                            .rect_filled(sr, 3.0, egui::Color32::from_rgb(r, g, b));
-                        ui.strong(format!("#{r:02X}{g:02X}{b:02X} • Slot {}", slot + 1));
-                    } else {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(&pal_snap.name).strong().size(12.5),
-                            )
-                            .truncate(),
-                        );
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("x").clicked() {
-                            close_menu = true;
-                        }
-                    });
-                });
-                ui.separator();
-
-                let btn_w = ui.available_width();
+    let resp = popup_frame(
+        ctx,
+        "sloppaint_palette_context_menu",
+        egui::pos2(x, y),
+        menu_w - 16.0,
+        |ui| {
+            ui.horizontal(|ui| {
                 if let Some(slot) = valid_slot {
                     let [r, g, b, _] = pal_snap.colors[slot];
-                    let hex = format!("#{r:02X}{g:02X}{b:02X}");
+                    let (sr, _) =
+                        ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                    ui.painter().rect_filled(
+                        sr,
+                        RADIUS_SWATCH_SM,
+                        egui::Color32::from_rgb(r, g, b),
+                    );
+                    ui.strong(format!("#{r:02X}{g:02X}{b:02X} • Slot {}", slot + 1));
+                } else {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(&pal_snap.name).strong().size(12.5))
+                            .truncate(),
+                    );
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("x").clicked() {
+                        close_menu = true;
+                    }
+                });
+            });
+            ui.separator();
 
-                    if ui
-                        .add_sized([btn_w, 22.0], egui::Button::new("Set as Primary"))
-                        .clicked()
-                    {
-                        state.palettes.active = pal_idx;
-                        let (_, toast) =
-                            state.palettes.grab_slot_as(slot, false, &mut state.picker);
-                        if let Some(t) = toast {
-                            actions.push_toast(t);
-                        }
-                        close_menu = true;
-                    }
-                    if ui
-                        .add_sized([btn_w, 22.0], egui::Button::new("Set as Secondary"))
-                        .clicked()
-                    {
-                        state.palettes.active = pal_idx;
-                        let (_, toast) = state.palettes.grab_slot_as(slot, true, &mut state.picker);
-                        if let Some(t) = toast {
-                            actions.push_toast(t);
-                        }
-                        close_menu = true;
-                    }
-                    if ui
-                        .add_sized(
-                            [btn_w, 22.0],
-                            egui::Button::new(format!("Copy Hex ({hex})")),
-                        )
-                        .clicked()
-                    {
-                        ctx.copy_text(hex.clone());
-                        actions.push_toast(format!("Copied {hex} to clipboard"));
-                        close_menu = true;
-                    }
-                    ui.separator();
+            let btn_w = ui.available_width();
+            if let Some(slot) = valid_slot {
+                let [r, g, b, _] = pal_snap.colors[slot];
+                let hex = format!("#{r:02X}{g:02X}{b:02X}");
 
-                    if ui
-                        .add_sized([btn_w, 22.0], egui::Button::new("Replace with Active"))
-                        .clicked()
-                    {
-                        state.palettes.active = pal_idx;
-                        let (ok, toast) = state.palettes.replace_slot(slot, &state.picker);
-                        emit_palette_toast(actions, toast);
-                        if ok {
-                            actions.palettes_changed = true;
-                        }
-                        close_menu = true;
-                    }
-                    if ui
-                        .add_enabled(
-                            can_add,
-                            egui::Button::new("Insert Active Color Here")
-                                .min_size(egui::vec2(btn_w, 22.0)),
-                        )
-                        .clicked()
-                    {
-                        state.palettes.active = pal_idx;
-                        let (ok, toast) = state.palettes.insert_slot(slot, &state.picker);
-                        emit_palette_toast(actions, toast);
-                        if ok {
-                            actions.palettes_changed = true;
-                        }
-                        close_menu = true;
-                    }
-                    if ui
-                        .add_enabled(
-                            can_add,
-                            egui::Button::new("Duplicate Swatch").min_size(egui::vec2(btn_w, 22.0)),
-                        )
-                        .clicked()
-                    {
-                        state.palettes.active = pal_idx;
-                        if state.palettes.duplicate_slot(slot).is_some() {
-                            actions.palettes_changed = true;
-                        }
-                        close_menu = true;
-                    }
-                    ui.horizontal(|ui| {
-                        let half = (btn_w - 4.0) * 0.5;
-                        if ui
-                            .add_enabled(
-                                slot > 0,
-                                egui::Button::new("<- Move").min_size(egui::vec2(half, 22.0)),
-                            )
-                            .clicked()
-                        {
-                            state.palettes.active = pal_idx;
-                            if state.palettes.move_slot(slot, -1).is_some() {
-                                actions.palettes_changed = true;
-                            }
-                            close_menu = true;
-                        }
-                        if ui
-                            .add_enabled(
-                                slot + 1 < pal_snap.colors.len(),
-                                egui::Button::new("Move ->").min_size(egui::vec2(half, 22.0)),
-                            )
-                            .clicked()
-                        {
-                            state.palettes.active = pal_idx;
-                            if state.palettes.move_slot(slot, 1).is_some() {
-                                actions.palettes_changed = true;
-                            }
-                            close_menu = true;
-                        }
-                    });
-                    let grad_label = match state.palettes.grad_anchor {
-                        Some((a_pal, a_slot)) if a_pal == pal_idx && a_slot == slot => {
-                            "Clear Gradient Start".to_string()
-                        }
-                        Some((a_pal, a_slot)) if a_pal == pal_idx => {
-                            format!("Blend Gradient from #{}", a_slot + 1)
-                        }
-                        _ => "Set Gradient Start".to_string(),
-                    };
-                    if ui
-                        .add_sized([btn_w, 22.0], egui::Button::new(grad_label))
-                        .clicked()
-                    {
-                        state.palettes.active = pal_idx;
-                        let (res, toast) = state.palettes.double_tap_slot(slot, &state.picker);
-                        emit_palette_toast(actions, toast);
-                        if res.is_some() {
-                            actions.palettes_changed = true;
-                        }
-                        close_menu = true;
-                    }
-                    if ui
-                        .add_sized([btn_w, 22.0], egui::Button::new("Delete Swatch"))
-                        .clicked()
-                    {
-                        state.palettes.active = pal_idx;
-                        if state.palettes.remove_slot(slot) {
-                            actions.palettes_changed = true;
-                        }
-                        close_menu = true;
-                    }
-                    ui.separator();
-                } else if ui
-                    .add_enabled(
-                        can_add,
-                        egui::Button::new("Add Active Color").min_size(egui::vec2(btn_w, 22.0)),
-                    )
+                if ui
+                    .add_sized([btn_w, 22.0], egui::Button::new("Set as Primary"))
                     .clicked()
                 {
                     state.palettes.active = pal_idx;
-                    let (idx, toast) = state.palettes.add_color(&state.picker);
+                    let (_, toast) = state.palettes.grab_slot_as(slot, false, &mut state.picker);
+                    if let Some(t) = toast {
+                        actions.push_toast(t);
+                    }
+                    close_menu = true;
+                }
+                if ui
+                    .add_sized([btn_w, 22.0], egui::Button::new("Set as Secondary"))
+                    .clicked()
+                {
+                    state.palettes.active = pal_idx;
+                    let (_, toast) = state.palettes.grab_slot_as(slot, true, &mut state.picker);
+                    if let Some(t) = toast {
+                        actions.push_toast(t);
+                    }
+                    close_menu = true;
+                }
+                if ui
+                    .add_sized(
+                        [btn_w, 22.0],
+                        egui::Button::new(format!("Copy Hex ({hex})")),
+                    )
+                    .clicked()
+                {
+                    ctx.copy_text(hex.clone());
+                    actions.push_toast(format!("Copied {hex} to clipboard"));
+                    close_menu = true;
+                }
+                ui.separator();
+
+                if ui
+                    .add_sized([btn_w, 22.0], egui::Button::new("Replace with Active"))
+                    .clicked()
+                {
+                    state.palettes.active = pal_idx;
+                    let (ok, toast) = state.palettes.replace_slot(slot, &state.picker);
                     emit_palette_toast(actions, toast);
-                    if idx.is_some() {
+                    if ok {
                         actions.palettes_changed = true;
                     }
                     close_menu = true;
                 }
-
+                if ui
+                    .add_enabled(
+                        can_add,
+                        egui::Button::new("Insert Active Color Here")
+                            .min_size(egui::vec2(btn_w, 22.0)),
+                    )
+                    .clicked()
+                {
+                    state.palettes.active = pal_idx;
+                    let (ok, toast) = state.palettes.insert_slot(slot, &state.picker);
+                    emit_palette_toast(actions, toast);
+                    if ok {
+                        actions.palettes_changed = true;
+                    }
+                    close_menu = true;
+                }
+                if ui
+                    .add_enabled(
+                        can_add,
+                        egui::Button::new("Duplicate Swatch").min_size(egui::vec2(btn_w, 22.0)),
+                    )
+                    .clicked()
+                {
+                    state.palettes.active = pal_idx;
+                    if state.palettes.duplicate_slot(slot).is_some() {
+                        actions.palettes_changed = true;
+                    }
+                    close_menu = true;
+                }
                 ui.horizontal(|ui| {
                     let half = (btn_w - 4.0) * 0.5;
                     if ui
                         .add_enabled(
-                            pal_snap.colors.len() > 1,
-                            egui::Button::new("Sort Hue").min_size(egui::vec2(half, 22.0)),
+                            slot > 0,
+                            egui::Button::new("<- Move").min_size(egui::vec2(half, 22.0)),
                         )
                         .clicked()
                     {
                         state.palettes.active = pal_idx;
-                        let (ok, toast) = state.palettes.sort_active(false);
-                        emit_palette_toast(actions, toast);
-                        if ok {
+                        if state.palettes.move_slot(slot, -1).is_some() {
                             actions.palettes_changed = true;
                         }
                         close_menu = true;
                     }
                     if ui
                         .add_enabled(
-                            pal_snap.colors.len() > 1,
-                            egui::Button::new("Sort Luma").min_size(egui::vec2(half, 22.0)),
+                            slot + 1 < pal_snap.colors.len(),
+                            egui::Button::new("Move ->").min_size(egui::vec2(half, 22.0)),
                         )
                         .clicked()
                     {
                         state.palettes.active = pal_idx;
-                        let (ok, toast) = state.palettes.sort_active(true);
-                        emit_palette_toast(actions, toast);
-                        if ok {
+                        if state.palettes.move_slot(slot, 1).is_some() {
                             actions.palettes_changed = true;
                         }
                         close_menu = true;
                     }
                 });
+                let grad_label = match state.palettes.grad_anchor {
+                    Some((a_pal, a_slot)) if a_pal == pal_idx && a_slot == slot => {
+                        "Clear Gradient Start".to_string()
+                    }
+                    Some((a_pal, a_slot)) if a_pal == pal_idx => {
+                        format!("Blend Gradient from #{}", a_slot + 1)
+                    }
+                    _ => "Set Gradient Start".to_string(),
+                };
+                if ui
+                    .add_sized([btn_w, 22.0], egui::Button::new(grad_label))
+                    .clicked()
+                {
+                    state.palettes.active = pal_idx;
+                    let (res, toast) = state.palettes.double_tap_slot(slot, &state.picker);
+                    emit_palette_toast(actions, toast);
+                    if res.is_some() {
+                        actions.palettes_changed = true;
+                    }
+                    close_menu = true;
+                }
+                if ui
+                    .add_sized([btn_w, 22.0], egui::Button::new("Delete Swatch"))
+                    .clicked()
+                {
+                    state.palettes.active = pal_idx;
+                    if state.palettes.remove_slot(slot) {
+                        actions.palettes_changed = true;
+                    }
+                    close_menu = true;
+                }
+                ui.separator();
+            } else if ui
+                .add_enabled(
+                    can_add,
+                    egui::Button::new("Add Active Color").min_size(egui::vec2(btn_w, 22.0)),
+                )
+                .clicked()
+            {
+                state.palettes.active = pal_idx;
+                let (idx, toast) = state.palettes.add_color(&state.picker);
+                emit_palette_toast(actions, toast);
+                if idx.is_some() {
+                    actions.palettes_changed = true;
+                }
+                close_menu = true;
+            }
+
+            ui.horizontal(|ui| {
+                let half = (btn_w - 4.0) * 0.5;
                 if ui
                     .add_enabled(
                         pal_snap.colors.len() > 1,
-                        egui::Button::new("Remove Duplicates").min_size(egui::vec2(btn_w, 22.0)),
+                        egui::Button::new("Sort Hue").min_size(egui::vec2(half, 22.0)),
                     )
                     .clicked()
                 {
                     state.palettes.active = pal_idx;
-                    let (n, toast) = state.palettes.deduplicate_active();
+                    let (ok, toast) = state.palettes.sort_active(false);
                     emit_palette_toast(actions, toast);
-                    if n > 0 {
+                    if ok {
                         actions.palettes_changed = true;
                     }
                     close_menu = true;
                 }
-                ui.horizontal(|ui| {
-                    let half = (btn_w - 4.0) * 0.5;
-                    if ui
-                        .add_sized([half, 22.0], egui::Button::new("New Palette"))
-                        .clicked()
-                    {
-                        state.palettes.create_new(&state.picker);
-                        actions.palettes_changed = true;
-                        close_menu = true;
-                    }
-                    if ui
-                        .add_sized([half, 22.0], egui::Button::new("Dup Palette"))
-                        .clicked()
-                    {
-                        state.palettes.active = pal_idx;
-                        if state.palettes.duplicate_active().is_some() {
-                            actions.palettes_changed = true;
-                        }
-                        close_menu = true;
-                    }
-                });
-                if state.palettes.decks.len() > 1
-                    && ui
-                        .add_sized([btn_w, 22.0], egui::Button::new("Delete Palette"))
-                        .clicked()
+                if ui
+                    .add_enabled(
+                        pal_snap.colors.len() > 1,
+                        egui::Button::new("Sort Luma").min_size(egui::vec2(half, 22.0)),
+                    )
+                    .clicked()
                 {
                     state.palettes.active = pal_idx;
-                    if state.palettes.delete_active() {
+                    let (ok, toast) = state.palettes.sort_active(true);
+                    emit_palette_toast(actions, toast);
+                    if ok {
                         actions.palettes_changed = true;
                     }
                     close_menu = true;
                 }
             });
-        });
+            if ui
+                .add_enabled(
+                    pal_snap.colors.len() > 1,
+                    egui::Button::new("Remove Duplicates").min_size(egui::vec2(btn_w, 22.0)),
+                )
+                .clicked()
+            {
+                state.palettes.active = pal_idx;
+                let (n, toast) = state.palettes.deduplicate_active();
+                emit_palette_toast(actions, toast);
+                if n > 0 {
+                    actions.palettes_changed = true;
+                }
+                close_menu = true;
+            }
+            ui.horizontal(|ui| {
+                let half = (btn_w - 4.0) * 0.5;
+                if ui
+                    .add_sized([half, 22.0], egui::Button::new("New Palette"))
+                    .clicked()
+                {
+                    state.palettes.create_new(&state.picker);
+                    actions.palettes_changed = true;
+                    close_menu = true;
+                }
+                if ui
+                    .add_sized([half, 22.0], egui::Button::new("Dup Palette"))
+                    .clicked()
+                {
+                    state.palettes.active = pal_idx;
+                    if state.palettes.duplicate_active().is_some() {
+                        actions.palettes_changed = true;
+                    }
+                    close_menu = true;
+                }
+            });
+            if state.palettes.decks.len() > 1
+                && ui
+                    .add_sized([btn_w, 22.0], egui::Button::new("Delete Palette"))
+                    .clicked()
+            {
+                state.palettes.active = pal_idx;
+                if state.palettes.delete_active() {
+                    actions.palettes_changed = true;
+                }
+                close_menu = true;
+            }
+        },
+    );
 
     if ctx.cumulative_frame_nr() > opened_frame {
         let clicked_outside = ctx.input(|i| {
@@ -3503,244 +3624,283 @@ fn draw_export_menu_popup(ctx: &egui::Context, state: &mut StudioState, actions:
     let y = (screen.top() + 42.0).min((screen.bottom() - 260.0).max(screen.top() + 8.0));
 
     let mut close_menu = false;
-    let resp = egui::Area::new(egui::Id::unique("sloppaint_export_menu_popup"))
-        .fixed_pos(egui::pos2(x, y))
-        .order(egui::Order::Foreground)
-        .show(ctx, |ui| {
-            glass_card_frame().show(ui, |ui| {
-                ui.set_width(popup_w - 16.0);
-                ui.horizontal(|ui| {
-                    ui.label(brand_rich("Export", 13.5));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("x").clicked() {
-                            close_menu = true;
-                        }
-                    });
+    let resp = popup_frame(
+        ctx,
+        "sloppaint_export_menu_popup",
+        egui::pos2(x, y),
+        popup_w - 16.0,
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.label(brand_rich("Export", 13.5));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("x").clicked() {
+                        close_menu = true;
+                    }
                 });
-                ui.separator();
+            });
+            ui.separator();
 
-                if state.studio_mode == StudioMode::TexturePaint3D {
-                    if ui
-                        .add_sized([ui.available_width(), 26.0], egui::Button::new("PNG (3D Render)..."))
-                        .on_hover_text("Export shaded 3D textured model view as .png")
-                        .clicked()
-                    {
-                        actions.save_3d_render_png_dialog = true;
-                        close_menu = true;
-                    }
-                    if ui
-                        .add_sized([ui.available_width(), 26.0], egui::Button::new("PNG (UV Texture)..."))
-                        .on_hover_text("Export flattened UV texture map as .png")
-                        .clicked()
-                    {
-                        actions.save_png_dialog = true;
-                        close_menu = true;
-                    }
-                    ui.separator();
-                    ui.label(egui::RichText::new("3D Turntable Export").small().color(TEXT_MUTED));
-                    ui.horizontal(|ui| {
-                        ui.label("Folder:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut state.anim_export_dir)
-                                .desired_width((ui.available_width() - 36.0).max(80.0)),
-                        );
-                        if ui.small_button("...").clicked() {
-                            actions.pick_anim_dir_dialog = true;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Name:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut state.anim_export_stem)
-                                .desired_width((ui.available_width() - 10.0).max(80.0)),
-                        );
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.small("Size:");
-                        for sz in [256u32, 512, 768, 1024] {
-                            if ui.selectable_label(state.turntable_size == sz, format!("{sz}")).clicked() {
-                                state.turntable_size = sz;
-                            }
-                        }
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Frames");
-                        ui.add(egui::DragValue::new(&mut state.turntable_frames).range(8..=72));
-                        ui.label("FPS");
-                        ui.add(egui::DragValue::new(&mut state.turntable_fps).range(4.0..=30.0).speed(0.5));
-                    });
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if draw_gradient_button(
-                            ui,
-                            "Export GIF...",
-                            egui::vec2((ui.available_width() * 0.48).max(100.0), 26.0),
-                            6,
-                        )
-                        .clicked()
-                        {
-                            actions.save_gif_dialog = true;
-                            close_menu = true;
-                        }
-                        if ui
-                            .add_sized([ui.available_width(), 26.0], egui::Button::new("PNG Sequence"))
-                            .clicked()
-                        {
-                            actions.export_3d_png_sequence = true;
-                            close_menu = true;
-                        }
-                    });
-                    return;
-                }
-
+            if state.studio_mode == StudioMode::TexturePaint3D {
                 if ui
-                    .add_sized([ui.available_width(), 26.0], egui::Button::new("PNG (Flattened)..."))
-                    .on_hover_text("Export flattened canvas as a .png image")
+                    .add_sized(
+                        [ui.available_width(), 26.0],
+                        egui::Button::new("PNG (3D Render)..."),
+                    )
+                    .on_hover_text("Export shaded 3D textured model view as .png")
+                    .clicked()
+                {
+                    actions.save_3d_render_png_dialog = true;
+                    close_menu = true;
+                }
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 26.0],
+                        egui::Button::new("PNG (UV Texture)..."),
+                    )
+                    .on_hover_text("Export flattened UV texture map as .png")
                     .clicked()
                 {
                     actions.save_png_dialog = true;
                     close_menu = true;
                 }
-                if ui
-                    .add_sized([ui.available_width(), 26.0], egui::Button::new("PSD (Layered)..."))
-                    .on_hover_text("Export layered Adobe Photoshop .psd file")
-                    .clicked()
-                {
-                    actions.save_psd_dialog = true;
-                    close_menu = true;
-                }
-
-                let anim_label = if state.view.export_menu_anim_open {
-                    "Animation v"
-                } else {
-                    "Animation >"
-                };
-                if ui
-                    .add_sized(
-                        [ui.available_width(), 26.0],
-                        egui::Button::selectable(state.view.export_menu_anim_open, anim_label),
+                ui.separator();
+                ui.label(
+                    egui::RichText::new("3D Turntable Export")
+                        .small()
+                        .color(TEXT_MUTED),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("Folder:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.anim_export_dir)
+                            .desired_width((ui.available_width() - 36.0).max(80.0)),
+                    );
+                    if ui.small_button("...").clicked() {
+                        actions.pick_anim_dir_dialog = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Name:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.anim_export_stem)
+                            .desired_width((ui.available_width() - 10.0).max(80.0)),
+                    );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.small("Size:");
+                    for sz in [256u32, 512, 768, 1024] {
+                        if ui
+                            .selectable_label(state.turntable_size == sz, format!("{sz}"))
+                            .clicked()
+                        {
+                            state.turntable_size = sz;
+                        }
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Frames");
+                    ui.add(egui::DragValue::new(&mut state.turntable_frames).range(8..=72));
+                    ui.label("FPS");
+                    ui.add(
+                        egui::DragValue::new(&mut state.turntable_fps)
+                            .range(4.0..=30.0)
+                            .speed(0.5),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if draw_gradient_button(
+                        ui,
+                        "Export GIF...",
+                        egui::vec2((ui.available_width() * 0.48).max(100.0), 26.0),
+                        6,
                     )
                     .clicked()
-                {
-                    state.view.export_menu_anim_open = !state.view.export_menu_anim_open;
-                }
-
-                if state.view.export_menu_anim_open {
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.label("Folder:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut state.anim_export_dir)
-                                .desired_width((ui.available_width() - 36.0).max(80.0)),
-                        );
-                        if ui.small_button("...").clicked() {
-                            actions.pick_anim_dir_dialog = true;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Name:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut state.anim_export_stem)
-                                .desired_width((ui.available_width() - 10.0).max(80.0)),
-                        );
-                    });
-
-                    ui.horizontal_wrapped(|ui| {
-                        let is_grid = matches!(state.anim_sheet_cfg.layout, SpriteSheetLayout::Grid { .. });
-                        if ui.selectable_label(is_grid, "Grid").clicked() && !is_grid {
-                            state.anim_sheet_cfg.layout = SpriteSheetLayout::Grid {
-                                columns: None,
-                                rows: None,
-                            };
-                        }
-                        for (layout, label) in [
-                            (SpriteSheetLayout::HorizontalStrip, "H-Strip"),
-                            (SpriteSheetLayout::VerticalStrip, "V-Strip"),
-                            (SpriteSheetLayout::PackedShelf, "Packed"),
-                        ] {
-                            if ui
-                                .selectable_label(state.anim_sheet_cfg.layout == layout, label)
-                                .clicked()
-                            {
-                                state.anim_sheet_cfg.layout = layout;
-                            }
-                        }
-                    });
-
-                    if let SpriteSheetLayout::Grid { columns, rows } = &mut state.anim_sheet_cfg.layout {
-                        let mut grid_w = columns.unwrap_or(0);
-                        let mut grid_h = rows.unwrap_or(0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("Grid W")
-                                .on_hover_text("Sprites per row (0 = Auto)");
-                            if ui
-                                .add(egui::DragValue::new(&mut grid_w).range(0..=64).speed(0.2))
-                                .on_hover_text("Horizontal sprite count (0 = Auto)")
-                                .changed()
-                            {
-                                *columns = (grid_w > 0).then_some(grid_w);
-                            }
-                            ui.label("Grid H")
-                                .on_hover_text("Minimum sprite rows (0 = Auto)");
-                            if ui
-                                .add(egui::DragValue::new(&mut grid_h).range(0..=64).speed(0.2))
-                                .on_hover_text("Vertical sprite count (0 = Auto)")
-                                .changed()
-                            {
-                                *rows = (grid_h > 0).then_some(grid_h);
-                            }
-                        });
+                    {
+                        actions.save_gif_dialog = true;
+                        close_menu = true;
                     }
-
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Pad");
-                        ui.add(egui::DragValue::new(&mut state.anim_sheet_cfg.padding_px).range(0..=32));
-                        ui.checkbox(&mut state.anim_sheet_cfg.power_of_two, "POT");
-                        ui.checkbox(&mut state.anim_sheet_cfg.trim_transparent, "Trim");
-                    });
-
-                    ui.label(egui::RichText::new("Sprite Sheet Layers").small().color(TEXT_MUTED));
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .selectable_label(!state.anim_sheet_per_layer, "Compressed (Single Sheet)")
-                            .on_hover_text("Flatten all visible layers per frame into one sprite sheet")
-                            .clicked()
-                        {
-                            state.anim_sheet_per_layer = false;
-                        }
-                        if ui
-                            .selectable_label(state.anim_sheet_per_layer, "Per Layer (Same Size)")
-                            .on_hover_text("Export every layer as its own sprite sheet with matching dimensions")
-                            .clicked()
-                        {
-                            state.anim_sheet_per_layer = true;
-                        }
-                    });
-
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if draw_gradient_button(
-                            ui,
-                            "Export Sprite Sheet",
-                            egui::vec2((ui.available_width() * 0.56).max(115.0), 26.0),
-                            6,
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), 26.0],
+                            egui::Button::new("PNG Sequence"),
                         )
                         .clicked()
-                        {
-                            actions.export_sprite_sheet = true;
-                            close_menu = true;
-                        }
+                    {
+                        actions.export_3d_png_sequence = true;
+                        close_menu = true;
+                    }
+                });
+                return;
+            }
+
+            if ui
+                .add_sized(
+                    [ui.available_width(), 26.0],
+                    egui::Button::new("PNG (Flattened)..."),
+                )
+                .on_hover_text("Export flattened canvas as a .png image")
+                .clicked()
+            {
+                actions.save_png_dialog = true;
+                close_menu = true;
+            }
+            if ui
+                .add_sized(
+                    [ui.available_width(), 26.0],
+                    egui::Button::new("PSD (Layered)..."),
+                )
+                .on_hover_text("Export layered Adobe Photoshop .psd file")
+                .clicked()
+            {
+                actions.save_psd_dialog = true;
+                close_menu = true;
+            }
+
+            let anim_label = if state.view.export_menu_anim_open {
+                "Animation v"
+            } else {
+                "Animation >"
+            };
+            if ui
+                .add_sized(
+                    [ui.available_width(), 26.0],
+                    egui::Button::selectable(state.view.export_menu_anim_open, anim_label),
+                )
+                .clicked()
+            {
+                state.view.export_menu_anim_open = !state.view.export_menu_anim_open;
+            }
+
+            if state.view.export_menu_anim_open {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("Folder:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.anim_export_dir)
+                            .desired_width((ui.available_width() - 36.0).max(80.0)),
+                    );
+                    if ui.small_button("...").clicked() {
+                        actions.pick_anim_dir_dialog = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Name:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.anim_export_stem)
+                            .desired_width((ui.available_width() - 10.0).max(80.0)),
+                    );
+                });
+
+                ui.horizontal_wrapped(|ui| {
+                    let is_grid =
+                        matches!(state.anim_sheet_cfg.layout, SpriteSheetLayout::Grid { .. });
+                    if ui.selectable_label(is_grid, "Grid").clicked() && !is_grid {
+                        state.anim_sheet_cfg.layout = SpriteSheetLayout::Grid {
+                            columns: None,
+                            rows: None,
+                        };
+                    }
+                    for (layout, label) in [
+                        (SpriteSheetLayout::HorizontalStrip, "H-Strip"),
+                        (SpriteSheetLayout::VerticalStrip, "V-Strip"),
+                        (SpriteSheetLayout::PackedShelf, "Packed"),
+                    ] {
                         if ui
-                            .add_sized([ui.available_width(), 26.0], egui::Button::new("PNG Sequence"))
+                            .selectable_label(state.anim_sheet_cfg.layout == layout, label)
                             .clicked()
                         {
-                            actions.export_png_sequence = true;
-                            close_menu = true;
+                            state.anim_sheet_cfg.layout = layout;
+                        }
+                    }
+                });
+
+                if let SpriteSheetLayout::Grid { columns, rows } = &mut state.anim_sheet_cfg.layout
+                {
+                    let mut grid_w = columns.unwrap_or(0);
+                    let mut grid_h = rows.unwrap_or(0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Grid W")
+                            .on_hover_text("Sprites per row (0 = Auto)");
+                        if ui
+                            .add(egui::DragValue::new(&mut grid_w).range(0..=64).speed(0.2))
+                            .on_hover_text("Horizontal sprite count (0 = Auto)")
+                            .changed()
+                        {
+                            *columns = (grid_w > 0).then_some(grid_w);
+                        }
+                        ui.label("Grid H")
+                            .on_hover_text("Minimum sprite rows (0 = Auto)");
+                        if ui
+                            .add(egui::DragValue::new(&mut grid_h).range(0..=64).speed(0.2))
+                            .on_hover_text("Vertical sprite count (0 = Auto)")
+                            .changed()
+                        {
+                            *rows = (grid_h > 0).then_some(grid_h);
                         }
                     });
                 }
-            });
-        });
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Pad");
+                    ui.add(
+                        egui::DragValue::new(&mut state.anim_sheet_cfg.padding_px).range(0..=32),
+                    );
+                    ui.checkbox(&mut state.anim_sheet_cfg.power_of_two, "POT");
+                    ui.checkbox(&mut state.anim_sheet_cfg.trim_transparent, "Trim");
+                });
+
+                ui.label(
+                    egui::RichText::new("Sprite Sheet Layers")
+                        .small()
+                        .color(TEXT_MUTED),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .selectable_label(!state.anim_sheet_per_layer, "Compressed (Single Sheet)")
+                        .on_hover_text("Flatten all visible layers per frame into one sprite sheet")
+                        .clicked()
+                    {
+                        state.anim_sheet_per_layer = false;
+                    }
+                    if ui
+                        .selectable_label(state.anim_sheet_per_layer, "Per Layer (Same Size)")
+                        .on_hover_text(
+                            "Export every layer as its own sprite sheet with matching dimensions",
+                        )
+                        .clicked()
+                    {
+                        state.anim_sheet_per_layer = true;
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if draw_gradient_button(
+                        ui,
+                        "Export Sprite Sheet",
+                        egui::vec2((ui.available_width() * 0.56).max(115.0), 26.0),
+                        6,
+                    )
+                    .clicked()
+                    {
+                        actions.export_sprite_sheet = true;
+                        close_menu = true;
+                    }
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), 26.0],
+                            egui::Button::new("PNG Sequence"),
+                        )
+                        .clicked()
+                    {
+                        actions.export_png_sequence = true;
+                        close_menu = true;
+                    }
+                });
+            }
+        },
+    );
 
     let clicked_outside = ctx.input(|i| {
         i.pointer.any_pressed()
@@ -3908,9 +4068,9 @@ fn build_grid_thumbnail(grid: &TileGrid, doc_size: [u32; 2], thumb_sz: usize) ->
                 .and_then(|t| t.get_pixel(lx, ly).ok())
                 .unwrap_or([0.0, 0.0, 0.0, 0.0]);
             let a = src[3].clamp(0.0, 1.0);
-            let sr = linear_to_srgb_f32(src[0]) * 255.0;
-            let sg = linear_to_srgb_f32(src[1]) * 255.0;
-            let sb = linear_to_srgb_f32(src[2]) * 255.0;
+            let sr = paint_pigment::linear_to_srgb(src[0]) * 255.0;
+            let sg = paint_pigment::linear_to_srgb(src[1]) * 255.0;
+            let sb = paint_pigment::linear_to_srgb(src[2]) * 255.0;
             let idx = (ty * thumb_sz + tx) * 4;
             rgba[idx] = (sr * a + chk[0] * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
             rgba[idx + 1] = (sg * a + chk[1] * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
@@ -3922,6 +4082,172 @@ fn build_grid_thumbnail(grid: &TileGrid, doc_size: [u32; 2], thumb_sz: usize) ->
 }
 
 // ── Floating Draggable Quick `Tools` Mini-HUD (open by default, toggleable) ──────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolParamField {
+    BrushRadius,
+    BrushOpacity,
+    ToolRadius,
+    ToolStrength,
+    ToolHardness,
+    SmudgeColorMix,
+    FillTolerance,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ToolParamSpec {
+    pub field: ToolParamField,
+    pub hud_label: &'static str,
+    pub mobile_prefix: &'static str,
+    pub min: f32,
+    pub max: f32,
+    pub mobile_speed: f32,
+}
+
+const BRUSH_TOOL_PARAMS: &[ToolParamSpec] = &[
+    ToolParamSpec {
+        field: ToolParamField::BrushRadius,
+        hud_label: "Brush Size",
+        mobile_prefix: "Sz:",
+        min: 1.0,
+        max: 128.0,
+        mobile_speed: 0.5,
+    },
+    ToolParamSpec {
+        field: ToolParamField::BrushOpacity,
+        hud_label: "Opacity",
+        mobile_prefix: "Op:",
+        min: 0.02,
+        max: 1.0,
+        mobile_speed: 0.02,
+    },
+];
+
+const ERASER_BLUR_PARAMS: &[ToolParamSpec] = &[
+    ToolParamSpec {
+        field: ToolParamField::ToolRadius,
+        hud_label: "Size",
+        mobile_prefix: "Sz:",
+        min: 2.0,
+        max: 120.0,
+        mobile_speed: 0.5,
+    },
+    ToolParamSpec {
+        field: ToolParamField::ToolStrength,
+        hud_label: "Strength",
+        mobile_prefix: "St:",
+        min: 0.05,
+        max: 1.0,
+        mobile_speed: 0.02,
+    },
+    ToolParamSpec {
+        field: ToolParamField::ToolHardness,
+        hud_label: "Hardness",
+        mobile_prefix: "Hd:",
+        min: 0.0,
+        max: 1.0,
+        mobile_speed: 0.02,
+    },
+];
+
+const SMUDGE_TOOL_PARAMS: &[ToolParamSpec] = &[
+    ToolParamSpec {
+        field: ToolParamField::ToolRadius,
+        hud_label: "Size",
+        mobile_prefix: "Sz:",
+        min: 2.0,
+        max: 120.0,
+        mobile_speed: 0.5,
+    },
+    ToolParamSpec {
+        field: ToolParamField::ToolStrength,
+        hud_label: "Pull",
+        mobile_prefix: "St:",
+        min: 0.05,
+        max: 1.0,
+        mobile_speed: 0.02,
+    },
+    ToolParamSpec {
+        field: ToolParamField::SmudgeColorMix,
+        hud_label: "Mix",
+        mobile_prefix: "Mx:",
+        min: 0.0,
+        max: 1.0,
+        mobile_speed: 0.02,
+    },
+];
+
+const LIQUIFY_TOOL_PARAMS: &[ToolParamSpec] = &[
+    ToolParamSpec {
+        field: ToolParamField::ToolRadius,
+        hud_label: "Size",
+        mobile_prefix: "Sz:",
+        min: 4.0,
+        max: 160.0,
+        mobile_speed: 0.5,
+    },
+    ToolParamSpec {
+        field: ToolParamField::ToolStrength,
+        hud_label: "Force",
+        mobile_prefix: "St:",
+        min: 0.05,
+        max: 1.0,
+        mobile_speed: 0.02,
+    },
+];
+
+const BUCKET_TOOL_PARAMS: &[ToolParamSpec] = &[ToolParamSpec {
+    field: ToolParamField::FillTolerance,
+    hud_label: "Tolerance",
+    mobile_prefix: "Tol:",
+    min: 0.0,
+    max: 0.5,
+    mobile_speed: 0.01,
+}];
+
+/// Single-source table mapping every [`ToolKind`] to its shared HUD/mobile slider specs.
+#[must_use]
+pub fn tool_param_specs(tool: ToolKind) -> &'static [ToolParamSpec] {
+    match tool {
+        ToolKind::Brush | ToolKind::LassoFill | ToolKind::Eyedropper => BRUSH_TOOL_PARAMS,
+        ToolKind::Eraser | ToolKind::Blur => ERASER_BLUR_PARAMS,
+        ToolKind::Smudge => SMUDGE_TOOL_PARAMS,
+        ToolKind::Liquify => LIQUIFY_TOOL_PARAMS,
+        ToolKind::BucketFill => BUCKET_TOOL_PARAMS,
+        ToolKind::Select | ToolKind::Transform | ToolKind::Text => &[],
+    }
+}
+
+fn tool_param_mut(state: &mut StudioState, field: ToolParamField) -> &mut f32 {
+    match field {
+        ToolParamField::BrushRadius => &mut state.brush.radius_px,
+        ToolParamField::BrushOpacity => &mut state.brush.opacity,
+        ToolParamField::ToolRadius => &mut state.tool_params.radius_px,
+        ToolParamField::ToolStrength => &mut state.tool_params.strength,
+        ToolParamField::ToolHardness => &mut state.tool_params.hardness,
+        ToolParamField::SmudgeColorMix => &mut state.tool_params.smudge_color_mix,
+        ToolParamField::FillTolerance => &mut state.tool_params.fill_tolerance,
+    }
+}
+
+fn draw_tool_param_control(
+    ui: &mut egui::Ui,
+    state: &mut StudioState,
+    spec: &ToolParamSpec,
+    compact_drag: bool,
+) {
+    let val = tool_param_mut(state, spec.field);
+    if compact_drag {
+        ui.add(
+            egui::DragValue::new(val)
+                .range(spec.min..=spec.max)
+                .speed(spec.mobile_speed)
+                .prefix(spec.mobile_prefix),
+        );
+    } else {
+        ui.add(egui::Slider::new(val, spec.min..=spec.max).text(spec.hud_label));
+    }
+}
 
 fn short_tool_name(tool: ToolKind) -> &'static str {
     match tool {
@@ -4001,22 +4327,17 @@ fn draw_tools_hud_contents(
         });
     }
 
+    for spec in tool_param_specs(state.readback().active_tool()) {
+        draw_tool_param_control(ui, state, spec, false);
+    }
     match state.readback().active_tool() {
-        ToolKind::Brush | ToolKind::LassoFill | ToolKind::Eyedropper => {
-            ui.add(egui::Slider::new(&mut state.brush.radius_px, 1.0..=128.0).text("Brush Size"));
-            ui.add(egui::Slider::new(&mut state.brush.opacity, 0.02..=1.0).text("Opacity"));
-        }
-        ToolKind::Eraser | ToolKind::Blur => {
-            ui.add(egui::Slider::new(&mut state.tool_params.radius_px, 2.0..=120.0).text("Size"));
-            ui.add(egui::Slider::new(&mut state.tool_params.strength, 0.05..=1.0).text("Strength"));
-            ui.add(egui::Slider::new(&mut state.tool_params.hardness, 0.0..=1.0).text("Hardness"));
-        }
+        ToolKind::Brush
+        | ToolKind::LassoFill
+        | ToolKind::Eyedropper
+        | ToolKind::Eraser
+        | ToolKind::Blur
+        | ToolKind::BucketFill => {}
         ToolKind::Smudge => {
-            ui.add(egui::Slider::new(&mut state.tool_params.radius_px, 2.0..=120.0).text("Size"));
-            ui.add(egui::Slider::new(&mut state.tool_params.strength, 0.05..=1.0).text("Pull"));
-            ui.add(
-                egui::Slider::new(&mut state.tool_params.smudge_color_mix, 0.0..=1.0).text("Mix"),
-            );
             ui.separator();
             ui.horizontal(|ui| {
                 ui.selectable_value(
@@ -4037,8 +4358,6 @@ fn draw_tools_hud_contents(
             });
         }
         ToolKind::Liquify => {
-            ui.add(egui::Slider::new(&mut state.tool_params.radius_px, 4.0..=160.0).text("Size"));
-            ui.add(egui::Slider::new(&mut state.tool_params.strength, 0.05..=1.0).text("Force"));
             ui.separator();
             ui.horizontal_wrapped(|ui| {
                 for (mode, name) in [
@@ -4051,12 +4370,6 @@ fn draw_tools_hud_contents(
                     ui.selectable_value(&mut state.tool_params.liquify_mode, mode, name);
                 }
             });
-        }
-        ToolKind::BucketFill => {
-            ui.add(
-                egui::Slider::new(&mut state.tool_params.fill_tolerance, 0.0..=0.5)
-                    .text("Tolerance"),
-            );
         }
         ToolKind::Text => {
             let rb = state.readback();
@@ -4305,9 +4618,9 @@ fn draw_status_toast(
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             egui::Frame::new()
-                .fill(egui::Color32::from_rgba_premultiplied(20, 24, 38, 240))
+                .fill(TOAST_FILL)
                 .stroke(egui::Stroke::new(1.2, stroke_col))
-                .corner_radius(egui::CornerRadius::same(10))
+                .corner_radius(egui::CornerRadius::same(RADIUS_TOAST))
                 .inner_margin(egui::Margin::symmetric(10, 5))
                 .show(ui, |ui| {
                     ui.set_max_width(max_w);
@@ -4332,16 +4645,21 @@ fn draw_tools_hud(
     let default_y = (screen.height() - 185.0).max(160.0);
     let default_x = 70.0;
     let mut open = state.view.show_tools_hud;
-    egui::Window::new(brand_rich("Tools", 15.0))
-        .open(&mut open)
-        .default_pos([default_x, default_y])
-        .default_width(248.0)
-        .resizable(false)
-        .collapsible(false)
-        .frame(glass_card_frame())
-        .show(ctx, |ui| {
+    studio_window(
+        ctx,
+        StudioWindowSpec {
+            title: "Tools",
+            width: 248.0,
+            max_width: 260.0,
+            default_pos: Some([default_x, default_y]),
+            resizable: false,
+            scroll_salt_and_height: None,
+        },
+        Some(&mut open),
+        |ui| {
             draw_tools_hud_contents(ui, state, selection, overlay, false, actions);
-        });
+        },
+    );
     state.view.show_tools_hud = open;
 }
 
@@ -4363,17 +4681,21 @@ fn draw_brush_editor_window(ctx: &egui::Context, state: &mut StudioState, action
 
     let mut open = state.view.show_brush_editor;
     const PANEL_INNER_W: f32 = 250.0;
-    egui::Window::new(brand_rich("Brush Editor", 15.0))
-        .open(&mut open)
-        .default_pos([default_x, default_y])
-        .default_width(268.0)
-        .max_width(276.0)
-        .resizable(false)
-        .collapsible(false)
-        .frame(glass_card_frame())
-        .show(ctx, |ui| {
+    studio_window(
+        ctx,
+        StudioWindowSpec {
+            title: "Brush Editor",
+            width: 268.0,
+            max_width: 276.0,
+            default_pos: Some([default_x, default_y]),
+            resizable: false,
+            scroll_salt_and_height: None,
+        },
+        Some(&mut open),
+        |ui| {
             draw_brush_editor_contents(ctx, ui, state, PANEL_INNER_W, actions);
-        });
+        },
+    );
     state.view.show_brush_editor = open;
 }
 
@@ -5267,133 +5589,124 @@ fn draw_adjustments_window(
     let panel_w = (screen.width() - 16.0).clamp(220.0, 276.0);
     let max_h = (screen.height() * 0.56).clamp(180.0, 380.0);
     let mut open = state.view.show_adjustments_window;
-    let mut win = egui::Window::new(brand_rich("Adjustments & Filters", 15.0))
-        .open(&mut open)
-        .default_width(panel_w)
-        .max_width(panel_w)
-        .resizable(!portrait_mobile)
-        .movable(true)
-        .frame(glass_card_frame());
-    win = if portrait_mobile {
-        win.default_pos([((screen.width() - panel_w) * 0.5).max(8.0), 40.0])
+    let default_pos = if portrait_mobile {
+        [((screen.width() - panel_w) * 0.5).max(8.0), 40.0]
     } else {
-        win.default_pos([(screen.width() - panel_w - 20.0).clamp(12.0, 340.0), 64.0])
+        [(screen.width() - panel_w - 20.0).clamp(12.0, 340.0), 64.0]
     };
-    win.show(ctx, |ui| {
-        egui::ScrollArea::vertical()
-            .id_salt("sloppaint_adjustments_scroll")
-            .max_height(max_h)
-            .scroll_source(egui::scroll_area::ScrollSource::ALL)
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-            .show(ui, |ui| {
-                if let Some(layer) = doc.find_layer_mut(doc.active_layer)
-                    && let LayerKind::Adjustment(corr) = &mut layer.kind
-                {
-                    ui.label(egui::RichText::new("Live Adjustment Layer").strong());
-                    match corr {
-                        ValueCorrection::BrightnessContrast {
-                            brightness,
-                            contrast,
-                        } => {
-                            if ui
-                                .add(egui::Slider::new(brightness, -0.5..=0.5).text("Brightness"))
+    studio_window(
+        ctx,
+        StudioWindowSpec {
+            title: "Adjustments & Filters",
+            width: panel_w,
+            max_width: panel_w,
+            default_pos: Some(default_pos),
+            resizable: !portrait_mobile,
+            scroll_salt_and_height: Some(("sloppaint_adjustments_scroll", max_h)),
+        },
+        Some(&mut open),
+        |ui| {
+            if let Some(layer) = doc.find_layer_mut(doc.active_layer)
+                && let LayerKind::Adjustment(corr) = &mut layer.kind
+            {
+                ui.label(egui::RichText::new("Live Adjustment Layer").strong());
+                match corr {
+                    ValueCorrection::BrightnessContrast {
+                        brightness,
+                        contrast,
+                    } => {
+                        if ui
+                            .add(egui::Slider::new(brightness, -0.5..=0.5).text("Brightness"))
+                            .changed()
+                            || ui
+                                .add(egui::Slider::new(contrast, -0.8..=0.8).text("Contrast"))
                                 .changed()
-                                || ui
-                                    .add(egui::Slider::new(contrast, -0.8..=0.8).text("Contrast"))
-                                    .changed()
-                            {
-                                actions.recomposite_all = true;
-                            }
+                        {
+                            actions.recomposite_all = true;
                         }
-                        ValueCorrection::Levels {
-                            in_black,
-                            gamma,
-                            in_white,
-                            ..
-                        } => {
-                            if ui
-                                .add(egui::Slider::new(in_black, 0.0..=0.8).text("Black"))
-                                .changed()
-                                || ui
-                                    .add(egui::Slider::new(gamma, 0.2..=3.0).text("Gamma"))
-                                    .changed()
-                                || ui
-                                    .add(egui::Slider::new(in_white, 0.2..=1.0).text("White"))
-                                    .changed()
-                            {
-                                actions.recomposite_all = true;
-                            }
-                        }
-                        _ => {}
                     }
-                    ui.separator();
+                    ValueCorrection::Levels {
+                        in_black,
+                        gamma,
+                        in_white,
+                        ..
+                    } => {
+                        if ui
+                            .add(egui::Slider::new(in_black, 0.0..=0.8).text("Black"))
+                            .changed()
+                            || ui
+                                .add(egui::Slider::new(gamma, 0.2..=3.0).text("Gamma"))
+                                .changed()
+                            || ui
+                                .add(egui::Slider::new(in_white, 0.2..=1.0).text("White"))
+                                .changed()
+                        {
+                            actions.recomposite_all = true;
+                        }
+                    }
+                    _ => {}
                 }
+                ui.separator();
+            }
 
-                ui.label(egui::RichText::new("Apply to Active Layer").strong());
-                ui.add(
-                    egui::Slider::new(&mut state.adj_draft.brightness, -0.5..=0.5)
-                        .text("Brightness"),
-                );
-                ui.add(
-                    egui::Slider::new(&mut state.adj_draft.contrast, -0.8..=0.8).text("Contrast"),
-                );
-                if ui.button("Apply B/C").clicked() {
-                    actions.apply_correction = Some(ValueCorrection::BrightnessContrast {
-                        brightness: state.adj_draft.brightness,
-                        contrast: state.adj_draft.contrast,
+            ui.label(egui::RichText::new("Apply to Active Layer").strong());
+            ui.add(
+                egui::Slider::new(&mut state.adj_draft.brightness, -0.5..=0.5).text("Brightness"),
+            );
+            ui.add(egui::Slider::new(&mut state.adj_draft.contrast, -0.8..=0.8).text("Contrast"));
+            if ui.button("Apply B/C").clicked() {
+                actions.apply_correction = Some(ValueCorrection::BrightnessContrast {
+                    brightness: state.adj_draft.brightness,
+                    contrast: state.adj_draft.contrast,
+                });
+            }
+
+            ui.separator();
+            ui.add(
+                egui::Slider::new(&mut state.adj_draft.levels_black, 0.0..=0.8).text("In Black"),
+            );
+            ui.add(egui::Slider::new(&mut state.adj_draft.levels_gamma, 0.2..=3.0).text("Gamma"));
+            ui.add(
+                egui::Slider::new(&mut state.adj_draft.levels_white, 0.2..=1.0).text("In White"),
+            );
+            if ui.button("Apply Levels").clicked() {
+                actions.apply_correction = Some(ValueCorrection::Levels {
+                    in_black: state.adj_draft.levels_black,
+                    gamma: state.adj_draft.levels_gamma,
+                    in_white: state.adj_draft.levels_white,
+                    out_black: 0.0,
+                    out_white: 1.0,
+                });
+            }
+
+            ui.separator();
+            ui.add(egui::Slider::new(&mut state.adj_draft.hue_deg, -180.0..=180.0).text("Hue"));
+            ui.add(egui::Slider::new(&mut state.adj_draft.saturation, -1.0..=1.0).text("Sat"));
+            ui.add(egui::Slider::new(&mut state.adj_draft.lightness, -1.0..=1.0).text("Light"));
+            ui.horizontal(|ui| {
+                if ui.button("Apply HSL").clicked() {
+                    actions.apply_correction = Some(ValueCorrection::HueSaturation {
+                        hue_deg: state.adj_draft.hue_deg,
+                        saturation: state.adj_draft.saturation,
+                        lightness: state.adj_draft.lightness,
                     });
                 }
-
-                ui.separator();
-                ui.add(
-                    egui::Slider::new(&mut state.adj_draft.levels_black, 0.0..=0.8)
-                        .text("In Black"),
-                );
-                ui.add(
-                    egui::Slider::new(&mut state.adj_draft.levels_gamma, 0.2..=3.0).text("Gamma"),
-                );
-                ui.add(
-                    egui::Slider::new(&mut state.adj_draft.levels_white, 0.2..=1.0)
-                        .text("In White"),
-                );
-                if ui.button("Apply Levels").clicked() {
-                    actions.apply_correction = Some(ValueCorrection::Levels {
-                        in_black: state.adj_draft.levels_black,
-                        gamma: state.adj_draft.levels_gamma,
-                        in_white: state.adj_draft.levels_white,
-                        out_black: 0.0,
-                        out_white: 1.0,
-                    });
+                if ui.button("Desaturate").clicked() {
+                    actions.apply_correction = Some(ValueCorrection::GrayscaleValueMap);
                 }
-
-                ui.separator();
-                ui.add(egui::Slider::new(&mut state.adj_draft.hue_deg, -180.0..=180.0).text("Hue"));
-                ui.add(egui::Slider::new(&mut state.adj_draft.saturation, -1.0..=1.0).text("Sat"));
-                ui.add(egui::Slider::new(&mut state.adj_draft.lightness, -1.0..=1.0).text("Light"));
-                ui.horizontal(|ui| {
-                    if ui.button("Apply HSL").clicked() {
-                        actions.apply_correction = Some(ValueCorrection::HueSaturation {
-                            hue_deg: state.adj_draft.hue_deg,
-                            saturation: state.adj_draft.saturation,
-                            lightness: state.adj_draft.lightness,
-                        });
-                    }
-                    if ui.button("Desaturate").clicked() {
-                        actions.apply_correction = Some(ValueCorrection::GrayscaleValueMap);
-                    }
-                });
-
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("Dry Paint").clicked() {
-                        actions.dry_paint = true;
-                    }
-                    if ui.button("Clear Layer").clicked() {
-                        actions.clear_canvas = true;
-                    }
-                });
             });
-    });
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Dry Paint").clicked() {
+                    actions.dry_paint = true;
+                }
+                if ui.button("Clear Layer").clicked() {
+                    actions.clear_canvas = true;
+                }
+            });
+        },
+    );
     state.view.show_adjustments_window = open;
 }
 
@@ -5411,136 +5724,137 @@ fn draw_canvas_background_window(
     let panel_w = (screen.width() - 16.0).clamp(232.0, 300.0);
     let max_h = (screen.height() * 0.52).clamp(170.0, 360.0);
     let mut open = state.view.show_canvas_bg_window;
-    let mut win = egui::Window::new(brand_rich("Canvas Background", 15.0))
-        .open(&mut open)
-        .default_width(panel_w)
-        .max_width(panel_w)
-        .resizable(!portrait_mobile)
-        .movable(true)
-        .frame(glass_card_frame());
-    win = if portrait_mobile {
-        win.default_pos([((screen.width() - panel_w) * 0.5).max(8.0), 40.0])
+    let default_pos = if portrait_mobile {
+        [((screen.width() - panel_w) * 0.5).max(8.0), 40.0]
     } else {
-        win.default_pos([(screen.width() - panel_w - 20.0).clamp(12.0, 340.0), 64.0])
+        [(screen.width() - panel_w - 20.0).clamp(12.0, 340.0), 64.0]
     };
-    win.show(ctx, |ui| {
-        egui::ScrollArea::vertical()
-            .id_salt("sloppaint_canvas_bg_scroll")
-            .max_height(max_h)
-            .scroll_source(egui::scroll_area::ScrollSource::ALL)
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-            .show(ui, |ui| {
-                ui.label(
-                    egui::RichText::new("Workspace surface rendered beneath Layer 0")
-                        .small()
-                        .color(TEXT_MUTED),
-                );
-                ui.add_space(6.0);
+    studio_window(
+        ctx,
+        StudioWindowSpec {
+            title: "Canvas Background",
+            width: panel_w,
+            max_width: panel_w,
+            default_pos: Some(default_pos),
+            resizable: !portrait_mobile,
+            scroll_salt_and_height: Some(("sloppaint_canvas_bg_scroll", max_h)),
+        },
+        Some(&mut open),
+        |ui| {
+            ui.label(
+                egui::RichText::new("Workspace surface rendered beneath Layer 0")
+                    .small()
+                    .color(TEXT_MUTED),
+            );
+            ui.add_space(6.0);
 
-                let mode = doc.background.mode();
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .selectable_label(mode == 0, "Checkerboard")
-                        .on_hover_text("Neutral parity checkerboard paper")
-                        .clicked()
-                        && mode != 0
-                    {
-                        actions.set_canvas_bg_mode = Some(0);
-                    }
-                    if ui
-                        .selectable_label(mode == 1, "Solid")
-                        .on_hover_text("Flat solid color fill")
-                        .clicked()
-                        && mode != 1
-                    {
-                        actions.set_canvas_bg_mode = Some(1);
-                    }
-                    if ui
-                        .selectable_label(mode == 2, "Tiled")
-                        .on_hover_text("Seamless texture tiled across the canvas")
-                        .clicked()
-                        && mode != 2
-                    {
-                        actions.set_canvas_bg_mode = Some(2);
-                    }
-                });
-
-                // Solid and tiled modes share a linear-RGBA tint.
-                if mode == 1 || mode == 2 {
-                    ui.add_space(6.0);
-                    let tint = doc.background.tint();
-                    let [r, g, b, a] = LinearRgba {
-                        r: tint[0],
-                        g: tint[1],
-                        b: tint[2],
-                        a: tint[3],
-                    }
-                    .to_srgb_u8();
-                    let mut srgba = [r, g, b, a];
-                    ui.horizontal(|ui| {
-                        ui.label("Tint");
-                        if ui
-                            .color_edit_button_srgba_unmultiplied(&mut srgba)
-                            .changed()
-                        {
-                            let lin =
-                                LinearRgba::from_srgb_u8(srgba[0], srgba[1], srgba[2], srgba[3]);
-                            actions.set_canvas_bg_tint = Some([lin.r, lin.g, lin.b, lin.a]);
-                        }
-                    });
+            let mode = doc.background.mode();
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .selectable_label(mode == 0, "Checkerboard")
+                    .on_hover_text("Neutral parity checkerboard paper")
+                    .clicked()
+                    && mode != 0
+                {
+                    actions.set_canvas_bg_mode = Some(0);
                 }
-
-                if mode == 2 {
-                    ui.add_space(6.0);
-                    if ui
-                        .button("Load Texture Image…")
-                        .on_hover_text(
-                            "Import a seamless PNG/JPEG/WebP/BMP as the tiled background",
-                        )
-                        .clicked()
-                    {
-                        actions.open_canvas_bg_texture_dialog = true;
-                    }
-                    let mut tile_scale = doc.background.tile_scale();
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut tile_scale, 8.0..=2048.0)
-                                .text("Tile Scale")
-                                .custom_formatter(|v, _| format!("{v:.0}px")),
-                        )
-                        .changed()
-                    {
-                        actions.set_canvas_bg_tile_scale = Some(tile_scale);
-                    }
-                    let mut tooth = doc.background.paper_tooth();
-                    if ui
-                        .add(egui::Slider::new(&mut tooth, 0.0..=1.0).text("Paper Tooth"))
-                        .changed()
-                    {
-                        actions.set_canvas_bg_paper_tooth = Some(tooth);
-                    }
-                    if let Some((_, w, h)) = doc.background.texture() {
-                        ui.small(format!("Texture: {w}×{h} px"));
-                    }
+                if ui
+                    .selectable_label(mode == 1, "Solid")
+                    .on_hover_text("Flat solid color fill")
+                    .clicked()
+                    && mode != 1
+                {
+                    actions.set_canvas_bg_mode = Some(1);
                 }
-
-                if mode == 0 {
-                    ui.add_space(6.0);
-                    ui.small("Checkerboard ignores tint, tile scale, and paper tooth.");
+                if ui
+                    .selectable_label(mode == 2, "Tiled")
+                    .on_hover_text("Seamless texture tiled across the canvas")
+                    .clicked()
+                    && mode != 2
+                {
+                    actions.set_canvas_bg_mode = Some(2);
                 }
             });
-    });
+
+            // Solid and tiled modes share a linear-RGBA tint.
+            if mode == 1 || mode == 2 {
+                ui.add_space(6.0);
+                let tint = doc.background.tint();
+                let [r, g, b, a] = LinearRgba {
+                    r: tint[0],
+                    g: tint[1],
+                    b: tint[2],
+                    a: tint[3],
+                }
+                .to_srgb_u8();
+                let mut srgba = [r, g, b, a];
+                ui.horizontal(|ui| {
+                    ui.label("Tint");
+                    if ui
+                        .color_edit_button_srgba_unmultiplied(&mut srgba)
+                        .changed()
+                    {
+                        let lin = LinearRgba::from_srgb_u8(srgba[0], srgba[1], srgba[2], srgba[3]);
+                        actions.set_canvas_bg_tint = Some([lin.r, lin.g, lin.b, lin.a]);
+                    }
+                });
+            }
+
+            if mode == 2 {
+                ui.add_space(6.0);
+                if ui
+                    .button("Load Texture Image…")
+                    .on_hover_text("Import a seamless PNG/JPEG/WebP/BMP as the tiled background")
+                    .clicked()
+                {
+                    actions.open_canvas_bg_texture_dialog = true;
+                }
+                let mut tile_scale = doc.background.tile_scale();
+                if ui
+                    .add(
+                        egui::Slider::new(&mut tile_scale, 8.0..=2048.0)
+                            .text("Tile Scale")
+                            .custom_formatter(|v, _| format!("{v:.0}px")),
+                    )
+                    .changed()
+                {
+                    actions.set_canvas_bg_tile_scale = Some(tile_scale);
+                }
+                let mut tooth = doc.background.paper_tooth();
+                if ui
+                    .add(egui::Slider::new(&mut tooth, 0.0..=1.0).text("Paper Tooth"))
+                    .changed()
+                {
+                    actions.set_canvas_bg_paper_tooth = Some(tooth);
+                }
+                if let Some((_, w, h)) = doc.background.texture() {
+                    ui.small(format!("Texture: {w}×{h} px"));
+                }
+            }
+
+            if mode == 0 {
+                ui.add_space(6.0);
+                ui.small("Checkerboard ignores tint, tile scale, and paper tooth.");
+            }
+        },
+    );
     state.view.show_canvas_bg_window = open;
 }
 
 fn draw_shortcuts_window(ctx: &egui::Context, state: &mut StudioState) {
     let mut open = state.view.show_shortcuts_help;
-    egui::Window::new(brand_rich("sloppaint Shortcuts", 15.0))
-        .open(&mut open)
-        .default_pos([340.0, 120.0])
-        .resizable(false)
-        .frame(glass_card_frame())
-        .show(ctx, |ui| {
+    studio_window(
+        ctx,
+        StudioWindowSpec {
+            title: "sloppaint Shortcuts",
+            width: 340.0,
+            max_width: 420.0,
+            default_pos: Some([340.0, 120.0]),
+            resizable: false,
+            scroll_salt_and_height: None,
+        },
+        Some(&mut open),
+        |ui| {
             ui.monospace("Ctrl+Z / Ctrl+Y       Undo / Redo");
             ui.monospace("Ctrl+S / Ctrl+Shift+S Save / Save As (.slop)");
             ui.monospace("Ctrl+O                Open (.slop)");
@@ -5554,7 +5868,8 @@ fn draw_shortcuts_window(ctx: &egui::Context, state: &mut StudioState) {
             ui.monospace("Enter / Shift+Enter  Apply Text / New Line (text editing)");
             ui.monospace("Ctrl+T               Transform Tool");
             ui.monospace("Drag & Drop           .abr .sut .brush .psd");
-        });
+        },
+    );
     state.view.show_shortcuts_help = open;
 }
 
@@ -5914,10 +6229,7 @@ fn draw_canvas_overlay(ctx: &egui::Context, overlay: &CanvasOverlay) {
         let pts: Vec<egui::Pos2> = corners.iter().map(|&c| to_pt(c)).collect();
         painter.add(egui::Shape::closed_line(
             pts,
-            egui::Stroke::new(
-                1.2,
-                egui::Color32::from_rgba_unmultiplied(138, 108, 255, 140),
-            ),
+            egui::Stroke::new(1.2, text_box_stroke()),
         ));
     }
     if let (Some(top), Some(bottom)) = (overlay.text_caret_screen, overlay.text_caret_bottom_screen)
@@ -5936,26 +6248,14 @@ fn draw_canvas_overlay(ctx: &egui::Context, overlay: &CanvasOverlay) {
         && let Some(pos) = overlay.cursor_screen_pos
     {
         let r = (overlay.brush_screen_radius / ppp).max(2.0);
-        painter.circle_stroke(
-            to_pt(pos),
-            r,
-            egui::Stroke::new(
-                1.1,
-                egui::Color32::from_rgba_unmultiplied(235, 240, 255, 165),
-            ),
-        );
+        painter.circle_stroke(to_pt(pos), r, egui::Stroke::new(1.1, brush_ring_stroke()));
     }
 
     for &(a, b, kind) in &overlay.guide_segments_screen {
-        let color = match kind {
-            GuideKind::Horizon => egui::Color32::from_rgba_unmultiplied(255, 200, 96, 175),
-            GuideKind::VanishingRay(0) => egui::Color32::from_rgba_unmultiplied(120, 210, 255, 110),
-            GuideKind::VanishingRay(1) => egui::Color32::from_rgba_unmultiplied(186, 134, 255, 110),
-            GuideKind::VanishingRay(_) => egui::Color32::from_rgba_unmultiplied(255, 148, 210, 110),
-            GuideKind::CurvilinearArc => egui::Color32::from_rgba_unmultiplied(130, 165, 255, 120),
-            GuideKind::SymmetryAxis => egui::Color32::from_rgba_unmultiplied(90, 245, 180, 175),
-        };
-        painter.line_segment([to_pt(a), to_pt(b)], egui::Stroke::new(1.1, color));
+        painter.line_segment(
+            [to_pt(a), to_pt(b)],
+            egui::Stroke::new(1.1, guide_stroke_color(kind)),
+        );
     }
 
     for (idx, &vp) in overlay.vanishing_points_screen.iter().enumerate() {
@@ -5982,240 +6282,240 @@ fn draw_rulers_3d_window(
     let panel_w = (screen.width() - 16.0).clamp(220.0, 292.0);
     let max_h = (screen.height() * 0.54).clamp(180.0, 390.0);
     let mut open = state.view.show_rulers_3d_window;
-    let mut win = egui::Window::new(brand_rich("Rulers & 3D Reference", 15.0))
-        .open(&mut open)
-        .default_width(panel_w)
-        .max_width(panel_w)
-        .resizable(false)
-        .movable(true)
-        .frame(glass_card_frame());
-    win = if portrait_mobile {
-        win.default_pos([((screen.width() - panel_w) * 0.5).max(8.0), 40.0])
+    let default_pos = if portrait_mobile {
+        [((screen.width() - panel_w) * 0.5).max(8.0), 40.0]
     } else {
-        win.default_pos([(screen.width() - panel_w - 20.0).clamp(12.0, 340.0), 90.0])
+        [(screen.width() - panel_w - 20.0).clamp(12.0, 340.0), 90.0]
     };
-    win.show(ctx, |ui| {
-        egui::ScrollArea::vertical()
-            .id_salt("sloppaint_rulers_3d_scroll")
-            .max_height(max_h)
-            .scroll_source(egui::scroll_area::ScrollSource::ALL)
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut state.view.rulers_3d_tab, 0, "Perspective & Sym");
-                    ui.selectable_value(&mut state.view.rulers_3d_tab, 1, "3D Pose & Ref");
-                });
-                ui.separator();
+    studio_window(
+        ctx,
+        StudioWindowSpec {
+            title: "Rulers & 3D Reference",
+            width: panel_w,
+            max_width: panel_w,
+            default_pos: Some(default_pos),
+            resizable: false,
+            scroll_salt_and_height: Some(("sloppaint_rulers_3d_scroll", max_h)),
+        },
+        Some(&mut open),
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(
+                    &mut state.view.rulers_3d_tab,
+                    Rulers3dTab::Perspective,
+                    "Perspective & Sym",
+                );
+                ui.selectable_value(
+                    &mut state.view.rulers_3d_tab,
+                    Rulers3dTab::Model3d,
+                    "3D Pose & Ref",
+                );
+            });
+            ui.separator();
 
-                let [cw, ch] = state.readback().document_size();
-                let cw_f = cw as f32;
-                let ch_f = ch as f32;
+            let [cw, ch] = state.readback().document_size();
+            let cw_f = cw as f32;
+            let ch_f = ch as f32;
 
-                if state.view.rulers_3d_tab == 0 {
-                    ui.checkbox(&mut state.ruler.enabled, "Enable Perspective Ruler");
-                    ui.horizontal_wrapped(|ui| {
-                        for (mode, label) in [
-                            (PerspectiveMode::None, "Off"),
-                            (PerspectiveMode::OnePoint, "1-Pt"),
-                            (PerspectiveMode::TwoPoint, "2-Pt"),
-                            (PerspectiveMode::ThreePoint, "3-Pt"),
-                            (PerspectiveMode::Curvilinear, "Curve"),
-                        ] {
-                            if ui
-                                .selectable_label(state.ruler.mode == mode, label)
-                                .clicked()
-                            {
-                                state.ruler.mode = mode;
-                                if mode != PerspectiveMode::None {
-                                    state.ruler.enabled = true;
-                                }
-                                state.ruler.ensure_vp_count(cw_f, ch_f);
-                            }
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut state.ruler.snap_enabled, "Snap");
-                        ui.add(
-                            egui::Slider::new(&mut state.ruler.snap_strength, 0.0..=1.0)
-                                .text("Strength"),
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Horizon Y");
-                        let prev_h = state.ruler.horizon_y;
+            if state.view.rulers_3d_tab == Rulers3dTab::Perspective {
+                ui.checkbox(&mut state.ruler.enabled, "Enable Perspective Ruler");
+                ui.horizontal_wrapped(|ui| {
+                    for (mode, label) in [
+                        (PerspectiveMode::None, "Off"),
+                        (PerspectiveMode::OnePoint, "1-Pt"),
+                        (PerspectiveMode::TwoPoint, "2-Pt"),
+                        (PerspectiveMode::ThreePoint, "3-Pt"),
+                        (PerspectiveMode::Curvilinear, "Curve"),
+                    ] {
                         if ui
-                            .add(egui::DragValue::new(&mut state.ruler.horizon_y).speed(2.0))
-                            .changed()
+                            .selectable_label(state.ruler.mode == mode, label)
+                            .clicked()
                         {
-                            let dy = state.ruler.horizon_y - prev_h;
-                            for (i, vp) in state.ruler.vanishing_points.iter_mut().enumerate() {
-                                if i < 2 {
-                                    vp[1] += dy;
-                                }
+                            state.ruler.mode = mode;
+                            if mode != PerspectiveMode::None {
+                                state.ruler.enabled = true;
+                            }
+                            state.ruler.ensure_vp_count(cw_f, ch_f);
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut state.ruler.snap_enabled, "Snap");
+                    ui.add(
+                        egui::Slider::new(&mut state.ruler.snap_strength, 0.0..=1.0)
+                            .text("Strength"),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Horizon Y");
+                    let prev_h = state.ruler.horizon_y;
+                    if ui
+                        .add(egui::DragValue::new(&mut state.ruler.horizon_y).speed(2.0))
+                        .changed()
+                    {
+                        let dy = state.ruler.horizon_y - prev_h;
+                        for (i, vp) in state.ruler.vanishing_points.iter_mut().enumerate() {
+                            if i < 2 {
+                                vp[1] += dy;
                             }
                         }
-                        ui.label("Tilt");
-                        ui.add(
-                            egui::DragValue::new(&mut state.ruler.horizon_tilt_deg)
-                                .range(-45.0..=45.0)
-                                .speed(0.5)
-                                .suffix("°"),
-                        );
-                    });
-                    let vp_count = match state.ruler.mode {
-                        PerspectiveMode::None => 0,
-                        PerspectiveMode::OnePoint => 1,
-                        PerspectiveMode::TwoPoint => 2,
-                        PerspectiveMode::ThreePoint | PerspectiveMode::Curvilinear => 3,
-                    };
-                    for idx in 0..vp_count.min(state.ruler.vanishing_points.len()) {
-                        ui.horizontal(|ui| {
-                            ui.label(format!("VP{}", idx + 1));
-                            ui.add(
-                                egui::DragValue::new(&mut state.ruler.vanishing_points[idx][0])
-                                    .speed(4.0)
-                                    .prefix("X:"),
-                            );
-                            ui.add(
-                                egui::DragValue::new(&mut state.ruler.vanishing_points[idx][1])
-                                    .speed(4.0)
-                                    .prefix("Y:"),
-                            );
-                        });
                     }
-                    ui.separator();
-                    ui.label(egui::RichText::new("Symmetry Ruler").strong());
-                    ui.horizontal_wrapped(|ui| {
-                        for (sym, label) in [
-                            (SymmetryMode::None, "Off"),
-                            (SymmetryMode::MirrorHorizontal, "Mir X"),
-                            (SymmetryMode::MirrorVertical, "Mir Y"),
-                            (SymmetryMode::Quadrant, "Quad"),
-                        ] {
-                            if ui
-                                .selectable_label(state.ruler.symmetry == sym, label)
-                                .clicked()
-                            {
-                                state.ruler.symmetry = sym;
-                            }
-                        }
-                        let radial_active =
-                            matches!(state.ruler.symmetry, SymmetryMode::Radial { .. });
-                        if ui.selectable_label(radial_active, "Radial").clicked() {
-                            state.ruler.symmetry = SymmetryMode::Radial { spokes: 6 };
-                        }
-                    });
-                    if let SymmetryMode::Radial { ref mut spokes } = state.ruler.symmetry {
-                        ui.add(egui::Slider::new(spokes, 2..=16).text("Spokes"));
-                    }
-                    if ui.small_button("Center VPs & Symmetry on Canvas").clicked() {
-                        state.ruler.horizon_y = ch_f * 0.5;
-                        state.ruler.symmetry_center = [cw_f * 0.5, ch_f * 0.5];
-                        state.ruler.reset_mode_defaults(cw_f, ch_f);
-                    }
-                } else {
-                    ui.checkbox(&mut state.camera_3d.enabled, "Show 3D Reference Overlay");
+                    ui.label("Tilt");
+                    ui.add(
+                        egui::DragValue::new(&mut state.ruler.horizon_tilt_deg)
+                            .range(-45.0..=45.0)
+                            .speed(0.5)
+                            .suffix("°"),
+                    );
+                });
+                let vp_count = match state.ruler.mode {
+                    PerspectiveMode::None => 0,
+                    PerspectiveMode::OnePoint => 1,
+                    PerspectiveMode::TwoPoint => 2,
+                    PerspectiveMode::ThreePoint | PerspectiveMode::Curvilinear => 3,
+                };
+                for idx in 0..vp_count.min(state.ruler.vanishing_points.len()) {
                     ui.horizontal(|ui| {
-                        if ui.small_button("Import .obj/.fbx").clicked() {
-                            actions.open_model_3d_dialog = true;
-                        }
-                        if ui.small_button("Mannequin").clicked() {
-                            actions.reset_mannequin_3d = true;
-                        }
-                        if ui.small_button("Reset Pose").clicked() {
-                            actions.reset_pose_3d = true;
-                        }
-                        if ui.small_button("Action IK").clicked() {
-                            actions.apply_action_ik_3d = true;
-                        }
-                    });
-                    ui.label(
-                        egui::RichText::new(format!("Model: {}", mesh_3d.name)).color(TEXT_MUTED),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut state.camera_3d.opacity, 0.1..=1.0).text("Opacity"),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut state.camera_3d.yaw_deg, -180.0..=180.0)
-                            .text("Orbit Yaw"),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut state.camera_3d.pitch_deg, -180.0..=180.0)
-                            .text("Orbit Pitch"),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut state.camera_3d.roll_deg, -180.0..=180.0)
-                            .text("Orbit Roll"),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut state.camera_3d.distance, 0.005..=5000.0)
-                            .logarithmic(true)
-                            .text("Distance"),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut state.camera_3d.fov_y_deg, 3.0..=110.0)
-                            .text("FOV °"),
-                    );
-                    ui.horizontal(|ui| {
-                        ui.label("Pan");
+                        ui.label(format!("VP{}", idx + 1));
                         ui.add(
-                            egui::DragValue::new(&mut state.camera_3d.target[0])
-                                .speed(0.05)
+                            egui::DragValue::new(&mut state.ruler.vanishing_points[idx][0])
+                                .speed(4.0)
                                 .prefix("X:"),
                         );
                         ui.add(
-                            egui::DragValue::new(&mut state.camera_3d.target[1])
-                                .speed(0.05)
+                            egui::DragValue::new(&mut state.ruler.vanishing_points[idx][1])
+                                .speed(4.0)
                                 .prefix("Y:"),
                         );
-                        ui.add(
-                            egui::DragValue::new(&mut state.camera_3d.target[2])
-                                .speed(0.05)
-                                .prefix("Z:"),
-                        );
                     });
-
-                    if !mesh_3d.skeleton.joints.is_empty() {
-                        ui.separator();
-                        let j_len = mesh_3d.skeleton.joints.len();
-                        let j_idx = state.selected_joint_idx.min(j_len - 1);
-                        state.selected_joint_idx = j_idx;
-                        let j_name = mesh_3d.skeleton.joints[j_idx].name.clone();
-                        egui::ComboBox::from_id_salt("sloppaint_joint_combo")
-                            .width(210.0)
-                            .selected_text(j_name)
-                            .show_ui(ui, |ui| {
-                                for (i, j) in mesh_3d.skeleton.joints.iter().enumerate() {
-                                    ui.selectable_value(&mut state.selected_joint_idx, i, &j.name);
-                                }
-                            });
-                        let joint = &mut mesh_3d.skeleton.joints[j_idx];
-                        let mut dirty = false;
-                        dirty |= ui
-                            .add(
-                                egui::Slider::new(&mut joint.pose_euler_deg.x, -160.0..=160.0)
-                                    .text("Pitch X"),
-                            )
-                            .changed();
-                        dirty |= ui
-                            .add(
-                                egui::Slider::new(&mut joint.pose_euler_deg.y, -160.0..=160.0)
-                                    .text("Yaw Y"),
-                            )
-                            .changed();
-                        dirty |= ui
-                            .add(
-                                egui::Slider::new(&mut joint.pose_euler_deg.z, -160.0..=160.0)
-                                    .text("Roll Z"),
-                            )
-                            .changed();
-                        if dirty {
-                            actions.pose_3d_dirty = true;
+                }
+                ui.separator();
+                ui.label(egui::RichText::new("Symmetry Ruler").strong());
+                ui.horizontal_wrapped(|ui| {
+                    for (sym, label) in [
+                        (SymmetryMode::None, "Off"),
+                        (SymmetryMode::MirrorHorizontal, "Mir X"),
+                        (SymmetryMode::MirrorVertical, "Mir Y"),
+                        (SymmetryMode::Quadrant, "Quad"),
+                    ] {
+                        if ui
+                            .selectable_label(state.ruler.symmetry == sym, label)
+                            .clicked()
+                        {
+                            state.ruler.symmetry = sym;
                         }
                     }
+                    let radial_active = matches!(state.ruler.symmetry, SymmetryMode::Radial { .. });
+                    if ui.selectable_label(radial_active, "Radial").clicked() {
+                        state.ruler.symmetry = SymmetryMode::Radial { spokes: 6 };
+                    }
+                });
+                if let SymmetryMode::Radial { ref mut spokes } = state.ruler.symmetry {
+                    ui.add(egui::Slider::new(spokes, 2..=16).text("Spokes"));
                 }
-            });
-    });
+                if ui.small_button("Center VPs & Symmetry on Canvas").clicked() {
+                    state.ruler.horizon_y = ch_f * 0.5;
+                    state.ruler.symmetry_center = [cw_f * 0.5, ch_f * 0.5];
+                    state.ruler.reset_mode_defaults(cw_f, ch_f);
+                }
+            } else {
+                ui.checkbox(&mut state.camera_3d.enabled, "Show 3D Reference Overlay");
+                ui.horizontal(|ui| {
+                    if ui.small_button("Import .obj/.fbx").clicked() {
+                        actions.open_model_3d_dialog = true;
+                    }
+                    if ui.small_button("Mannequin").clicked() {
+                        actions.reset_mannequin_3d = true;
+                    }
+                    if ui.small_button("Reset Pose").clicked() {
+                        actions.reset_pose_3d = true;
+                    }
+                    if ui.small_button("Action IK").clicked() {
+                        actions.apply_action_ik_3d = true;
+                    }
+                });
+                ui.label(egui::RichText::new(format!("Model: {}", mesh_3d.name)).color(TEXT_MUTED));
+                ui.add(egui::Slider::new(&mut state.camera_3d.opacity, 0.1..=1.0).text("Opacity"));
+                ui.add(
+                    egui::Slider::new(&mut state.camera_3d.yaw_deg, -180.0..=180.0)
+                        .text("Orbit Yaw"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut state.camera_3d.pitch_deg, -180.0..=180.0)
+                        .text("Orbit Pitch"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut state.camera_3d.roll_deg, -180.0..=180.0)
+                        .text("Orbit Roll"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut state.camera_3d.distance, 0.005..=5000.0)
+                        .logarithmic(true)
+                        .text("Distance"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut state.camera_3d.fov_y_deg, 3.0..=110.0).text("FOV °"),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("Pan");
+                    ui.add(
+                        egui::DragValue::new(&mut state.camera_3d.target[0])
+                            .speed(0.05)
+                            .prefix("X:"),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut state.camera_3d.target[1])
+                            .speed(0.05)
+                            .prefix("Y:"),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut state.camera_3d.target[2])
+                            .speed(0.05)
+                            .prefix("Z:"),
+                    );
+                });
+
+                if !mesh_3d.skeleton.joints.is_empty() {
+                    ui.separator();
+                    let j_len = mesh_3d.skeleton.joints.len();
+                    let j_idx = state.selected_joint_idx.min(j_len - 1);
+                    state.selected_joint_idx = j_idx;
+                    let j_name = mesh_3d.skeleton.joints[j_idx].name.clone();
+                    egui::ComboBox::from_id_salt("sloppaint_joint_combo")
+                        .width(210.0)
+                        .selected_text(j_name)
+                        .show_ui(ui, |ui| {
+                            for (i, j) in mesh_3d.skeleton.joints.iter().enumerate() {
+                                ui.selectable_value(&mut state.selected_joint_idx, i, &j.name);
+                            }
+                        });
+                    let joint = &mut mesh_3d.skeleton.joints[j_idx];
+                    let mut dirty = false;
+                    dirty |= ui
+                        .add(
+                            egui::Slider::new(&mut joint.pose_euler_deg.x, -160.0..=160.0)
+                                .text("Pitch X"),
+                        )
+                        .changed();
+                    dirty |= ui
+                        .add(
+                            egui::Slider::new(&mut joint.pose_euler_deg.y, -160.0..=160.0)
+                                .text("Yaw Y"),
+                        )
+                        .changed();
+                    dirty |= ui
+                        .add(
+                            egui::Slider::new(&mut joint.pose_euler_deg.z, -160.0..=160.0)
+                                .text("Roll Z"),
+                        )
+                        .changed();
+                    if dirty {
+                        actions.pose_3d_dirty = true;
+                    }
+                }
+            }
+        },
+    );
     state.view.show_rulers_3d_window = open;
 }
 
@@ -6385,14 +6685,51 @@ fn draw_3d_scene_window(
     actions: &mut UiActions,
 ) {
     let mut open = state.view.show_3d_scene_panel;
-    egui::Window::new(brand_rich("3D Parts, Blendshapes & AO", 15.0))
-        .open(&mut open)
-        .default_width(276.0)
-        .frame(glass_card_frame())
-        .show(ctx, |ui| {
+    studio_window(
+        ctx,
+        StudioWindowSpec {
+            title: "3D Parts, Blendshapes & AO",
+            width: 276.0,
+            max_width: 300.0,
+            default_pos: None,
+            resizable: false,
+            scroll_salt_and_height: None,
+        },
+        Some(&mut open),
+        |ui| {
             draw_3d_submenu_contents(ui, state, mesh_3d, actions);
-        });
+        },
+    );
     state.view.show_3d_scene_panel = open;
+}
+
+fn mobile_drawer_window(
+    ctx: &egui::Context,
+    title: &str,
+    scroll_salt: &str,
+    (drawer_w, drawer_h, default_pos): (f32, f32, [f32; 2]),
+    state: &mut StudioState,
+    body: impl FnOnce(&mut egui::Ui, &mut StudioState),
+) {
+    let mut open = true;
+    studio_window(
+        ctx,
+        StudioWindowSpec {
+            title,
+            width: drawer_w,
+            max_width: drawer_w,
+            default_pos: Some(default_pos),
+            resizable: false,
+            scroll_salt_and_height: Some((scroll_salt, drawer_h)),
+        },
+        Some(&mut open),
+        |ui| {
+            body(ui, state);
+        },
+    );
+    if !open {
+        state.view.mobile_drawer_tab = MobileDrawerTab::Closed;
+    }
 }
 
 fn draw_mobile_compact_chrome(
@@ -6422,68 +6759,53 @@ fn draw_mobile_compact_chrome(
                         let tool_btn_label =
                             format!("{} v", short_tool_name(state.readback().active_tool()));
                         if ui
-                            .selectable_label(state.view.mobile_drawer_tab == 4, tool_btn_label)
+                            .selectable_label(
+                                state.view.mobile_drawer_tab == MobileDrawerTab::Tools,
+                                tool_btn_label,
+                            )
                             .on_hover_text("Open Tools & Tool Settings menu")
                             .clicked()
                         {
-                            state.view.mobile_drawer_tab = if state.view.mobile_drawer_tab == 4 {
-                                0
-                            } else {
-                                4
-                            };
+                            state.view.mobile_drawer_tab =
+                                if state.view.mobile_drawer_tab == MobileDrawerTab::Tools {
+                                    MobileDrawerTab::Closed
+                                } else {
+                                    MobileDrawerTab::Tools
+                                };
                         }
                         if ui
-                            .selectable_label(state.view.mobile_drawer_tab == 3, "Brush v")
+                            .selectable_label(
+                                state.view.mobile_drawer_tab == MobileDrawerTab::Brush,
+                                "Brush v",
+                            )
                             .on_hover_text("Open Brushes & Grain settings menu")
                             .clicked()
                         {
-                            state.view.mobile_drawer_tab = if state.view.mobile_drawer_tab == 3 {
-                                0
-                            } else {
-                                3
-                            };
+                            state.view.mobile_drawer_tab =
+                                if state.view.mobile_drawer_tab == MobileDrawerTab::Brush {
+                                    MobileDrawerTab::Closed
+                                } else {
+                                    MobileDrawerTab::Brush
+                                };
                         }
                         ui.separator();
-                        match state.readback().active_tool() {
-                            ToolKind::Brush | ToolKind::LassoFill | ToolKind::Eyedropper => {
-                                ui.add(
-                                    egui::DragValue::new(&mut state.brush.radius_px)
-                                        .range(1.0..=128.0)
-                                        .speed(0.5)
-                                        .prefix("Sz:"),
-                                );
-                                ui.add(
-                                    egui::DragValue::new(&mut state.brush.opacity)
-                                        .range(0.02..=1.0)
-                                        .speed(0.02)
-                                        .prefix("Op:"),
-                                );
-                            }
-                            _ => {
-                                ui.add(
-                                    egui::DragValue::new(&mut state.tool_params.radius_px)
-                                        .range(2.0..=160.0)
-                                        .speed(0.5)
-                                        .prefix("Sz:"),
-                                );
-                                ui.add(
-                                    egui::DragValue::new(&mut state.tool_params.strength)
-                                        .range(0.05..=1.0)
-                                        .speed(0.02)
-                                        .prefix("St:"),
-                                );
-                            }
+                        for spec in tool_param_specs(state.readback().active_tool())
+                            .iter()
+                            .take(2)
+                        {
+                            draw_tool_param_control(ui, state, spec, true);
                         }
                         ui.separator();
                         for (tab, label) in [
-                            (1u8, "Color"),
-                            (6u8, "Palettes"),
-                            (2u8, "Layers"),
-                            (5u8, "More v"),
+                            (MobileDrawerTab::Color, "Color"),
+                            (MobileDrawerTab::Palettes, "Palettes"),
+                            (MobileDrawerTab::Layers, "Layers"),
+                            (MobileDrawerTab::More, "More v"),
                         ] {
                             let active = state.view.mobile_drawer_tab == tab;
                             if ui.selectable_label(active, label).clicked() {
-                                state.view.mobile_drawer_tab = if active { 0 } else { tab };
+                                state.view.mobile_drawer_tab =
+                                    if active { MobileDrawerTab::Closed } else { tab };
                             }
                         }
                     });
@@ -6498,260 +6820,137 @@ fn draw_mobile_compact_chrome(
         (screen.width() - drawer_w - 8.0).max(8.0)
     };
     let default_y = (screen.height() - drawer_h - 82.0).max(40.0);
-    let default_pos = [default_x, default_y];
+    let drawer_layout = (drawer_w, drawer_h, [default_x, default_y]);
 
     match state.view.mobile_drawer_tab {
-        1 => {
-            let mut open = true;
-            egui::Window::new(brand_rich("Color", 15.0))
-                .open(&mut open)
-                .default_pos(default_pos)
-                .collapsible(false)
-                .resizable(false)
-                .movable(true)
-                .default_width(drawer_w)
-                .max_width(drawer_w)
-                .max_height(drawer_h + 36.0)
-                .frame(glass_card_frame())
-                .show(ctx, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("mobile_color_drawer")
-                        .max_height(drawer_h)
-                        .scroll_source(egui::scroll_area::ScrollSource::ALL)
-                        .scroll_bar_visibility(
-                            egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
-                        )
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            draw_color_card(ui, state, actions);
-                        });
-                });
-            if !open {
-                state.view.mobile_drawer_tab = 0;
-            }
+        MobileDrawerTab::Closed => {}
+        MobileDrawerTab::Color => {
+            mobile_drawer_window(
+                ctx,
+                "Color",
+                "mobile_color_drawer",
+                drawer_layout,
+                state,
+                |ui, state| draw_color_card(ui, state, actions),
+            );
         }
-        6 => {
-            let mut open = true;
-            egui::Window::new(brand_rich("Palettes", 15.0))
-                .open(&mut open)
-                .default_pos(default_pos)
-                .collapsible(false)
-                .resizable(false)
-                .movable(true)
-                .default_width(drawer_w)
-                .max_width(drawer_w)
-                .max_height(drawer_h + 36.0)
-                .frame(glass_card_frame())
-                .show(ctx, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("mobile_palettes_drawer")
-                        .max_height(drawer_h)
-                        .scroll_source(egui::scroll_area::ScrollSource::ALL)
-                        .scroll_bar_visibility(
-                            egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
-                        )
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            draw_palettes_contents(ui, state, true, actions);
-                        });
-                });
-            if !open {
-                state.view.mobile_drawer_tab = 0;
-            }
+        MobileDrawerTab::Palettes => {
+            mobile_drawer_window(
+                ctx,
+                "Palettes",
+                "mobile_palettes_drawer",
+                drawer_layout,
+                state,
+                |ui, state| draw_palettes_contents(ui, state, true, actions),
+            );
         }
-        2 => {
-            let mut open = true;
-            egui::Window::new(brand_rich("Layers", 15.0))
-                .open(&mut open)
-                .default_pos(default_pos)
-                .collapsible(false)
-                .resizable(false)
-                .movable(true)
-                .default_width(drawer_w)
-                .max_width(drawer_w)
-                .max_height(drawer_h + 36.0)
-                .frame(glass_card_frame())
-                .show(ctx, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("mobile_layers_drawer")
-                        .max_height(drawer_h)
-                        .scroll_source(egui::scroll_area::ScrollSource::ALL)
-                        .scroll_bar_visibility(
-                            egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
-                        )
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            draw_layers_card(ui, state, doc, actions);
-                        });
-                });
-            if !open {
-                state.view.mobile_drawer_tab = 0;
-            }
+        MobileDrawerTab::Layers => {
+            mobile_drawer_window(
+                ctx,
+                "Layers",
+                "mobile_layers_drawer",
+                drawer_layout,
+                state,
+                |ui, state| draw_layers_card(ui, state, doc, actions),
+            );
         }
-        3 => {
-            let mut open = true;
-            egui::Window::new(brand_rich("Brush Menu", 15.0))
-                .open(&mut open)
-                .default_pos(default_pos)
-                .collapsible(false)
-                .resizable(false)
-                .movable(true)
-                .default_width(drawer_w)
-                .max_width(drawer_w)
-                .max_height(drawer_h + 36.0)
-                .frame(glass_card_frame())
-                .show(ctx, |ui| {
-                    let inner_w = (drawer_w - 22.0).max(198.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt("mobile_brush_drawer")
-                        .max_height(drawer_h)
-                        .scroll_source(egui::scroll_area::ScrollSource::ALL)
-                        .scroll_bar_visibility(
-                            egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
-                        )
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            draw_brush_editor_contents(ctx, ui, state, inner_w, actions);
-                        });
-                });
-            if !open {
-                state.view.mobile_drawer_tab = 0;
-            }
+        MobileDrawerTab::Brush => {
+            let inner_w = (drawer_w - 22.0).max(198.0);
+            mobile_drawer_window(
+                ctx,
+                "Brush Menu",
+                "mobile_brush_drawer",
+                drawer_layout,
+                state,
+                |ui, state| draw_brush_editor_contents(ctx, ui, state, inner_w, actions),
+            );
         }
-        4 => {
-            let mut open = true;
-            egui::Window::new(brand_rich("Tools Menu", 15.0))
-                .open(&mut open)
-                .default_pos(default_pos)
-                .collapsible(false)
-                .resizable(false)
-                .movable(true)
-                .default_width(drawer_w)
-                .max_width(drawer_w)
-                .max_height(drawer_h + 36.0)
-                .frame(glass_card_frame())
-                .show(ctx, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("mobile_tools_drawer")
-                        .max_height(drawer_h)
-                        .scroll_source(egui::scroll_area::ScrollSource::ALL)
-                        .scroll_bar_visibility(
-                            egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
-                        )
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            draw_tools_hud_contents(ui, state, selection, overlay, true, actions);
-                        });
-                });
-            if !open {
-                state.view.mobile_drawer_tab = 0;
-            }
+        MobileDrawerTab::Tools => {
+            mobile_drawer_window(
+                ctx,
+                "Tools Menu",
+                "mobile_tools_drawer",
+                drawer_layout,
+                state,
+                |ui, state| draw_tools_hud_contents(ui, state, selection, overlay, true, actions),
+            );
         }
-        5 => {
-            let mut open = true;
-            egui::Window::new(brand_rich("Studio Panels", 15.0))
-                .open(&mut open)
-                .default_pos(default_pos)
-                .collapsible(false)
-                .resizable(false)
-                .movable(true)
-                .default_width(drawer_w)
-                .max_width(drawer_w)
-                .max_height(drawer_h + 36.0)
-                .frame(glass_card_frame())
-                .show(ctx, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("mobile_more_drawer")
-                        .max_height(drawer_h)
-                        .scroll_source(egui::scroll_area::ScrollSource::ALL)
-                        .scroll_bar_visibility(
-                            egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
-                        )
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                if ui
-                                    .selectable_label(
-                                        state.view.show_rulers_3d_window,
-                                        "3D & Rulers",
-                                    )
-                                    .clicked()
-                                {
-                                    state.view.show_rulers_3d_window =
-                                        !state.view.show_rulers_3d_window;
-                                    state.view.mobile_drawer_tab = 0;
-                                }
-                                if ui
-                                    .selectable_label(state.view.show_reference_window, "Ref Image")
-                                    .clicked()
-                                {
-                                    state.view.show_reference_window =
-                                        !state.view.show_reference_window;
-                                    state.view.mobile_drawer_tab = 0;
-                                }
-                                if ui
-                                    .selectable_label(
-                                        state.view.show_timeline_bar,
-                                        "Timeline / Anim",
-                                    )
-                                    .clicked()
-                                {
-                                    state.view.show_timeline_bar = !state.view.show_timeline_bar;
-                                    state.view.mobile_drawer_tab = 0;
-                                }
-                                if ui
-                                    .selectable_label(
-                                        state.view.show_adjustments_window,
-                                        "Adjustments",
-                                    )
-                                    .clicked()
-                                {
-                                    state.view.show_adjustments_window =
-                                        !state.view.show_adjustments_window;
-                                    state.view.mobile_drawer_tab = 0;
-                                }
-                                if ui
-                                    .selectable_label(state.view.show_profiler_hud, "Profiler")
-                                    .clicked()
-                                {
-                                    state.view.show_profiler_hud = !state.view.show_profiler_hud;
-                                    state.view.mobile_drawer_tab = 0;
-                                }
-                            });
-                            ui.separator();
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.button("Import Image").clicked() {
-                                    actions.open_canvas_image_dialog = true;
-                                    state.view.mobile_drawer_tab = 0;
-                                }
-                                if ui.button("Load Ref").clicked() {
-                                    actions.open_reference_image_dialog = true;
-                                    state.view.mobile_drawer_tab = 0;
-                                }
-                            });
-                            ui.separator();
-                            ui.checkbox(&mut state.palm_rejection, "Palm Rejection (Stylus Only)");
-                            ui.checkbox(&mut state.autosave_enabled, "Autosave");
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.button("Fit Canvas").clicked() {
-                                    actions.reset_view = true;
-                                    state.view.mobile_drawer_tab = 0;
-                                }
-                                if ui.button("Dry Paint").clicked() {
-                                    actions.dry_paint = true;
-                                }
-                                if ui.button("Shortcuts").clicked() {
-                                    state.view.show_shortcuts_help = true;
-                                    state.view.mobile_drawer_tab = 0;
-                                }
-                            });
-                        });
-                });
-            if !open {
-                state.view.mobile_drawer_tab = 0;
-            }
+        MobileDrawerTab::More => {
+            mobile_drawer_window(
+                ctx,
+                "Studio Panels",
+                "mobile_more_drawer",
+                drawer_layout,
+                state,
+                |ui, state| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .selectable_label(state.view.show_rulers_3d_window, "3D & Rulers")
+                            .clicked()
+                        {
+                            state.view.show_rulers_3d_window = !state.view.show_rulers_3d_window;
+                            state.view.mobile_drawer_tab = MobileDrawerTab::Closed;
+                        }
+                        if ui
+                            .selectable_label(state.view.show_reference_window, "Ref Image")
+                            .clicked()
+                        {
+                            state.view.show_reference_window = !state.view.show_reference_window;
+                            state.view.mobile_drawer_tab = MobileDrawerTab::Closed;
+                        }
+                        if ui
+                            .selectable_label(state.view.show_timeline_bar, "Timeline / Anim")
+                            .clicked()
+                        {
+                            state.view.show_timeline_bar = !state.view.show_timeline_bar;
+                            state.view.mobile_drawer_tab = MobileDrawerTab::Closed;
+                        }
+                        if ui
+                            .selectable_label(state.view.show_adjustments_window, "Adjustments")
+                            .clicked()
+                        {
+                            state.view.show_adjustments_window =
+                                !state.view.show_adjustments_window;
+                            state.view.mobile_drawer_tab = MobileDrawerTab::Closed;
+                        }
+                        if ui
+                            .selectable_label(state.view.show_profiler_hud, "Profiler")
+                            .clicked()
+                        {
+                            state.view.show_profiler_hud = !state.view.show_profiler_hud;
+                            state.view.mobile_drawer_tab = MobileDrawerTab::Closed;
+                        }
+                    });
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Import Image").clicked() {
+                            actions.open_canvas_image_dialog = true;
+                            state.view.mobile_drawer_tab = MobileDrawerTab::Closed;
+                        }
+                        if ui.button("Load Ref").clicked() {
+                            actions.open_reference_image_dialog = true;
+                            state.view.mobile_drawer_tab = MobileDrawerTab::Closed;
+                        }
+                    });
+                    ui.separator();
+                    ui.checkbox(&mut state.palm_rejection, "Palm Rejection (Stylus Only)");
+                    ui.checkbox(&mut state.autosave_enabled, "Autosave");
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Fit Canvas").clicked() {
+                            actions.reset_view = true;
+                            state.view.mobile_drawer_tab = MobileDrawerTab::Closed;
+                        }
+                        if ui.button("Dry Paint").clicked() {
+                            actions.dry_paint = true;
+                        }
+                        if ui.button("Shortcuts").clicked() {
+                            state.view.show_shortcuts_help = true;
+                            state.view.mobile_drawer_tab = MobileDrawerTab::Closed;
+                        }
+                    });
+                },
+            );
         }
-        _ => {}
     }
 }
 
@@ -6775,15 +6974,18 @@ fn draw_reference_image_window(
     let mut open = state.view.show_reference_window;
     let mut clear_ref = false;
 
-    egui::Window::new(brand_rich("Reference Image", 15.0))
-        .open(&mut open)
-        .default_pos([def_x, 58.0])
-        .default_width(win_w)
-        .max_width(screen.width().max(260.0))
-        .resizable(true)
-        .movable(true)
-        .frame(glass_card_frame())
-        .show(ctx, |ui| {
+    studio_window(
+        ctx,
+        StudioWindowSpec {
+            title: "Reference Image",
+            width: win_w,
+            max_width: screen.width().max(260.0),
+            default_pos: Some([def_x, 58.0]),
+            resizable: true,
+            scroll_salt_and_height: None,
+        },
+        Some(&mut open),
+        |ui| {
             ui.horizontal_wrapped(|ui| {
                 if ui.small_button("Load...").clicked() {
                     actions.open_reference_image_dialog = true;
@@ -6845,8 +7047,8 @@ fn draw_reference_image_window(
                                 let y = ((0.299 * f32::from(rgba[0])
                                     + 0.587 * f32::from(rgba[1])
                                     + 0.114 * f32::from(rgba[2]))
-                                    .round()
-                                    .clamp(0.0, 255.0)) as u8;
+                                .round()
+                                .clamp(0.0, 255.0)) as u8;
                                 [y, y, y, rgba[3]]
                             })
                             .collect()
@@ -6863,15 +7065,17 @@ fn draw_reference_image_window(
                         egui::TextureOptions::LINEAR,
                     );
                     ctx.data_mut(|d| {
-                        d.insert_temp(cache_id, (ref_img.version, ref_img.grayscale, new_h.clone()))
+                        d.insert_temp(
+                            cache_id,
+                            (ref_img.version, ref_img.grayscale, new_h.clone()),
+                        )
                     });
                     Some(new_h)
                 };
 
                 let base_w = ui.available_width().clamp(160.0, win_w);
                 let aspect = ref_img.height as f32 / (ref_img.width.max(1) as f32);
-                let disp_size =
-                    egui::vec2(base_w * ref_img.zoom, base_w * aspect * ref_img.zoom);
+                let disp_size = egui::vec2(base_w * ref_img.zoom, base_w * aspect * ref_img.zoom);
                 egui::ScrollArea::both()
                     .id_salt("ref_image_scroll")
                     .max_height((max_h - 90.0).clamp(110.0, 340.0))
@@ -6883,17 +7087,12 @@ fn draw_reference_image_window(
                             && ui.is_rect_visible(rect)
                         {
                             let uv = if ref_img.flip_h {
-                                egui::Rect::from_min_max(
-                                    egui::pos2(1.0, 0.0),
-                                    egui::pos2(0.0, 1.0),
-                                )
+                                egui::Rect::from_min_max(egui::pos2(1.0, 0.0), egui::pos2(0.0, 1.0))
                             } else {
-                                egui::Rect::from_min_max(
-                                    egui::pos2(0.0, 0.0),
-                                    egui::pos2(1.0, 1.0),
-                                )
+                                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))
                             };
-                            ui.painter().image(handle.id(), rect, uv, egui::Color32::WHITE);
+                            ui.painter()
+                                .image(handle.id(), rect, uv, egui::Color32::WHITE);
                         } else if handle.is_none() {
                             ui.label("Image exceeds GPU texture size limit.");
                         }
@@ -6902,11 +7101,13 @@ fn draw_reference_image_window(
                             && ref_img.width > 0
                             && ref_img.height > 0
                         {
-                            let mut u = ((pos.x - rect.min.x) / rect.width().max(1.0)).clamp(0.0, 0.9999);
+                            let mut u =
+                                ((pos.x - rect.min.x) / rect.width().max(1.0)).clamp(0.0, 0.9999);
                             if ref_img.flip_h {
                                 u = 1.0 - u;
                             }
-                            let v = ((pos.y - rect.min.y) / rect.height().max(1.0)).clamp(0.0, 0.9999);
+                            let v =
+                                ((pos.y - rect.min.y) / rect.height().max(1.0)).clamp(0.0, 0.9999);
                             let px = (u * ref_img.width as f32) as usize;
                             let py = (v * ref_img.height as f32) as usize;
                             let idx = py.min(ref_img.height as usize - 1) * ref_img.width as usize
@@ -6932,7 +7133,8 @@ fn draw_reference_image_window(
                     .color(TEXT_MUTED),
                 );
             }
-        });
+        },
+    );
 
     if clear_ref {
         state.reference_image = None;
@@ -6992,7 +7194,7 @@ fn draw_file_browser_modal(ctx: &egui::Context, state: &mut StudioState, actions
             });
             ui.small(egui::RichText::new(modal.dir.display().to_string()).color(TEXT_MUTED));
             if let Some(err) = &modal.error {
-                ui.small(egui::RichText::new(err).color(egui::Color32::from_rgb(245, 115, 115)));
+                ui.small(egui::RichText::new(err).color(STATUS_ERR_SOFT));
             }
             ui.separator();
 
@@ -7129,18 +7331,22 @@ fn draw_profiler_hud(ctx: &egui::Context, state: &mut StudioState, prof: &Profil
     let screen = ctx.content_rect();
     let w = (screen.width() - 16.0).clamp(180.0, 224.0);
     let mut open = state.view.show_profiler_hud;
-    egui::Window::new(brand_rich("Profiler", 15.0))
-        .open(&mut open)
-        .default_pos([12.0, 44.0])
-        .default_width(w)
-        .max_width(w)
-        .resizable(false)
-        .frame(glass_card_frame())
-        .show(ctx, |ui| {
+    studio_window(
+        ctx,
+        StudioWindowSpec {
+            title: "Profiler",
+            width: w,
+            max_width: w,
+            default_pos: Some([12.0, 44.0]),
+            resizable: false,
+            scroll_salt_and_height: None,
+        },
+        Some(&mut open),
+        |ui| {
             let fps_col = if prof.p95_frame_ms > 16.67 {
-                egui::Color32::from_rgb(245, 110, 110)
+                STATUS_WARN
             } else if prof.p95_frame_ms <= 8.33 && prof.p95_frame_ms > 0.0 {
-                egui::Color32::from_rgb(100, 220, 155)
+                STATUS_OK
             } else {
                 ACCENT_VIOLET
             };
@@ -7180,7 +7386,7 @@ fn draw_profiler_hud(ctx: &egui::Context, state: &mut StudioState, prof: &Profil
                     let h = frac * (rect.height() - 4.0);
                     let x0 = rect.min.x + (i as f32) * bw;
                     let col = if ms > 16.67 {
-                        egui::Color32::from_rgb(245, 110, 110)
+                        STATUS_WARN
                     } else {
                         ACCENT_INDIGO
                     };
@@ -7194,7 +7400,8 @@ fn draw_profiler_hud(ctx: &egui::Context, state: &mut StudioState, prof: &Profil
                     );
                 }
             }
-        });
+        },
+    );
     state.view.show_profiler_hud = open;
 }
 
@@ -7300,11 +7507,7 @@ fn draw_home_launcher(ctx: &egui::Context, state: &mut StudioState, actions: &mu
         .fixed_pos(screen.min)
         .order(egui::Order::Background)
         .show(ctx, |ui| {
-            ui.painter().rect_filled(
-                screen,
-                0.0,
-                egui::Color32::from_rgba_unmultiplied(12, 15, 28, 224),
-            );
+            ui.painter().rect_filled(screen, 0.0, backdrop_deep());
         });
 
     egui::Window::new("sloppaint — Home")
@@ -7347,12 +7550,20 @@ fn draw_home_launcher(ctx: &egui::Context, state: &mut StudioState, actions: &mu
 
             let draw_projects_col = |ui: &mut egui::Ui, state: &mut StudioState, actions: &mut UiActions| {
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut state.view.launcher_tab, 0, "2D Canvas (.slop)");
-                    ui.selectable_value(&mut state.view.launcher_tab, 1, "3D Texture Paint (.3dslop)");
+                    ui.selectable_value(
+                        &mut state.view.launcher_tab,
+                        LauncherTab::Canvas2D,
+                        "2D Canvas (.slop)",
+                    );
+                    ui.selectable_value(
+                        &mut state.view.launcher_tab,
+                        LauncherTab::TexturePaint3D,
+                        "3D Texture Paint (.3dslop)",
+                    );
                 });
                 ui.separator();
 
-                if state.view.launcher_tab == 1 {
+                if state.view.launcher_tab == LauncherTab::TexturePaint3D {
                     ui.label(brand_rich("3D Texture Painting (.3dslop)", 14.0));
                     ui.small(
                         egui::RichText::new(
@@ -7690,28 +7901,10 @@ fn color_edit_linear(ui: &mut egui::Ui, color: &mut LinearRgba) {
     }
 }
 
-fn linear_to_srgb_f32(c: f32) -> f32 {
-    let x = c.clamp(0.0, 1.0);
-    if x <= 0.003_130_8 {
-        x * 12.92
-    } else {
-        1.055 * x.powf(1.0 / 2.4) - 0.055
-    }
-}
-
-fn srgb_to_linear_f32(c: f32) -> f32 {
-    let x = c.clamp(0.0, 1.0);
-    if x <= 0.040_45 {
-        x / 12.92
-    } else {
-        ((x + 0.055) / 1.055).powf(2.4)
-    }
-}
-
 pub(crate) fn linear_to_hsv(c: LinearRgba) -> [f32; 3] {
-    let r = linear_to_srgb_f32(c.r);
-    let g = linear_to_srgb_f32(c.g);
-    let b = linear_to_srgb_f32(c.b);
+    let r = paint_pigment::linear_to_srgb(c.r);
+    let g = paint_pigment::linear_to_srgb(c.g);
+    let b = paint_pigment::linear_to_srgb(c.b);
     let max_c = r.max(g).max(b);
     let min_c = r.min(g).min(b);
     let delta = max_c - min_c;
@@ -7750,9 +7943,9 @@ fn hsv_to_srgb(h: f32, s: f32, v: f32) -> [f32; 3] {
 fn hsv_to_linear(h: f32, s: f32, v: f32) -> LinearRgba {
     let [sr, sg, sb] = hsv_to_srgb(h, s, v);
     LinearRgba {
-        r: srgb_to_linear_f32(sr),
-        g: srgb_to_linear_f32(sg),
-        b: srgb_to_linear_f32(sb),
+        r: paint_pigment::srgb_to_linear(sr),
+        g: paint_pigment::srgb_to_linear(sg),
+        b: paint_pigment::srgb_to_linear(sb),
         a: 1.0,
     }
 }
@@ -7938,7 +8131,7 @@ mod tests {
         src.view.show_tools_hud = false;
         src.view.show_timeline_bar = false;
         src.view.show_reference_window = true;
-        src.view.color_panel_tab = 1;
+        src.view.color_panel_tab = ColorPanelTab::Palettes;
         src.view.color_panel_mode = RightPanelMode::Floating;
         src.view.layers_panel_mode = RightPanelMode::Collapsed;
         src.view.mobile_compact_ui = Some(false);
@@ -7956,7 +8149,7 @@ mod tests {
         assert!(dst.palm_rejection);
         assert!(!dst.autosave_enabled);
         assert_eq!(dst.autosave_interval_secs, 240);
-        assert_eq!(dst.view.color_panel_tab, 1);
+        assert_eq!(dst.view.color_panel_tab, ColorPanelTab::Palettes);
         assert_eq!(dst.view.color_panel_mode, RightPanelMode::Floating);
         assert_eq!(dst.view.layers_panel_mode, RightPanelMode::Collapsed);
         assert_eq!(dst.view.mobile_compact_ui, Some(false));
@@ -8120,7 +8313,7 @@ mod tests {
         ];
         for color_mode in modes {
             for layers_mode in modes {
-                for color_tab in [0u8, 1u8] {
+                for color_tab in [ColorPanelTab::Colors, ColorPanelTab::Palettes] {
                     let mut state = StudioState::default();
                     state.view.show_home_screen = false;
                     state.view.mobile_compact_ui = Some(false);
@@ -8152,11 +8345,134 @@ mod tests {
                     });
                     assert!(
                         !out.shapes.is_empty(),
-                        "expected rendered shapes for ({color_mode:?}, {layers_mode:?}, tab={color_tab})"
+                        "expected rendered shapes for ({color_mode:?}, {layers_mode:?}, tab={color_tab:?})"
                     );
                     out.textures_delta.clear();
                 }
             }
+        }
+    }
+
+    #[test]
+    fn theme_tokens_and_contrast_meet_aa_without_ctx() {
+        fn rel_luminance(c: egui::Color32) -> f64 {
+            let [r, g, b, _] = c.to_srgba_unmultiplied();
+            let lin =
+                |u: u8| -> f64 { f64::from(paint_pigment::srgb_to_linear(f32::from(u) / 255.0)) };
+            0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+        }
+        fn contrast_ratio(a: egui::Color32, b: egui::Color32) -> f64 {
+            let la = rel_luminance(a);
+            let lb = rel_luminance(b);
+            let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+            (hi + 0.05) / (lo + 0.05)
+        }
+
+        // Concentric outer/inner rounding invariant for floating cards.
+        assert_eq!(RADIUS_CARD, RADIUS_INNER + CARD_PADDING as u8);
+
+        // Text on surfaces >= 4.5:1 (WCAG AA).
+        assert!(contrast_ratio(TEXT_PRIMARY, BG_TOP_BAR) >= 4.5);
+        assert!(contrast_ratio(TEXT_PRIMARY, BG_CARD) >= 4.5);
+        assert!(contrast_ratio(TEXT_PRIMARY, BG_CARD_ALT) >= 4.5);
+        assert!(contrast_ratio(TEXT_MUTED, BG_TOP_BAR) >= 4.5);
+
+        // Dark ink on bright accents >= 4.5:1.
+        for accent in [
+            ACCENT_VIOLET,
+            ACCENT_INDIGO,
+            STAR_GOLD,
+            ACCENT_VIOLET_BRIGHT,
+            ACCENT_VIOLET_DEEP,
+        ] {
+            assert!(
+                contrast_ratio(INK_ON_ACCENT, accent) >= 4.5,
+                "INK_ON_ACCENT failed AA contrast on {accent:?}"
+            );
+        }
+
+        // Semantic tokens stay distinct.
+        assert_ne!(STATUS_WARN, STATUS_OK);
+        assert_ne!(STATUS_ERR_SOFT, STATUS_OK);
+        assert_ne!(BG_WELL, BG_CARD);
+    }
+
+    #[test]
+    fn tool_param_specs_cover_all_tools_with_valid_ranges() {
+        use std::collections::HashSet;
+        for tool in [
+            ToolKind::Brush,
+            ToolKind::Eraser,
+            ToolKind::Smudge,
+            ToolKind::Blur,
+            ToolKind::Liquify,
+            ToolKind::LassoFill,
+            ToolKind::Eyedropper,
+            ToolKind::BucketFill,
+            ToolKind::Select,
+            ToolKind::Transform,
+            ToolKind::Text,
+        ] {
+            let specs = tool_param_specs(tool);
+            let mut seen = HashSet::new();
+            for spec in specs {
+                assert!(spec.min.is_finite() && spec.max.is_finite());
+                assert!(
+                    spec.min < spec.max,
+                    "{tool:?} {:?} invalid range",
+                    spec.field
+                );
+                assert!(spec.mobile_speed > 0.0);
+                assert!(
+                    seen.insert(spec.field as u8),
+                    "duplicate field {:?} for {tool:?}",
+                    spec.field
+                );
+            }
+            if matches!(tool, ToolKind::Smudge) {
+                assert_eq!(specs[0].field, ToolParamField::ToolRadius);
+                assert!((specs[0].max - 120.0).abs() < f32::EPSILON);
+            }
+            if matches!(tool, ToolKind::Liquify) {
+                assert_eq!(specs[0].field, ToolParamField::ToolRadius);
+                assert!((specs[0].max - 160.0).abs() < f32::EPSILON);
+            }
+        }
+    }
+
+    #[test]
+    fn brand_star_geometry_matches_app_icon() {
+        let pts = crate::app_icon::unit_star_points(0.0, 0.0, 1.0);
+        for (i, &(x, y)) in pts.iter().enumerate() {
+            let r = (x * x + y * y).sqrt();
+            let expected_r = if i % 2 == 0 {
+                crate::app_icon::STAR_OUTER_SCALES[i / 2]
+            } else {
+                crate::app_icon::STAR_INNER_SCALES[i / 2]
+            };
+            assert!(
+                (r - expected_r).abs() < 1e-5,
+                "star vertex {i} radius {r} != {expected_r}"
+            );
+            let mut angle = y.atan2(x);
+            let mut expected_angle = -std::f32::consts::FRAC_PI_2
+                + (i as f32) * (std::f32::consts::TAU / 10.0)
+                + crate::app_icon::STAR_TILT_RAD;
+            while expected_angle > std::f32::consts::PI {
+                expected_angle -= std::f32::consts::TAU;
+            }
+            while expected_angle < -std::f32::consts::PI {
+                expected_angle += std::f32::consts::TAU;
+            }
+            while angle > std::f32::consts::PI {
+                angle -= std::f32::consts::TAU;
+            }
+            let diff = (angle - expected_angle).abs();
+            let wrap_diff = diff.min(std::f32::consts::TAU - diff);
+            assert!(
+                wrap_diff < 1e-5,
+                "star vertex {i} angle mismatch: {wrap_diff}"
+            );
         }
     }
 }
