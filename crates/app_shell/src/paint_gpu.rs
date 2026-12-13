@@ -2117,6 +2117,45 @@ fn create_default_grain_buffer(device: &wgpu::Device) -> (wgpu::Buffer, u32, u32
 }
 
 #[cfg(test)]
+impl PaintGpuPipeline {
+    pub(crate) fn has_layer_tile(&self, layer_id: LayerId, coord: TileCoord) -> bool {
+        self.layer_tiles.contains_key(&(layer_id, coord))
+    }
+
+    pub(crate) fn readback_composed_tile_pixel(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        coord: TileCoord,
+        lx: u32,
+        ly: u32,
+    ) -> Option<[f32; 4]> {
+        let composed = self.composed_tiles.get(&coord)?;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test_composed_readback"),
+            size: TILE_BUFFER_BYTES,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("test_composed_readback_enc"),
+        });
+        encoder.copy_buffer_to_buffer(&composed.pixel_buf, 0, &staging, 0, TILE_BUFFER_BYTES);
+        queue.submit([encoder.finish()]);
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().ok()?.ok()?;
+        let view = slice.get_mapped_range().ok()?;
+        let floats: &[[f32; 4]] = bytemuck::cast_slice(&view);
+        Some(floats[(ly * TILE_SIZE + lx) as usize])
+    }
+}
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
 
@@ -3365,44 +3404,5 @@ pub(crate) mod tests {
         pipe.recomposite_document(&device, &queue, &mut doc, Some(&coords));
         assert!(pipe.gpu_tile_count() <= 32);
         assert!(pipe.gpu_vram_bytes() > 0);
-    }
-}
-
-#[cfg(test)]
-impl PaintGpuPipeline {
-    pub(crate) fn has_layer_tile(&self, layer_id: LayerId, coord: TileCoord) -> bool {
-        self.layer_tiles.contains_key(&(layer_id, coord))
-    }
-
-    pub(crate) fn readback_composed_tile_pixel(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        coord: TileCoord,
-        lx: u32,
-        ly: u32,
-    ) -> Option<[f32; 4]> {
-        let composed = self.composed_tiles.get(&coord)?;
-        let staging = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("test_composed_readback"),
-            size: TILE_BUFFER_BYTES,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("test_composed_readback_enc"),
-        });
-        encoder.copy_buffer_to_buffer(&composed.pixel_buf, 0, &staging, 0, TILE_BUFFER_BYTES);
-        queue.submit([encoder.finish()]);
-        let slice = staging.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx.send(res);
-        });
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        rx.recv().ok()?.ok()?;
-        let view = slice.get_mapped_range().ok()?;
-        let floats: &[[f32; 4]] = bytemuck::cast_slice(&view);
-        Some(floats[(ly * TILE_SIZE + lx) as usize])
     }
 }
