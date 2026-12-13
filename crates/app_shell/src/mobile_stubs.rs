@@ -12,6 +12,8 @@ use winit::event::{Force, Touch, TouchPhase};
 
 use crate::AppError;
 use crate::native_dialog::DialogKind;
+#[cfg(target_os = "android")]
+use crate::native_dialog::DialogMode;
 
 static ANDROID_STORAGE_DIRS: OnceLock<(Option<PathBuf>, Option<PathBuf>)> = OnceLock::new();
 
@@ -31,61 +33,14 @@ static ANDROID_ANIM_TREE_URI: Mutex<Option<String>> = Mutex::new(None);
 
 /// Maps [`DialogKind`] to the integer ID shared with `SlopPaintActivity.java`.
 #[must_use]
-pub fn dialog_kind_to_android_id(kind: DialogKind) -> i32 {
-    match kind {
-        DialogKind::OpenBrush => 0,
-        DialogKind::OpenBrushTipImage => 18,
-        DialogKind::OpenBrushGrainImage => 19,
-        DialogKind::PickBrushDir => 1,
-        DialogKind::OpenPsd => 2,
-        DialogKind::SavePsd => 3,
-        DialogKind::OpenSlop => 4,
-        DialogKind::SaveSlop => 5,
-        DialogKind::ExportLayersZip => 6,
-        DialogKind::OpenModel3d => 7,
-        DialogKind::PickAnimDir => 8,
-        DialogKind::ImportCanvasImage => 9,
-        DialogKind::OpenReferenceImage => 10,
-        DialogKind::SavePng => 11,
-        DialogKind::OpenAseprite => 12,
-        DialogKind::Open3dSlop => 13,
-        DialogKind::Save3dSlop => 14,
-        DialogKind::New3dSlopModel => 15,
-        DialogKind::SaveGif => 16,
-        DialogKind::Save3dRenderPng => 17,
-        DialogKind::OpenCanvasBgTexture => 20,
-        DialogKind::OpenFontFile => 21,
-    }
+pub const fn dialog_kind_to_android_id(kind: DialogKind) -> i32 {
+    kind.spec().android_id
 }
 
 /// Maps an integer ID back to [`DialogKind`], returning `None` if unknown.
 #[must_use]
 pub fn android_id_to_dialog_kind(id: i32) -> Option<DialogKind> {
-    match id {
-        0 => Some(DialogKind::OpenBrush),
-        1 => Some(DialogKind::PickBrushDir),
-        2 => Some(DialogKind::OpenPsd),
-        3 => Some(DialogKind::SavePsd),
-        4 => Some(DialogKind::OpenSlop),
-        5 => Some(DialogKind::SaveSlop),
-        6 => Some(DialogKind::ExportLayersZip),
-        7 => Some(DialogKind::OpenModel3d),
-        8 => Some(DialogKind::PickAnimDir),
-        9 => Some(DialogKind::ImportCanvasImage),
-        10 => Some(DialogKind::OpenReferenceImage),
-        11 => Some(DialogKind::SavePng),
-        12 => Some(DialogKind::OpenAseprite),
-        13 => Some(DialogKind::Open3dSlop),
-        14 => Some(DialogKind::Save3dSlop),
-        15 => Some(DialogKind::New3dSlopModel),
-        16 => Some(DialogKind::SaveGif),
-        17 => Some(DialogKind::Save3dRenderPng),
-        18 => Some(DialogKind::OpenBrushTipImage),
-        19 => Some(DialogKind::OpenBrushGrainImage),
-        20 => Some(DialogKind::OpenCanvasBgTexture),
-        21 => Some(DialogKind::OpenFontFile),
-        _ => None,
-    }
+    DialogKind::from_android_id(id)
 }
 
 #[cfg(target_os = "android")]
@@ -237,24 +192,17 @@ pub extern "system" fn Java_com_sloppaint_app_SlopPaintActivity_nativeOnFileDial
     let path = PathBuf::from(&lp);
     if !uri.is_empty() {
         if let Some(kind) = android_id_to_dialog_kind(kind_id) {
-            match kind {
-                DialogKind::SavePsd
-                | DialogKind::SavePng
-                | DialogKind::SaveSlop
-                | DialogKind::ExportLayersZip => {
-                    let mut map_guard = ANDROID_SAVE_URI_MAP
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    let map = map_guard.get_or_insert_with(HashMap::new);
-                    map.insert(path.clone(), uri);
-                }
-                DialogKind::PickAnimDir => {
-                    let mut tree_guard = ANDROID_ANIM_TREE_URI
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    *tree_guard = Some(uri);
-                }
-                _ => {}
+            if kind.spec().mode == DialogMode::SaveFile {
+                let mut map_guard = ANDROID_SAVE_URI_MAP
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let map = map_guard.get_or_insert_with(HashMap::new);
+                map.insert(path.clone(), uri);
+            } else if kind == DialogKind::PickAnimDir {
+                let mut tree_guard = ANDROID_ANIM_TREE_URI
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *tree_guard = Some(uri);
             }
         }
     }

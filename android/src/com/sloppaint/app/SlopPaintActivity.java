@@ -168,12 +168,16 @@ public class SlopPaintActivity extends NativeActivity {
                 i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
                 return i;
             }
+            case KIND_OPEN_BRUSH:
+            case KIND_OPEN_PSD:
+            case KIND_OPEN_SLOP:
+            case KIND_OPEN_ASEPRITE:
             case KIND_OPEN_MODEL_3D:
             case KIND_NEW_3DSLOP_MODEL:
             case KIND_OPEN_3DSLOP:
             case KIND_OPEN_FONT_FILE: {
-                // .obj/.fbx/.3dslop and font files (.ttf/.otf/.ttc) lack uniform MIME types on Android,
-                // so SAF offers all files and ensureDefaultExtension preserves/adds a safe suffix.
+                // These formats lack uniform MIME types on Android, so SAF offers all files
+                // and ensureDefaultExtension preserves/adds a safe suffix.
                 Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
                 i.addCategory(Intent.CATEGORY_OPENABLE);
                 i.setType("*/*");
@@ -496,6 +500,9 @@ public class SlopPaintActivity extends NativeActivity {
                 return name + ".zip";
             case KIND_IMPORT_CANVAS_IMAGE:
             case KIND_OPEN_REFERENCE_IMAGE:
+            case KIND_OPEN_BRUSH_TIP_IMAGE:
+            case KIND_OPEN_BRUSH_GRAIN_IMAGE:
+            case KIND_OPEN_CANVAS_BG_TEXTURE:
             case KIND_SAVE_PNG:
             case KIND_SAVE_3D_RENDER_PNG:
                 return name + ".png";

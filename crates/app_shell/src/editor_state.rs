@@ -2838,73 +2838,10 @@ impl EditorState {
         self.pending_dialog = None;
 
         match res {
-            Ok(Some(path)) => match kind {
-                DialogKind::OpenBrush | DialogKind::PickBrushDir => {
-                    self.import_brush_path(&path, ctx);
-                }
-                DialogKind::OpenBrushTipImage => {
-                    self.load_custom_brush_tip_path(&path, ctx);
-                }
-                DialogKind::OpenBrushGrainImage => {
-                    self.load_custom_brush_grain_path(&path, ctx);
-                }
-                DialogKind::OpenCanvasBgTexture => {
-                    self.load_canvas_bg_texture_path(&path, ctx);
-                }
-                DialogKind::OpenFontFile => {
-                    self.load_font_file(&path, ctx);
-                }
-                DialogKind::OpenPsd => {
-                    self.load_psd_path(&path, ctx);
-                    self.recomposite_tiles(None, ctx);
-                }
-                DialogKind::OpenAseprite => {
-                    self.load_aseprite_path(&path, ctx);
-                    self.recomposite_tiles(None, ctx);
-                }
-                DialogKind::SavePsd => {
-                    self.save_psd_path(&path);
-                }
-                DialogKind::SavePng => {
-                    self.save_png_path(&path);
-                }
-                DialogKind::OpenSlop => {
-                    self.load_slop_path(&path, ctx);
-                    self.recomposite_tiles(None, ctx);
-                }
-                DialogKind::SaveSlop => {
-                    self.save_slop_path(&path);
-                }
-                DialogKind::ExportLayersZip => {
-                    self.export_layers_zip_path(&path);
-                }
-                DialogKind::OpenModel3d => {
-                    self.load_model_3d_path(&path, ctx);
-                }
-                DialogKind::New3dSlopModel => {
-                    self.new_3dslop_from_model_path(&path, ctx);
-                }
-                DialogKind::Open3dSlop => {
-                    self.load_3dslop_path(&path, ctx);
-                }
-                DialogKind::Save3dSlop => {
-                    self.save_3dslop_path(&path);
-                }
-                DialogKind::SaveGif => {
-                    self.save_3d_turntable_gif_path(&path);
-                }
-                DialogKind::Save3dRenderPng => {
-                    self.save_3d_render_png_path(&path);
-                }
-                DialogKind::PickAnimDir => {
-                    self.studio.anim_export_dir = path.display().to_string();
-                    self.studio.status_message = Some(format!("Export folder: {}", path.display()));
-                }
-                DialogKind::ImportCanvasImage => {
-                    self.import_image_to_canvas_path(&path, ctx);
-                }
-                DialogKind::OpenReferenceImage => {
-                    self.load_reference_image_path(&path);
+            Ok(Some(raw_path)) => match kind.validate_picked_path(raw_path) {
+                Ok(path) => self.apply_validated_dialog_path(kind, &path, ctx),
+                Err(err) => {
+                    self.studio.status_message = Some(err.to_string());
                 }
             },
             Ok(None) => {}
@@ -2914,6 +2851,59 @@ impl EditorState {
             }
         }
         true
+    }
+
+    fn apply_validated_dialog_path(
+        &mut self,
+        kind: DialogKind,
+        path: &std::path::Path,
+        ctx: &mut EditorGpuCtx<'_>,
+    ) {
+        match kind {
+            DialogKind::OpenBrush | DialogKind::PickBrushDir => {
+                self.import_brush_path(path, ctx);
+            }
+            DialogKind::OpenBrushTipImage => {
+                self.load_custom_brush_tip_path(path, ctx);
+            }
+            DialogKind::OpenBrushGrainImage => {
+                self.load_custom_brush_grain_path(path, ctx);
+            }
+            DialogKind::OpenCanvasBgTexture => {
+                self.load_canvas_bg_texture_path(path, ctx);
+            }
+            DialogKind::OpenFontFile => {
+                self.load_font_file(path, ctx);
+            }
+            DialogKind::OpenPsd => {
+                self.load_psd_path(path, ctx);
+                self.recomposite_tiles(None, ctx);
+            }
+            DialogKind::OpenAseprite => {
+                self.load_aseprite_path(path, ctx);
+                self.recomposite_tiles(None, ctx);
+            }
+            DialogKind::SavePsd => self.save_psd_path(path),
+            DialogKind::SavePng => self.save_png_path(path),
+            DialogKind::OpenSlop => {
+                self.load_slop_path(path, ctx);
+                self.recomposite_tiles(None, ctx);
+            }
+            DialogKind::SaveSlop => self.save_slop_path(path),
+            DialogKind::ExportLayersZip => self.export_layers_zip_path(path),
+            DialogKind::OpenModel3d => self.load_model_3d_path(path, ctx),
+            DialogKind::New3dSlopModel => self.new_3dslop_from_model_path(path, ctx),
+            DialogKind::Open3dSlop => self.load_3dslop_path(path, ctx),
+            DialogKind::Save3dSlop => self.save_3dslop_path(path),
+            DialogKind::SaveGif => self.save_3d_turntable_gif_path(path),
+            DialogKind::Save3dRenderPng => self.save_3d_render_png_path(path),
+            DialogKind::PickAnimDir => {
+                self.studio.anim_export_dir = path.display().to_string();
+                self.studio.status_message = Some(format!("Export folder: {}", path.display()));
+            }
+            DialogKind::ImportCanvasImage => self.import_image_to_canvas_path(path, ctx),
+            DialogKind::OpenReferenceImage => self.load_reference_image_path(path),
+        }
     }
 
     fn new_empty_frame_doc(&self) -> Document {
@@ -5439,5 +5429,26 @@ mod tests {
         assert_eq!(editor.history.undo_len(), 1);
         let f0_px = read_active_pixel(&mut editor.doc, 48, 48);
         assert!(f0_px[3] > 0.2);
+    }
+
+    #[test]
+    fn editor_state_headless_poll_file_dialog_rejects_mismatched_extension() {
+        let Some((_guard, device, queue, mut pipe, mut editor)) = setup_headless_editor_256()
+        else {
+            return;
+        };
+        let mut ctx = EditorGpuCtx::headless(&device, &queue, &mut pipe, [256, 256]);
+        editor.pending_dialog = Some(PendingDialog::resolved_for_test(
+            DialogKind::OpenSlop,
+            Ok(Some(std::path::PathBuf::from("notes.txt"))),
+        ));
+        assert!(editor.poll_file_dialog(&mut ctx));
+        assert!(editor.pending_dialog.is_none());
+        let msg = editor
+            .studio
+            .status_message
+            .as_deref()
+            .expect("mismatched extension must report status error");
+        assert!(msg.contains("Unsupported file type"), "got: {msg}");
     }
 }

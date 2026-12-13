@@ -14,7 +14,7 @@ use paint_core::wet_paint::BrushPresetParams;
 use paint_pigment::{BetweenColorPicker, ColorMixer, DefaultColorMixer, LinearRgba, MixMode};
 use rulers_3d::{Camera3D, GuideKind, Mesh3D, PerspectiveMode, PerspectiveRuler, SymmetryMode};
 
-use crate::native_dialog::DialogKind;
+use crate::native_dialog::{DialogKind, DialogMode};
 use crate::profiling::ProfilerSnapshot;
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::TAU;
@@ -1000,14 +1000,12 @@ impl StudioState {
                 .to_string();
             (parent.to_path_buf(), fname)
         } else {
-            let fallback_name = match kind {
-                DialogKind::SaveSlop => "project.slop",
-                DialogKind::Save3dSlop => "model.3dslop",
-                DialogKind::SaveGif => "turntable.gif",
-                DialogKind::SavePsd => "artwork.psd",
-                DialogKind::SavePng | DialogKind::Save3dRenderPng => "artwork.png",
-                DialogKind::ExportLayersZip => "layers.zip",
-                _ => p.file_name().and_then(|s| s.to_str()).unwrap_or(""),
+            let spec = kind.spec();
+            let fallback_name = match spec.mode {
+                DialogMode::SaveFile => spec.default_name,
+                DialogMode::OpenFile | DialogMode::Directory => {
+                    p.file_name().and_then(|s| s.to_str()).unwrap_or("")
+                }
             };
             (fallback_dir, fallback_name.to_string())
         };
@@ -8256,44 +8254,10 @@ fn draw_file_browser_modal(ctx: &egui::Context, state: &mut StudioState, actions
     let w = (screen.width() - 28.0).clamp(260.0, 520.0);
     let h = (screen.height() - 36.0).clamp(240.0, 440.0);
 
-    let title = match modal.kind {
-        DialogKind::OpenBrush => "Import Brush (.abr/.sut/.brush)",
-        DialogKind::OpenBrushTipImage => "Custom Brush Tip Image (.png/.jpg/.webp/.bmp)",
-        DialogKind::OpenBrushGrainImage => "Custom Brush Grain Image (.png/.jpg/.webp/.bmp)",
-        DialogKind::PickBrushDir => "Select Procreate Brush Folder",
-        DialogKind::OpenPsd => "Open PSD",
-        DialogKind::SavePsd => "Save PSD",
-        DialogKind::OpenAseprite => "Import Aseprite (.aseprite/.ase)",
-        DialogKind::SavePng => "Export PNG",
-        DialogKind::OpenSlop => "Open .slop Project",
-        DialogKind::SaveSlop => "Save .slop Project",
-        DialogKind::ExportLayersZip => "Export Layers (.zip)",
-        DialogKind::OpenModel3d => "Import 3D Model (.obj/.fbx)",
-        DialogKind::Open3dSlop => "Open .3dslop Texture Project",
-        DialogKind::Save3dSlop => "Save .3dslop Texture Project",
-        DialogKind::New3dSlopModel => "Pick .obj/.fbx Model for .3dslop",
-        DialogKind::SaveGif => "Export 3D Turntable GIF",
-        DialogKind::Save3dRenderPng => "Export 3D Render PNG",
-        DialogKind::PickAnimDir => "Select Animation Folder",
-        DialogKind::ImportCanvasImage => "Import Image Layer (.png/.jpg)",
-        DialogKind::OpenReferenceImage => "Open Reference Image (.png/.jpg)",
-        DialogKind::OpenCanvasBgTexture => "Canvas Background Texture (.png/.jpg/.webp/.bmp)",
-        DialogKind::OpenFontFile => "Open Font (.ttf/.otf/.ttc/.otc)",
-    };
-    let is_save = matches!(
-        modal.kind,
-        DialogKind::SavePsd
-            | DialogKind::SavePng
-            | DialogKind::SaveSlop
-            | DialogKind::Save3dSlop
-            | DialogKind::SaveGif
-            | DialogKind::Save3dRenderPng
-            | DialogKind::ExportLayersZip
-    );
-    let is_dir_pick = matches!(
-        modal.kind,
-        DialogKind::PickBrushDir | DialogKind::PickAnimDir
-    );
+    let spec = modal.kind.spec();
+    let title = spec.title;
+    let is_save = spec.mode == DialogMode::SaveFile;
+    let is_dir_pick = spec.mode == DialogMode::Directory;
 
     let mut close_modal = false;
     let mut picked_path: Option<PathBuf> = None;
@@ -8413,8 +8377,16 @@ fn draw_file_browser_modal(ctx: &egui::Context, state: &mut StudioState, actions
             });
         });
 
-    if let Some(path) = picked_path {
-        let p_str = path.display().to_string();
+    if let Some(raw_path) = picked_path {
+        let valid_path = match modal.kind.validate_picked_path(raw_path) {
+            Ok(p) => p,
+            Err(err) => {
+                modal.error = Some(err.to_string());
+                state.file_browser = Some(modal);
+                return;
+            }
+        };
+        let p_str = valid_path.display().to_string();
         match modal.kind {
             DialogKind::OpenBrush | DialogKind::PickBrushDir => {
                 actions.import_brush = Some(p_str);
@@ -8456,42 +8428,7 @@ fn draw_file_browser_modal(ctx: &egui::Context, state: &mut StudioState, actions
 }
 
 fn file_matches_dialog_kind(kind: DialogKind, path: &std::path::Path) -> bool {
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(str::to_ascii_lowercase);
-    match kind {
-        DialogKind::OpenBrush => {
-            matches!(ext.as_deref(), Some("abr" | "sut" | "brush" | "brushset"))
-        }
-        DialogKind::OpenBrushTipImage | DialogKind::OpenBrushGrainImage => {
-            matches!(
-                ext.as_deref(),
-                Some("png" | "jpg" | "jpeg" | "webp" | "bmp")
-            )
-        }
-        DialogKind::OpenPsd | DialogKind::SavePsd => matches!(ext.as_deref(), Some("psd")),
-        DialogKind::OpenAseprite => matches!(ext.as_deref(), Some("aseprite" | "ase" | "aesprite")),
-        DialogKind::SavePng | DialogKind::Save3dRenderPng => matches!(ext.as_deref(), Some("png")),
-        DialogKind::SaveGif => matches!(ext.as_deref(), Some("gif")),
-        DialogKind::OpenSlop | DialogKind::SaveSlop => matches!(ext.as_deref(), Some("slop")),
-        DialogKind::ExportLayersZip => matches!(ext.as_deref(), Some("zip")),
-        DialogKind::OpenModel3d | DialogKind::New3dSlopModel => {
-            matches!(ext.as_deref(), Some("obj" | "fbx"))
-        }
-        DialogKind::Open3dSlop | DialogKind::Save3dSlop => matches!(ext.as_deref(), Some("3dslop")),
-        DialogKind::ImportCanvasImage | DialogKind::OpenReferenceImage => {
-            matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg"))
-        }
-        DialogKind::OpenCanvasBgTexture => {
-            matches!(
-                ext.as_deref(),
-                Some("png" | "jpg" | "jpeg" | "webp" | "bmp")
-            )
-        }
-        DialogKind::OpenFontFile => matches!(ext.as_deref(), Some("ttf" | "otf" | "ttc" | "otc")),
-        DialogKind::PickBrushDir | DialogKind::PickAnimDir => false,
-    }
+    kind.matches_extension(path)
 }
 
 fn draw_profiler_hud(ctx: &egui::Context, state: &mut StudioState, prof: &ProfilerSnapshot) {
