@@ -2,7 +2,7 @@
 
 - **Current Phase:** Audit Remediation & Architecture Hardening (2026-12-12 Review, Batches 1–13)
 - **Current Batch:** Pending Batch 2 (`audit/batch-2`)
-- **Last Clean Commit:** `86df6cd` (`audit/batch-1`, Batch 1 complete; `cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace`: 233 passed / 1 ignored)
+- **Last Clean Commit:** `c454d7e` (`audit/batch-1`, Batch 1 + desktop `RightPanelMode` docking; `cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace`: 234 passed / 1 ignored)
 
 ## Completed Foundation (Phases 0–7)
 - [x] **Phases 0–7:** Workspace crates (`paint_core`, `paint_pigment`, `brush_io`, `tools_engine`, `layer_psd`, `anim_timeline`, `rulers_3d`, `app_shell`), Kubelka-Munk 8-band mixer, core tools + undo, `.abr`/`.sut`/`.psd`, timeline, perspective rulers + `.obj`/`.fbx` bone posing, and 5-platform shell.
@@ -57,7 +57,8 @@
 
 ## Active Blockers & Next Action
 - **Blockers:** None.
-- **Next command / batch:** Start `audit/batch-2` (Batch 2 — `TileGrid` owns tile lifecycle & dirty protocol); Batch 1 gate on `audit/batch-1` (`86df6cd`) passed (`cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace`: 233 passed / 0 failed / 1 ignored).
+- **Next command / batch:** Start `audit/batch-2` (Batch 2 — `TileGrid` owns tile lifecycle & dirty protocol); `audit/batch-1` (`c454d7e`) passed (`cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace`: 234 passed / 0 failed / 1 ignored).
+- **Note:** Desktop non-compact right panels (`RightPanelMode::{Docked, Floating, Collapsed}`) added on `StudioState.{color_panel_mode, layers_panel_mode}` and persisted in `SLOPWS1` workspace layout (`color_panel_mode`, `layers_panel_mode`).
 - **Note:** Phase D locked contracts: `tools_engine::{TextRasterizer, TextBoxSpec, TextAlign, TextCommit, TextLayout (incl. `caret_positions`), ToolsError}`; `Layer::text_data`; `.slop` v2 flag `V2_HEADER_HAS_TEXT` (0x02) + font-table section (hash-verified, deflate); `anim_timeline::slop_font_asset_id`; `app_shell::text_session::ActiveTextSession`; bundled fallback font `app_shell/src/fonts/DejaVuSans.ttf` (`DEFAULT_TEXT_FONT_BYTES`); `T` = Text, `Ctrl+T` = Transform.
 - **Note:** Phase B v2 asset table (`anim_timeline/src/project_v2.rs`: `AssetTable`, FNV-1a-64, planar f16/RGBA8 helpers) is reusable infrastructure for embedded texture blobs (used by C.2 tiled background).
 - **Note:** C.2 background contract locked: `CanvasBackground` in `paint_core` (modes 0=checkerboard/1=solid/2=tiled), `Document.background` is the source of truth propagated to all `frame_docs`; GPU bg texture at `canvas_compose` group-1 bindings 2/3; `.slop` v2 flag `V2_HEADER_HAS_BACKGROUND` (0x01) gates persistence.
