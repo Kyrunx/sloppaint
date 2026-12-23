@@ -1191,21 +1191,11 @@ impl PaintGpuPipeline {
             self.ensure_layer_tile(device, queue, layer_id, coord, grid);
         }
 
-        let dab_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("dab_batch_buf"),
-            contents: bytemuck::cast_slice(dabs),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
         let padded_shapes: Vec<DabShapeGpu> = if shapes.len() == dabs.len() {
             shapes.to_vec()
         } else {
             vec![[0.0, 1.0, 0.0, 0.0]; dabs.len()]
         };
-        let shape_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("dab_shape_buf"),
-            contents: bytemuck::cast_slice(&padded_shapes),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
 
         let mut flags = u32::from(opts.alpha_lock);
         if opts.grain_moving {
@@ -1222,15 +1212,78 @@ impl PaintGpuPipeline {
             label: Some("paint_dab_encoder"),
         });
         let wg = TILE_SIZE / 8;
+        let single_tile = touched.len() == 1;
+        let shared_dab_buf = if single_tile {
+            Some(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("dab_batch_buf"),
+                    contents: bytemuck::cast_slice(dabs),
+                    usage: wgpu::BufferUsages::STORAGE,
+                }),
+            )
+        } else {
+            None
+        };
+        let shared_shape_buf = if single_tile {
+            Some(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("dab_shape_buf"),
+                    contents: bytemuck::cast_slice(&padded_shapes),
+                    usage: wgpu::BufferUsages::STORAGE,
+                }),
+            )
+        } else {
+            None
+        };
 
         for &coord in &touched {
             let Some(gpu_tile) = self.layer_tiles.get(&(layer_id, coord)) else {
                 continue;
             };
+            let ox = (coord.x * TILE_SIZE as i32) as f32;
+            let oy = (coord.y * TILE_SIZE as i32) as f32;
+            let tile_max_x = ox + TILE_SIZE as f32;
+            let tile_max_y = oy + TILE_SIZE as f32;
+
+            let owned_bufs;
+            let (dab_buf_ref, shape_buf_ref, tile_dab_count) =
+                if let (Some(db), Some(sb)) = (&shared_dab_buf, &shared_shape_buf) {
+                    (db, sb, dabs.len() as u32)
+                } else {
+                    let mut tile_dabs = Vec::new();
+                    let mut tile_shapes = Vec::new();
+                    for (dab, shape) in dabs.iter().zip(padded_shapes.iter()) {
+                        let r = dab.radius.max(0.0);
+                        if dab.pos[0] + r >= ox
+                            && dab.pos[0] - r <= tile_max_x
+                            && dab.pos[1] + r >= oy
+                            && dab.pos[1] - r <= tile_max_y
+                        {
+                            tile_dabs.push(*dab);
+                            tile_shapes.push(*shape);
+                        }
+                    }
+                    if tile_dabs.is_empty() {
+                        continue;
+                    }
+                    let count = tile_dabs.len() as u32;
+                    let db = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("dab_batch_buf"),
+                        contents: bytemuck::cast_slice(&tile_dabs),
+                        usage: wgpu::BufferUsages::STORAGE,
+                    });
+                    let sb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("dab_shape_buf"),
+                        contents: bytemuck::cast_slice(&tile_shapes),
+                        usage: wgpu::BufferUsages::STORAGE,
+                    });
+                    owned_bufs = (db, sb);
+                    (&owned_bufs.0, &owned_bufs.1, count)
+                };
             let params = DabBatchParams {
                 tile_origin_x: coord.x * TILE_SIZE as i32,
                 tile_origin_y: coord.y * TILE_SIZE as i32,
-                dab_count: dabs.len() as u32,
+                dab_count: tile_dab_count,
                 flags,
                 tip_width: self.tip_width,
                 tip_height: self.tip_height,
@@ -1256,7 +1309,7 @@ impl PaintGpuPipeline {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: dab_buf.as_entire_binding(),
+                        resource: dab_buf_ref.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
@@ -1276,7 +1329,7 @@ impl PaintGpuPipeline {
                     },
                     wgpu::BindGroupEntry {
                         binding: 6,
-                        resource: shape_buf.as_entire_binding(),
+                        resource: shape_buf_ref.as_entire_binding(),
                     },
                 ],
             });

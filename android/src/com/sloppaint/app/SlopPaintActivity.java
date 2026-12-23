@@ -10,6 +10,7 @@ import android.os.Bundle;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.util.Log;
+import android.view.MotionEvent;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -61,6 +62,49 @@ public class SlopPaintActivity extends NativeActivity {
         String contentUri,
         String errorMessage
     );
+
+    private static native void nativeOnStylusTilt(
+        float tiltRad,
+        float orientationRad,
+        boolean active
+    );
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent ev) {
+        if (ev != null) {
+            int action = ev.getActionMasked();
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                nativeOnStylusTilt(0f, 0f, false);
+            } else {
+                int idx = ev.getActionIndex();
+                int ptrCount = ev.getPointerCount();
+                int bestIdx = -1;
+                if (idx >= 0 && idx < ptrCount) {
+                    int tt = ev.getToolType(idx);
+                    if (tt == MotionEvent.TOOL_TYPE_STYLUS || tt == MotionEvent.TOOL_TYPE_ERASER) {
+                        bestIdx = idx;
+                    }
+                }
+                if (bestIdx < 0) {
+                    for (int i = 0; i < ptrCount; i++) {
+                        int tt = ev.getToolType(i);
+                        if (tt == MotionEvent.TOOL_TYPE_STYLUS || tt == MotionEvent.TOOL_TYPE_ERASER) {
+                            bestIdx = i;
+                            break;
+                        }
+                    }
+                }
+                if (bestIdx >= 0) {
+                    float tiltRad = ev.getAxisValue(MotionEvent.AXIS_TILT, bestIdx);
+                    float orientRad = ev.getAxisValue(MotionEvent.AXIS_ORIENTATION, bestIdx);
+                    nativeOnStylusTilt(tiltRad, orientRad, true);
+                } else if (action == MotionEvent.ACTION_DOWN) {
+                    nativeOnStylusTilt(0f, 0f, false);
+                }
+            }
+        }
+        return super.dispatchTouchEvent(ev);
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {

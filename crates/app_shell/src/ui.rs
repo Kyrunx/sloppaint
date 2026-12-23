@@ -1098,6 +1098,14 @@ fn draw_options_menu_contents(
         state.view.show_preferences_window = true;
         ui.close();
     }
+    if ui.button("Home / Launcher...").clicked() {
+        state.view.show_home_screen = true;
+        ui.close();
+    }
+    if ui.button("Shortcuts & Controls").clicked() {
+        state.view.show_shortcuts_help = true;
+        ui.close();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1119,7 +1127,7 @@ fn draw_top_bar(
     } else if portrait_non_mobile {
         egui::Margin::symmetric(8, 4)
     } else {
-        egui::Margin::symmetric(12, 6)
+        egui::Margin::symmetric(14, 7)
     };
     let t = active_theme();
     let frame = egui::Frame::new()
@@ -1230,6 +1238,9 @@ fn draw_top_bar(
             if portrait_non_mobile {
                 ui.spacing_mut().item_spacing.x = 3.5;
                 ui.spacing_mut().button_padding = egui::vec2(5.5, 3.0);
+            } else {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
             }
             ui.horizontal(|ui| {
                 if portrait_non_mobile {
@@ -1277,22 +1288,6 @@ fn draw_top_bar(
                 {
                     state.view.show_preferences_window = !state.view.show_preferences_window;
                 }
-
-                ui.menu_button(if portrait_non_mobile { "?" } else { "Help" }, |ui| {
-                    if ui.button("Home / Launcher...").clicked() {
-                        state.view.show_home_screen = true;
-                        ui.close();
-                    }
-                    if ui.button("Preferences...  Ctrl+,").clicked() {
-                        state.view.show_preferences_window = true;
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("Shortcuts & Controls").clicked() {
-                        state.view.show_shortcuts_help = true;
-                        ui.close();
-                    }
-                });
 
                 if portrait_non_mobile {
                     // Compressed portrait non-mobile strip bounded inside remaining width so right actions never collide with left menus.
@@ -1565,15 +1560,6 @@ fn draw_top_bar(
                                 .small()
                                 .color(t.text_muted),
                         );
-                        if let Some(msg) = state.readback().toast().current() {
-                            ui.separator();
-                            let msg_col = if state.readback().toast().is_error() {
-                                ERROR_TEXT
-                            } else {
-                                t.text_muted
-                            };
-                            ui.label(egui::RichText::new(msg).small().color(msg_col));
-                        }
                     });
                 }
             });
@@ -1590,11 +1576,11 @@ fn emit_palette_toast(actions: &mut UiActions, toast: Option<String>) {
 
 fn draw_left_tool_dock(ctx: &egui::Context, state: &mut StudioState, actions: &mut UiActions) {
     egui::Area::new(egui::Id::unique("sloppaint_left_dock"))
-        .fixed_pos(egui::pos2(14.0, 56.0))
+        .fixed_pos(egui::pos2(14.0, 60.0))
         .show(ctx, |ui| {
             dock_card_frame(6, 8).show(ui, |ui| {
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 5.0);
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 6.0);
                     let dock_tools = [
                         (ToolKind::Transform, "Transform (Ctrl+T)"),
                         (ToolKind::Brush, "Brush (B)"),
@@ -2158,13 +2144,13 @@ fn draw_right_panels(
     if any_docked {
         let dock_offset_x = if any_collapsed { -62.0 } else { -10.0 };
         egui::Area::new(egui::Id::unique("sloppaint_right_column"))
-            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(dock_offset_x, 46.0))
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(dock_offset_x, 48.0))
             .show(ctx, |ui| {
-                ui.set_max_width(230.0);
+                ui.set_max_width(256.0);
                 ui.set_max_height(max_h);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing =
-                        egui::vec2(0.0, if compact_right { 5.0 } else { 7.0 });
+                        egui::vec2(0.0, if compact_right { 6.0 } else { 9.0 });
                     if state.view.color_panel_mode == RightPanelMode::Docked {
                         draw_color_card_ex(ui, state, actions, true);
                     }
@@ -2188,8 +2174,8 @@ fn draw_right_panels(
             ctx,
             StudioWindowSpec {
                 title: "Color & Palettes",
-                width: 232.0,
-                max_width: 240.0,
+                width: 256.0,
+                max_width: 264.0,
                 default_pos: Some([default_x, 56.0]),
                 resizable: false,
                 scroll_salt_and_height: None,
@@ -2216,8 +2202,8 @@ fn draw_right_panels(
             ctx,
             StudioWindowSpec {
                 title: "Layers",
-                width: 232.0,
-                max_width: 240.0,
+                width: 256.0,
+                max_width: 264.0,
                 default_pos: Some([default_x, default_y]),
                 resizable: false,
                 scroll_salt_and_height: None,
@@ -2256,7 +2242,7 @@ fn draw_color_card_contents(
     actions: &mut UiActions,
     allow_dock_controls: bool,
 ) {
-    let card_w = ui.available_width().clamp(186.0, 214.0);
+    let card_w = ui.available_width().clamp(212.0, 240.0);
     ui.set_width(card_w);
     ui.spacing_mut().item_spacing.y = 2.5;
     ui.horizontal(|ui| {
@@ -3090,9 +3076,9 @@ fn draw_layers_card_contents(
     scroll_max_h: f32,
     allow_dock_controls: bool,
 ) {
-    let card_w = ui.available_width().clamp(186.0, 214.0);
+    let card_w = ui.available_width().clamp(212.0, 240.0);
     ui.set_width(card_w);
-    ui.spacing_mut().item_spacing.y = 3.0;
+    ui.spacing_mut().item_spacing.y = 5.0;
     ui.horizontal(|ui| {
         ui.label(brand_rich("Layers", 14.0));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3106,13 +3092,6 @@ fn draw_layers_card_contents(
             {
                 doc.value_check_overlay = !doc.value_check_overlay;
                 actions.recomposite_all = true;
-            }
-            if ui
-                .small_button("ZIP")
-                .on_hover_text("Export included layers as separate PNGs in a .zip archive")
-                .clicked()
-            {
-                actions.export_layers_zip_dialog = true;
             }
         });
     });
@@ -3189,6 +3168,8 @@ fn draw_layers_card_contents(
         pending_drop: None,
         open_context: None,
         toggle_visible: None,
+        toggle_collapse: None,
+        collapsed_groups: state.view.collapsed_groups.clone(),
         compact_ui,
         ptr_pos,
         sec_clicked,
@@ -3217,6 +3198,11 @@ fn draw_layers_card_contents(
         actions
             .layer_commands
             .push(LayerCommand::ToggleVisible { id: vis_id });
+    }
+    if let Some(grp_id) = drag_ui.toggle_collapse
+        && !state.view.collapsed_groups.remove(&grp_id)
+    {
+        state.view.collapsed_groups.insert(grp_id);
     }
     state.view.layer_drag_source = drag_ui.drag_source;
     if let Some((ctx_id, ctx_pos)) = drag_ui.open_context {
@@ -3318,6 +3304,32 @@ fn draw_layers_card_contents(
                     },
                 });
         }
+        let active_is_group = doc
+            .find_layer(doc.active_layer)
+            .is_some_and(|l| matches!(l.kind, LayerKind::Group { .. }));
+        let can_merge = active_is_group
+            || doc
+                .layer_parent_and_index(doc.active_layer)
+                .is_some_and(|(_, idx)| idx > 0);
+        if ui
+            .add_enabled(can_merge, egui::Button::new("Mrg").small())
+            .on_hover_text(if active_is_group {
+                "Merge group into a single raster layer"
+            } else {
+                "Merge active layer down onto layer below"
+            })
+            .clicked()
+        {
+            if active_is_group {
+                actions.layer_commands.push(LayerCommand::MergeGroup {
+                    id: doc.active_layer,
+                });
+            } else {
+                actions.layer_commands.push(LayerCommand::MergeDown {
+                    id: doc.active_layer,
+                });
+            }
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .small_button("v")
@@ -3353,6 +3365,8 @@ struct LayerDragUiState {
     pending_drop: Option<LayerDropZone>,
     open_context: Option<(LayerId, [f32; 2])>,
     toggle_visible: Option<LayerId>,
+    toggle_collapse: Option<LayerId>,
+    collapsed_groups: HashSet<LayerId>,
     compact_ui: bool,
     ptr_pos: Option<egui::Pos2>,
     sec_clicked: bool,
@@ -3424,7 +3438,7 @@ fn draw_layer_rows(
             .fill(row_fill)
             .stroke(row_stroke)
             .corner_radius(egui::CornerRadius::same(RADIUS_INNER))
-            .inner_margin(egui::Margin::symmetric(6, 4))
+            .inner_margin(egui::Margin::symmetric(8, 5))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     if indent > 0 {
@@ -3434,6 +3448,28 @@ fn draw_layer_rows(
                         .on_hover_text("Drag to reorder or drop onto another layer to group");
                     if grip_resp.drag_started() {
                         drag_ui.drag_source = Some(layer.id);
+                    }
+
+                    let is_group = matches!(layer.kind, LayerKind::Group { .. });
+                    let is_collapsed = is_group && drag_ui.collapsed_groups.contains(&layer.id);
+                    if is_group {
+                        let arrow = if is_collapsed { "▸" } else { "▾" };
+                        let tip = if is_collapsed {
+                            "Expand group"
+                        } else {
+                            "Minimize group"
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new(arrow).size(11.0))
+                                    .frame(false)
+                                    .min_size(egui::vec2(16.0, 18.0)),
+                            )
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            drag_ui.toggle_collapse = Some(layer.id);
+                        }
                     }
 
                     // Thumbnail (checkerboard + sampled TileGrid preview).
@@ -3457,7 +3493,13 @@ fn draw_layer_rows(
                         LayerKind::Adjustment(_) => "[Adj] ",
                     };
                     let lock_tag = if layer.alpha_lock { " [L]" } else { "" };
-                    let label = format!("{prefix}{}{lock_tag}", layer.name);
+                    let count_tag = match &layer.kind {
+                        LayerKind::Group { children } if is_collapsed => {
+                            format!(" ({})", children.len())
+                        }
+                        _ => String::new(),
+                    };
+                    let label = format!("{prefix}{}{count_tag}{lock_tag}", layer.name);
                     let label_sense = if drag_ui.compact_ui {
                         egui::Sense::click()
                     } else {
@@ -3600,7 +3642,9 @@ fn draw_layer_rows(
             }
         }
 
-        if let LayerKind::Group { children } = &layer.kind {
+        if let LayerKind::Group { children } = &layer.kind
+            && !drag_ui.collapsed_groups.contains(&layer.id)
+        {
             draw_layer_rows(
                 ctx,
                 doc_size,
@@ -3625,14 +3669,22 @@ fn draw_layer_context_menu(
     let Some((target_id, anchor_xy, opened_frame)) = state.view.layer_context_menu else {
         return;
     };
-    let Some((layer_name, is_locked, is_clipped)) = doc
-        .find_layer(target_id)
-        .map(|l| (l.name.clone(), l.alpha_lock, l.clipping_mask))
-    else {
+    let Some((layer_name, is_locked, is_clipped, is_group)) = doc.find_layer(target_id).map(|l| {
+        (
+            l.name.clone(),
+            l.alpha_lock,
+            l.clipping_mask,
+            matches!(l.kind, LayerKind::Group { .. }),
+        )
+    }) else {
         state.view.layer_context_menu = None;
         state.view.layer_rename_target = None;
         return;
     };
+    let can_merge_down = doc
+        .layer_parent_and_index(target_id)
+        .is_some_and(|(_, idx)| idx > 0);
+    let is_collapsed = is_group && state.view.collapsed_groups.contains(&target_id);
 
     let screen = ctx.content_rect();
     let menu_w = 186.0f32;
@@ -3740,6 +3792,49 @@ fn draw_layer_context_menu(
                     actions
                         .layer_commands
                         .push(LayerCommand::ToggleAlphaLock { id: target_id });
+                    close_menu = true;
+                }
+                if is_group {
+                    let grp_toggle = if is_collapsed {
+                        "Expand Group"
+                    } else {
+                        "Minimize Group"
+                    };
+                    if ui
+                        .add_sized([ui.available_width(), 24.0], egui::Button::new(grp_toggle))
+                        .clicked()
+                    {
+                        if !state.view.collapsed_groups.remove(&target_id) {
+                            state.view.collapsed_groups.insert(target_id);
+                        }
+                        close_menu = true;
+                    }
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), 24.0],
+                            egui::Button::new("Merge Group"),
+                        )
+                        .clicked()
+                    {
+                        actions
+                            .layer_commands
+                            .push(LayerCommand::MergeGroup { id: target_id });
+                        close_menu = true;
+                    }
+                }
+                if ui
+                    .add_enabled_ui(can_merge_down, |ui| {
+                        ui.add_sized(
+                            [ui.available_width(), 24.0],
+                            egui::Button::new("Merge Down"),
+                        )
+                    })
+                    .inner
+                    .clicked()
+                {
+                    actions
+                        .layer_commands
+                        .push(LayerCommand::MergeDown { id: target_id });
                     close_menu = true;
                 }
                 if ui
@@ -5214,8 +5309,8 @@ fn draw_brush_editor_contents(
     ui.horizontal(|ui| {
         let mut selected_opt = None;
         egui::ComboBox::from_id_salt("brush_editor_preset_combo")
-            .width((panel_w - 172.0).max(68.0))
-            .selected_text(active_name)
+            .width((panel_w - 208.0).max(56.0))
+            .selected_text(&active_name)
             .show_ui(ui, |ui| {
                 for (idx, preset) in state.presets.iter().enumerate() {
                     if ui
@@ -5228,6 +5323,14 @@ fn draw_brush_editor_contents(
             });
         if let Some(idx) = selected_opt {
             actions.select_brush_preset = Some(idx);
+        }
+        if let Some(idx) = state.active_preset
+            && ui
+                .small_button("Ren")
+                .on_hover_text("Rename active brush preset")
+                .clicked()
+        {
+            state.view.brush_rename_target = Some((idx, active_name.clone()));
         }
         if ui
             .small_button("Save")
@@ -5267,6 +5370,42 @@ fn draw_brush_editor_contents(
         }
     });
 
+    if let Some((target_idx, _)) = state.view.brush_rename_target.clone() {
+        let mut commit = false;
+        let mut cancel = false;
+        let mut new_name = String::new();
+        ui.horizontal(|ui| {
+            if let Some((_, buf)) = &mut state.view.brush_rename_target {
+                let edit = ui.add(
+                    egui::TextEdit::singleline(buf)
+                        .desired_width((panel_w - 98.0).max(80.0))
+                        .hint_text("Brush name"),
+                );
+                if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    commit = true;
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    cancel = true;
+                }
+                if ui.small_button("OK").clicked() {
+                    commit = true;
+                }
+                if ui.small_button("Cancel").clicked() {
+                    cancel = true;
+                }
+                new_name = buf.clone();
+            }
+        });
+        if commit {
+            if !new_name.trim().is_empty() {
+                actions.rename_brush_preset = Some((target_idx, new_name));
+            }
+            state.view.brush_rename_target = None;
+        } else if cancel {
+            state.view.brush_rename_target = None;
+        }
+    }
+
     // Clean sub-tabs keeping Brush Editor compact while preserving every PS/CSP/Procreate control.
     ui.horizontal_wrapped(|ui| {
         ui.selectable_value(
@@ -5288,6 +5427,16 @@ fn draw_brush_editor_contents(
             &mut state.view.brush_editor_tab,
             BrushEditorTab::ColorGrain,
             "Wet/Grain",
+        );
+        ui.selectable_value(
+            &mut state.view.brush_editor_tab,
+            BrushEditorTab::Pressure,
+            "Pressure",
+        );
+        ui.selectable_value(
+            &mut state.view.brush_editor_tab,
+            BrushEditorTab::Tilt,
+            "Tilt",
         );
         ui.selectable_value(
             &mut state.view.brush_editor_tab,
@@ -5462,15 +5611,6 @@ fn draw_brush_editor_contents(
                 ui.checkbox(&mut state.brush_dynamics.grain_invert, "Invert");
             });
             ui.separator();
-            ui.add(
-                egui::Slider::new(&mut state.brush.pressure_size_curve, 0.1..=2.5)
-                    .text("Size Curve"),
-            );
-            ui.add(
-                egui::Slider::new(&mut state.brush.pressure_flow_curve, 0.1..=2.5)
-                    .text("Flow Curve"),
-            );
-            ui.separator();
             ui.horizontal(|ui| {
                 if ui
                     .small_button("Load Grain Image…")
@@ -5487,6 +5627,133 @@ fn draw_brush_editor_contents(
                     .clicked()
                 {
                     actions.reset_brush_grain = true;
+                }
+            });
+        }
+        BrushEditorTab::Pressure => {
+            ui.horizontal(|ui| {
+                for (ch, label) in [
+                    (PressureChannel::Size, "Size"),
+                    (PressureChannel::Opacity, "Opacity"),
+                    (PressureChannel::Flow, "Flow"),
+                    (PressureChannel::Pickup, "Pickup"),
+                ] {
+                    ui.selectable_value(&mut state.view.active_pressure_channel, ch, label);
+                }
+            });
+            ui.add_space(4.0);
+            let curve = match state.view.active_pressure_channel {
+                PressureChannel::Size => &mut state.brush_dynamics.pressure_curves.size,
+                PressureChannel::Opacity => &mut state.brush_dynamics.pressure_curves.opacity,
+                PressureChannel::Flow => &mut state.brush_dynamics.pressure_curves.flow,
+                PressureChannel::Pickup => &mut state.brush_dynamics.pressure_curves.pickup,
+            };
+            draw_pressure_curve_editor(ui, curve, (panel_w - 8.0).max(160.0));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.small_button("Linear").clicked() {
+                    *curve = paint_core::PressureCurve::linear();
+                }
+                if ui.small_button("Soft").clicked() {
+                    *curve = paint_core::PressureCurve::from_gamma(0.5);
+                }
+                if ui.small_button("Hard").clicked() {
+                    *curve = paint_core::PressureCurve::from_gamma(2.0);
+                }
+                if ui.small_button("Flat").clicked() {
+                    *curve = paint_core::PressureCurve::flat_one();
+                }
+            });
+            ui.small(
+                egui::RichText::new("Drag any handle to shape response (X: pressure, Y: output)")
+                    .color(TEXT_MUTED),
+            );
+        }
+        BrushEditorTab::Tilt => {
+            let tilt = &mut state.brush_dynamics.tilt;
+            ui.checkbox(&mut tilt.enabled, "Enable Stylus Tilt");
+            ui.separator();
+            ui.add_enabled_ui(tilt.enabled, |ui| {
+                ui.label(
+                    egui::RichText::new("Tilt Altitude")
+                        .strong()
+                        .small()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add(
+                    egui::Slider::new(&mut tilt.altitude_angle_deg, 5.0..=90.0)
+                        .text("Tilt Angle °"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut tilt.altitude_size, -1.0..=2.0)
+                        .text("Size")
+                        .custom_formatter(|v, _| format!("{:+.0}%", v * 100.0)),
+                );
+                ui.add(
+                    egui::Slider::new(&mut tilt.altitude_opacity, -1.0..=1.0)
+                        .text("Opacity")
+                        .custom_formatter(|v, _| format!("{:+.0}%", v * 100.0)),
+                );
+                ui.add(
+                    egui::Slider::new(&mut tilt.altitude_roundness, 0.0..=1.0)
+                        .text("Roundness")
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                );
+                ui.add(
+                    egui::Slider::new(&mut tilt.altitude_hardness, -1.0..=1.0)
+                        .text("Hardness")
+                        .custom_formatter(|v, _| format!("{:+.0}%", v * 100.0)),
+                );
+                ui.separator();
+                ui.label(
+                    egui::RichText::new("Tilt Azimuth")
+                        .strong()
+                        .small()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.checkbox(&mut tilt.azimuth_follow, "Follow Azimuth");
+                ui.add_enabled_ui(tilt.azimuth_follow, |ui| {
+                    ui.add(
+                        egui::Slider::new(&mut tilt.azimuth_offset_deg, -180.0..=180.0)
+                            .text("Offset °"),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut tilt.azimuth_strength, 0.0..=1.0)
+                            .text("Strength")
+                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                    );
+                });
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.small_button("Pencil Shade").clicked() {
+                    *tilt = paint_core::BrushTiltSettings {
+                        enabled: true,
+                        altitude_angle_deg: 55.0,
+                        altitude_size: 1.4,
+                        altitude_opacity: -0.45,
+                        altitude_roundness: 0.55,
+                        altitude_hardness: -0.45,
+                        azimuth_follow: true,
+                        azimuth_offset_deg: 0.0,
+                        azimuth_strength: 1.0,
+                    };
+                }
+                if ui.small_button("Calligraphy").clicked() {
+                    *tilt = paint_core::BrushTiltSettings {
+                        enabled: true,
+                        altitude_angle_deg: 70.0,
+                        altitude_size: 0.35,
+                        altitude_opacity: 0.0,
+                        altitude_roundness: 0.75,
+                        altitude_hardness: 0.0,
+                        azimuth_follow: true,
+                        azimuth_offset_deg: 35.0,
+                        azimuth_strength: 1.0,
+                    };
+                }
+                if ui.small_button("Reset").clicked() {
+                    *tilt = paint_core::BrushTiltSettings::default();
                 }
             });
         }
@@ -5512,7 +5779,7 @@ fn draw_brush_editor_contents(
                             })
                             .unwrap_or_default();
                         ui.horizontal(|ui| {
-                            ui.allocate_ui(egui::vec2((panel_w - 36.0).max(140.0), 20.0), |ui| {
+                            ui.allocate_ui(egui::vec2((panel_w - 72.0).max(110.0), 20.0), |ui| {
                                 if ui
                                     .add(
                                         egui::Button::selectable(
@@ -5526,6 +5793,13 @@ fn draw_brush_editor_contents(
                                     actions.select_brush_preset = Some(idx);
                                 }
                             });
+                            if ui
+                                .small_button("Ren")
+                                .on_hover_text("Rename preset")
+                                .clicked()
+                            {
+                                state.view.brush_rename_target = Some((idx, preset.name.clone()));
+                            }
                             if ui
                                 .small_button("x")
                                 .on_hover_text("Delete preset")
@@ -5572,6 +5846,111 @@ fn draw_brush_editor_contents(
                 }
             });
         }
+    }
+}
+
+fn draw_pressure_curve_editor(ui: &mut egui::Ui, curve: &mut paint_core::PressureCurve, w: f32) {
+    let h = 140.0;
+    let pad = 10.0;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click_and_drag());
+    let plot = rect.shrink(pad);
+    let t = active_theme();
+    let p = ui.painter();
+
+    p.rect_filled(rect, egui::CornerRadius::same(RADIUS_INNER), BG_WELL);
+    p.rect_stroke(
+        rect,
+        egui::CornerRadius::same(RADIUS_INNER),
+        egui::Stroke::new(1.0, BORDER_CARD),
+        egui::StrokeKind::Inside,
+    );
+
+    // Subtle 4x4 grid + linear reference diagonal.
+    let grid_stroke = egui::Stroke::new(0.6, egui::Color32::from_white_alpha(22));
+    for i in 1..4 {
+        let f = i as f32 / 4.0;
+        let gx = egui::lerp(plot.left()..=plot.right(), f);
+        let gy = egui::lerp(plot.bottom()..=plot.top(), f);
+        p.line_segment(
+            [egui::pos2(gx, plot.top()), egui::pos2(gx, plot.bottom())],
+            grid_stroke,
+        );
+        p.line_segment(
+            [egui::pos2(plot.left(), gy), egui::pos2(plot.right(), gy)],
+            grid_stroke,
+        );
+    }
+    p.line_segment(
+        [plot.left_bottom(), plot.right_top()],
+        egui::Stroke::new(0.9, egui::Color32::from_white_alpha(45)),
+    );
+
+    let to_screen = |pt: [f32; 2]| {
+        egui::pos2(
+            egui::lerp(plot.left()..=plot.right(), pt[0].clamp(0.0, 1.0)),
+            egui::lerp(plot.bottom()..=plot.top(), pt[1].clamp(0.0, 1.0)),
+        )
+    };
+    let to_norm = |pos: egui::Pos2| {
+        [
+            ((pos.x - plot.left()) / plot.width().max(1.0)).clamp(0.0, 1.0),
+            ((plot.bottom() - pos.y) / plot.height().max(1.0)).clamp(0.0, 1.0),
+        ]
+    };
+
+    let drag_id = ui.scope_id().with("pressure_curve_drag_idx");
+    if (resp.drag_started() || resp.clicked())
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let mut best = 0usize;
+        let mut best_d = f32::MAX;
+        for (i, &pt) in curve.points.iter().enumerate() {
+            let d = to_screen(pt).distance(pos);
+            if d < best_d {
+                best_d = d;
+                best = i;
+            }
+        }
+        if best_d <= 28.0 {
+            ui.ctx().data_mut(|d| d.insert_temp(drag_id, best));
+        }
+    }
+    if resp.dragged()
+        && let Some(idx) = ui.ctx().data(|d| d.get_temp::<usize>(drag_id))
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let [nx, ny] = to_norm(pos);
+        curve.points[idx][1] = ny;
+        if idx == 1 || idx == 2 {
+            curve.points[idx][0] = nx;
+        }
+        *curve = curve.sanitized();
+    }
+    if resp.drag_stopped() {
+        ui.ctx().data_mut(|d| d.remove_temp::<usize>(drag_id));
+    }
+
+    let safe = curve.sanitized();
+    let samples = 40usize;
+    let mut line_pts = Vec::with_capacity(samples + 1);
+    for i in 0..=samples {
+        let x = i as f32 / samples as f32;
+        line_pts.push(to_screen([x, safe.eval(x)]));
+    }
+    p.add(egui::Shape::line(
+        line_pts,
+        egui::Stroke::new(2.0, t.accent_primary),
+    ));
+
+    for (i, &pt) in safe.points.iter().enumerate() {
+        let sp = to_screen(pt);
+        let fill = if i == 0 || i == 3 {
+            t.accent_secondary
+        } else {
+            TEXT_PRIMARY
+        };
+        p.circle_filled(sp, 5.5, fill);
+        p.circle_stroke(sp, 5.5, egui::Stroke::new(1.5, t.accent_primary));
     }
 }
 
@@ -5658,6 +6037,27 @@ fn brush_preview_hash(state: &StudioState, w: usize, h: usize) -> u64 {
         flag.hash(&mut hasher);
     }
     d.count.hash(&mut hasher);
+    let pc = d.pressure_curves;
+    for curve in [pc.size, pc.opacity, pc.flow, pc.pickup] {
+        for pt in curve.points {
+            pt[0].to_bits().hash(&mut hasher);
+            pt[1].to_bits().hash(&mut hasher);
+        }
+    }
+    let tl = d.tilt;
+    tl.enabled.hash(&mut hasher);
+    tl.azimuth_follow.hash(&mut hasher);
+    for f in [
+        tl.altitude_angle_deg,
+        tl.altitude_size,
+        tl.altitude_opacity,
+        tl.altitude_roundness,
+        tl.altitude_hardness,
+        tl.azimuth_offset_deg,
+        tl.azimuth_strength,
+    ] {
+        f.to_bits().hash(&mut hasher);
+    }
     let col = state.picker.picked_color();
     let bg_a = state.picker.primary;
     let bg_b = state.picker.secondary;
@@ -5846,8 +6246,15 @@ fn render_brush_stroke_preview_rgba(state: &StudioState, w: usize, h: usize) -> 
         }
     }
 
+    let curves = dyn_c.pressure_curves.sanitized();
+    let tilt_eval = dyn_c.tilt.eval([0.65, -0.35]);
     let mut dab_idx = 0u32;
     for &(sx, sy, t, tangent) in &stations {
+        // Simulate a natural stylus pressure arc (0.2 -> 1.0 -> 0.15) across the preview stroke.
+        let sim_p = (0.15 + 0.85 * (t * std::f32::consts::PI).sin()).clamp(0.0, 1.0);
+        let p_size = curves.size.eval(sim_p);
+        let p_opac = curves.opacity.eval(sim_p);
+        let p_flow = curves.flow.eval(sim_p);
         let start_f = if dyn_c.taper_start > 0.01 {
             (t / dyn_c.taper_start).clamp(0.0, 1.0)
         } else {
@@ -5887,19 +6294,27 @@ fn render_brush_stroke_preview_rgba(state: &StudioState, w: usize, h: usize) -> 
                 }
             }
 
-            let size_scale = (1.0 - dyn_c.size_jitter * h3).max(0.12);
+            let size_scale = (1.0 - dyn_c.size_jitter * h3).max(0.12) * p_size * tilt_eval.size_mul;
             let dab_r = (base_r * (dyn_c.taper_size + (1.0 - dyn_c.taper_size) * env) * size_scale)
                 .clamp(1.0, 20.0);
             let roundness =
-                (dyn_c.roundness * (1.0 - dyn_c.roundness_jitter * h4)).clamp(0.05, 1.0);
+                (dyn_c.roundness * (1.0 - dyn_c.roundness_jitter * h4) * tilt_eval.roundness_mul)
+                    .clamp(0.05, 1.0);
+            let az_rot = tilt_eval
+                .azimuth_angle_rad
+                .map_or(0.0, |az| az * dyn_c.tilt.azimuth_strength.clamp(0.0, 1.0));
             let angle = dyn_c.angle_deg.to_radians()
+                + az_rot
                 + if dyn_c.follow_direction { tangent } else { 0.0 }
                 + (h2 - 0.5) * dyn_c.angle_jitter_deg.to_radians();
             let fx = dyn_c.flip_x ^ (dyn_c.flip_x_jitter && h1 > 0.5);
             let fy = dyn_c.flip_y ^ (dyn_c.flip_y_jitter && h2 > 0.5);
 
-            let dab_flow = (state.brush.flow * (1.0 - dyn_c.flow_jitter * h3)).clamp(0.02, 1.0);
+            let dab_flow =
+                (state.brush.flow * p_flow * (1.0 - dyn_c.flow_jitter * h3)).clamp(0.02, 1.0);
             let dab_op = (1.0 - dyn_c.opacity_jitter * h1)
+                * p_opac
+                * tilt_eval.opacity_mul
                 * (dyn_c.taper_opacity + (1.0 - dyn_c.taper_opacity) * env);
 
             // Derive dab color in linear space with optional secondary color mix + HSB jitter.
@@ -9383,6 +9798,11 @@ mod tests {
         assert_eq!(state.active_preset, Some(copy_idx));
         assert!((state.presets[copy_idx].params.radius_px - 48.0).abs() < 1e-5);
         assert!(state.presets[copy_idx].name.ends_with("Copy"));
+
+        assert!(!state.rename_brush_preset(copy_idx, "   "));
+        assert!(!state.rename_brush_preset(999, "Nope"));
+        assert!(state.rename_brush_preset(copy_idx, "  Dry Charcoal  "));
+        assert_eq!(state.presets[copy_idx].name, "Dry Charcoal");
     }
 
     #[test]

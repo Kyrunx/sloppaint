@@ -11,7 +11,7 @@ pub mod sut;
 use std::path::Path;
 
 pub use abr::import_abr_bytes;
-pub use paint_core::SmoothingMode;
+pub use paint_core::{BrushPressureCurves, BrushTiltSettings, PressureCurve, SmoothingMode};
 pub use preset::{
     BrushDynamics, BrushIoError, BrushPack, BrushSourceFormat, ImportedBrush, TipBitmap,
 };
@@ -28,15 +28,25 @@ pub(crate) const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const ZIP_MAGIC: &[u8; 4] = b"PK\x03\x04";
 const SLOPB_V1_MAGIC: &[u8; 6] = b"SLOPB\x01";
 const SLOPB_V2_MAGIC: &[u8; 6] = b"SLOPB\x02";
+const SLOPB_V3_MAGIC: &[u8; 6] = b"SLOPB\x03";
+const SLOPB_V4_MAGIC: &[u8; 6] = b"SLOPB\x04";
 
 /// Imports a brush pack from raw file bytes, auto-detecting `.slopbrush`/`.slopb`, `.sut`, `.brush`/`.brushset`, and `.abr`.
 pub fn import_brush_bytes(
     pack_name: impl Into<String>,
     bytes: &[u8],
 ) -> Result<BrushPack, BrushIoError> {
-    if bytes.starts_with(SLOPB_V2_MAGIC) || bytes.starts_with(SLOPB_V1_MAGIC) {
+    if bytes.starts_with(SLOPB_V4_MAGIC)
+        || bytes.starts_with(SLOPB_V3_MAGIC)
+        || bytes.starts_with(SLOPB_V2_MAGIC)
+        || bytes.starts_with(SLOPB_V1_MAGIC)
+    {
         let pack_name = pack_name.into();
-        let version = if bytes.starts_with(SLOPB_V2_MAGIC) {
+        let version = if bytes.starts_with(SLOPB_V4_MAGIC) {
+            4
+        } else if bytes.starts_with(SLOPB_V3_MAGIC) {
+            3
+        } else if bytes.starts_with(SLOPB_V2_MAGIC) {
             2
         } else {
             1

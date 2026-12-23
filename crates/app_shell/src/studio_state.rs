@@ -28,7 +28,19 @@ pub enum BrushEditorTab {
     ShapeTaper,
     ScatterJitter,
     ColorGrain,
+    Pressure,
+    Tilt,
     Presets,
+}
+
+/// Active pressure-response channel shown in the Brush Editor Pressure tab.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum PressureChannel {
+    #[default]
+    Size,
+    Opacity,
+    Flow,
+    Pickup,
 }
 
 /// Sub-tab inside the Color & Palettes panel.
@@ -429,6 +441,8 @@ pub struct ViewChrome {
     pub show_tools_hud: bool,
     pub show_brush_editor: bool,
     pub brush_editor_tab: BrushEditorTab,
+    pub active_pressure_channel: PressureChannel,
+    pub collapsed_groups: HashSet<LayerId>,
     pub show_adjustments_window: bool,
     /// Phase C.2: toggles the "Canvas Background" editor window.
     pub show_canvas_bg_window: bool,
@@ -450,6 +464,7 @@ pub struct ViewChrome {
     pub layers_panel_mode: RightPanelMode,
     pub layer_context_menu: Option<(LayerId, [f32; 2], u64)>,
     pub layer_rename_target: Option<(LayerId, String)>,
+    pub brush_rename_target: Option<(usize, String)>,
     pub layer_drag_source: Option<LayerId>,
     pub layer_opacity_drag: Option<(LayerId, f32)>,
     pub layer_adj_drag: Option<(LayerId, ValueCorrection)>,
@@ -469,6 +484,8 @@ impl Default for ViewChrome {
             show_tools_hud: true,
             show_brush_editor: true,
             brush_editor_tab: BrushEditorTab::Basic,
+            active_pressure_channel: PressureChannel::Size,
+            collapsed_groups: HashSet::new(),
             show_adjustments_window: false,
             show_canvas_bg_window: false,
             show_shortcuts_help: false,
@@ -489,6 +506,7 @@ impl Default for ViewChrome {
             layers_panel_mode: RightPanelMode::Docked,
             layer_context_menu: None,
             layer_rename_target: None,
+            brush_rename_target: None,
             layer_drag_source: None,
             layer_opacity_drag: None,
             layer_adj_drag: None,
@@ -2197,7 +2215,7 @@ pub(crate) fn builtin_starter_presets() -> Vec<ImportedBrush> {
     sparkle_dyn.hue_jitter = 0.10;
     sparkle_dyn.secondary_color_mix = 0.28;
 
-    vec![
+    let mut presets = vec![
         ImportedBrush {
             name: "Wet Pigment".to_string(),
             uuid: None,
@@ -2294,7 +2312,14 @@ pub(crate) fn builtin_starter_presets() -> Vec<ImportedBrush> {
             tip: starlight_sparkle_tip(),
             texture: None,
         },
-    ]
+    ];
+    for p in &mut presets {
+        p.dynamics.pressure_curves = paint_core::BrushPressureCurves::from_legacy_gammas(
+            p.params.pressure_size_curve,
+            p.params.pressure_flow_curve,
+        );
+    }
+    presets
 }
 
 impl Default for StudioState {
@@ -2409,6 +2434,12 @@ pub enum LayerCommand {
     MoveDown {
         id: LayerId,
     },
+    MergeDown {
+        id: LayerId,
+    },
+    MergeGroup {
+        id: LayerId,
+    },
 }
 
 /// Actions triggered by UI buttons during the current frame.
@@ -2451,6 +2482,7 @@ pub struct UiActions {
     pub save_brush_pack_dialog: bool,
     pub save_brush_settings: bool,
     pub duplicate_brush_preset: bool,
+    pub rename_brush_preset: Option<(usize, String)>,
     pub open_brush_tip_image_dialog: bool,
     pub open_brush_grain_image_dialog: bool,
     pub load_brush_tip_image: Option<String>,
@@ -2605,6 +2637,19 @@ impl StudioState {
         self.preset_sources.push(None);
         self.active_preset = Some(new_idx);
         Some(new_idx)
+    }
+
+    /// Renames brush preset `idx` to trimmed `new_name`, rejecting empty names or invalid indices.
+    pub fn rename_brush_preset(&mut self, idx: usize, new_name: &str) -> bool {
+        let clean = new_name.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        let Some(preset) = self.presets.get_mut(idx) else {
+            return false;
+        };
+        preset.name = clean.to_string();
+        true
     }
 
     /// Opens the built-in file explorer/save dialog (used on Android/iOS or when desktop pickers are missing).

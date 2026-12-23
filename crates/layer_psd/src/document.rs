@@ -1,7 +1,7 @@
 //! Layer hierarchy, clipping masks, alpha lock, value-check overlay,
 //! and document compositing.
 
-use paint_core::{CanvasBackground, TileGrid};
+use paint_core::{CanvasBackground, TILE_SIZE, TileGrid};
 use paint_pigment::LinearRgba;
 use tools_engine::TextBoxSpec;
 
@@ -170,6 +170,18 @@ pub enum LayerError {
     InvalidDimensions { width: u32, height: u32 },
     #[error("target layer {0:?} is not a raster layer")]
     NotRasterLayer(LayerId),
+    #[error("cannot merge layer: {0}")]
+    CannotMerge(&'static str),
+}
+
+/// Undo metadata returned by [`Document::merge_layer_down`] and [`Document::merge_group`].
+#[derive(Debug, Clone)]
+pub struct MergeOutcome {
+    pub parent_id: Option<LayerId>,
+    pub index: usize,
+    pub removed: Vec<Layer>,
+    pub merged_id: LayerId,
+    pub prev_active: LayerId,
 }
 
 /// Full multi-layer painting document.
@@ -366,6 +378,155 @@ impl Document {
     #[must_use]
     pub fn layer_parent_and_index(&self, id: LayerId) -> Option<(Option<LayerId>, usize)> {
         find_parent_and_index(&self.layers, None, id)
+    }
+
+    /// Replaces `remove_count` layers starting at `index` inside `parent` (`None` = root)
+    /// with `replacement`, updating `next_id`. Used for atomic merge undo/redo.
+    pub fn replace_layers_at(
+        &mut self,
+        parent: Option<LayerId>,
+        index: usize,
+        remove_count: usize,
+        replacement: Vec<Layer>,
+    ) -> bool {
+        for layer in &replacement {
+            let max_id = max_layer_id_in_subtree(layer);
+            self.set_next_layer_id(max_id.saturating_add(1));
+        }
+        let slice = match parent {
+            None => &mut self.layers,
+            Some(pid) => {
+                let Some(parent_layer) = self.find_layer_mut(pid) else {
+                    return false;
+                };
+                match &mut parent_layer.kind {
+                    LayerKind::Group { children } => children,
+                    LayerKind::Raster(_) | LayerKind::Adjustment(_) => return false,
+                }
+            }
+        };
+        if index > slice.len() || index.saturating_add(remove_count) > slice.len() {
+            return false;
+        }
+        slice.splice(index..index + remove_count, replacement);
+        true
+    }
+
+    /// Flattens layer `id` onto the sibling layer directly beneath it using the
+    /// exact document compositor (opacity, blend mode, clipping, adjustments, groups).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LayerError::NotFound`] or [`LayerError::CannotMerge`].
+    pub fn merge_layer_down(&mut self, id: LayerId) -> Result<MergeOutcome, LayerError> {
+        let (parent_id, idx) = self
+            .layer_parent_and_index(id)
+            .ok_or(LayerError::NotFound(id))?;
+        if idx == 0 {
+            return Err(LayerError::CannotMerge("no layer directly below"));
+        }
+        let prev_active = self.active_layer;
+        let width = self.width;
+        let height = self.height;
+        let merged_id = self.alloc_id();
+
+        let slice = match parent_id {
+            None => &mut self.layers,
+            Some(pid) => {
+                let parent_layer = self.find_layer_mut(pid).ok_or(LayerError::NotFound(pid))?;
+                match &mut parent_layer.kind {
+                    LayerKind::Group { children } => children,
+                    LayerKind::Raster(_) | LayerKind::Adjustment(_) => {
+                        return Err(LayerError::CannotMerge("parent is not a group"));
+                    }
+                }
+            }
+        };
+
+        let upper = slice.remove(idx);
+        let lower = slice.remove(idx - 1);
+        let merged_name = lower.name.clone();
+        let merged_visible = lower.visible || upper.visible;
+        let merged_clip = lower.clipping_mask;
+
+        let mut buf = vec![[0.0f32; 4]; (width as usize).saturating_mul(height as usize)];
+        composite_stack(&[lower.clone(), upper.clone()], width, height, &mut buf);
+
+        let mut merged = Layer::new_raster(merged_id, merged_name);
+        merged.visible = merged_visible;
+        merged.clipping_mask = merged_clip;
+        merged.kind = LayerKind::Raster(rgba_buffer_to_sparse_grid(width, height, &buf));
+
+        slice.insert(idx - 1, merged);
+        self.active_layer = merged_id;
+
+        Ok(MergeOutcome {
+            parent_id,
+            index: idx - 1,
+            removed: vec![lower, upper],
+            merged_id,
+            prev_active,
+        })
+    }
+
+    /// Flattens a group folder `id` and all of its nested children into a single raster layer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LayerError::NotFound`] or [`LayerError::CannotMerge`].
+    pub fn merge_group(&mut self, id: LayerId) -> Result<MergeOutcome, LayerError> {
+        let (parent_id, idx) = self
+            .layer_parent_and_index(id)
+            .ok_or(LayerError::NotFound(id))?;
+        let prev_active = self.active_layer;
+        let width = self.width;
+        let height = self.height;
+        let merged_id = self.alloc_id();
+
+        let slice = match parent_id {
+            None => &mut self.layers,
+            Some(pid) => {
+                let parent_layer = self.find_layer_mut(pid).ok_or(LayerError::NotFound(pid))?;
+                match &mut parent_layer.kind {
+                    LayerKind::Group { children } => children,
+                    LayerKind::Raster(_) | LayerKind::Adjustment(_) => {
+                        return Err(LayerError::CannotMerge("parent is not a group"));
+                    }
+                }
+            }
+        };
+
+        if !matches!(slice[idx].kind, LayerKind::Group { .. }) {
+            return Err(LayerError::CannotMerge("layer is not a group"));
+        }
+
+        let group = slice.remove(idx);
+        let group_name = group.name.clone();
+        let group_visible = group.visible;
+        let group_clip = group.clipping_mask;
+
+        // Temporarily force visibility on while compositing so a hidden group merges
+        // its children instead of collapsing into an empty layer; preserve the flag afterwards.
+        let mut group_for_comp = group.clone();
+        group_for_comp.visible = true;
+        let mut buf = vec![[0.0f32; 4]; (width as usize).saturating_mul(height as usize)];
+        composite_stack(&[group_for_comp], width, height, &mut buf);
+
+        let mut merged = Layer::new_raster(merged_id, group_name);
+        merged.visible = group_visible;
+        merged.clipping_mask = group_clip;
+        merged.kind = LayerKind::Raster(rgba_buffer_to_sparse_grid(width, height, &buf));
+
+        slice.insert(idx, merged);
+        self.active_layer = merged_id;
+
+        Ok(MergeOutcome {
+            parent_id,
+            index: idx,
+            removed: vec![group],
+            merged_id,
+            prev_active,
+        })
     }
 
     /// Re-inserts `layer` at `parent` (`None` = root) and `index` (clamped), updating `next_id`.
@@ -680,6 +841,51 @@ fn group_with_target_rec(
     false
 }
 
+/// Converts a flat document-sized linear RGBA buffer into a sparse dirty [`TileGrid`],
+/// omitting completely transparent tiles.
+fn rgba_buffer_to_sparse_grid(width: u32, height: u32, buf: &[[f32; 4]]) -> TileGrid {
+    let mut grid = TileGrid::new();
+    let tiles_x = width.div_ceil(TILE_SIZE);
+    let tiles_y = height.div_ceil(TILE_SIZE);
+    let w = width as usize;
+    for ty in 0..tiles_y {
+        for tx in 0..tiles_x {
+            let ox = tx * TILE_SIZE;
+            let oy = ty * TILE_SIZE;
+            let tw = TILE_SIZE.min(width.saturating_sub(ox));
+            let th = TILE_SIZE.min(height.saturating_sub(oy));
+            let mut has_opaque = false;
+            'scan: for ly in 0..th {
+                let row_off = (oy + ly) as usize * w + ox as usize;
+                for lx in 0..tw {
+                    if let Some(px) = buf.get(row_off + lx as usize)
+                        && px[3] > 0.0
+                    {
+                        has_opaque = true;
+                        break 'scan;
+                    }
+                }
+            }
+            if !has_opaque {
+                continue;
+            }
+            for ly in 0..th {
+                let y = (oy + ly) as i32;
+                let row_off = (oy + ly) as usize * w + ox as usize;
+                for lx in 0..tw {
+                    if let Some(&px) = buf.get(row_off + lx as usize)
+                        && px[3] > 0.0
+                    {
+                        grid.set_pixel((ox + lx) as i32, y, px);
+                    }
+                }
+            }
+        }
+    }
+    grid.mark_all_dirty();
+    grid
+}
+
 /// Marks every raster tile inside `layer` (including nested children) dirty for GPU upload.
 pub fn mark_layer_subtree_dirty(layer: &mut Layer) {
     match &mut layer.kind {
@@ -985,5 +1191,87 @@ mod tests {
         let flat = doc.flatten_rgba();
         assert!(flat[0][3] > 0.99);
         assert!((flat[0][0] - 0.6).abs() < 1e-4, "got {:?}", flat[0]);
+    }
+
+    #[test]
+    fn merge_layer_down_composites_blend_mode_and_opacity_accurately() {
+        let mut doc = Document::new(4, 4).unwrap();
+        let l1 = doc.active_layer;
+        if let Some(Layer {
+            kind: LayerKind::Raster(grid),
+            ..
+        }) = doc.find_layer_mut(l1)
+        {
+            grid.set_pixel(1, 1, [0.8, 0.8, 0.8, 1.0]);
+        }
+        let l2 = doc.add_raster_layer("Shadow");
+        if let Some(layer) = doc.find_layer_mut(l2) {
+            layer.blend_mode = BlendMode::Multiply;
+            layer.opacity = 0.5;
+            if let LayerKind::Raster(grid) = &mut layer.kind {
+                grid.set_pixel(1, 1, [0.5, 0.25, 0.25, 1.0]);
+            }
+        }
+        let expected = doc.flatten_rgba();
+        let outcome = doc.merge_layer_down(l2).unwrap();
+        assert_eq!(doc.layers.len(), 1);
+        assert_eq!(doc.active_layer, outcome.merged_id);
+        assert_eq!(outcome.removed.len(), 2);
+        let after = doc.flatten_rgba();
+        assert_eq!(expected.len(), after.len());
+        for (a, b) in expected.iter().zip(after.iter()) {
+            for c in 0..4 {
+                assert!((a[c] - b[c]).abs() < 1e-4, "pixel mismatch {a:?} vs {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn merge_layer_down_rejects_bottom_layer() {
+        let mut doc = Document::new(4, 4).unwrap();
+        let bottom = doc.active_layer;
+        assert!(matches!(
+            doc.merge_layer_down(bottom),
+            Err(LayerError::CannotMerge(_))
+        ));
+    }
+
+    #[test]
+    fn merge_group_flattens_nested_children_preserving_visibility() {
+        let mut doc = Document::new(4, 4).unwrap();
+        let base = doc.active_layer;
+        if let Some(Layer {
+            kind: LayerKind::Raster(g),
+            ..
+        }) = doc.find_layer_mut(base)
+        {
+            g.set_pixel(0, 0, [1.0, 0.0, 0.0, 1.0]);
+        }
+        let mut child_a = Layer::new_raster(doc.alloc_id(), "A");
+        if let LayerKind::Raster(g) = &mut child_a.kind {
+            g.set_pixel(2, 2, [0.0, 1.0, 0.0, 1.0]);
+        }
+        let mut child_b = Layer::new_raster(doc.alloc_id(), "B");
+        child_b.opacity = 0.5;
+        if let LayerKind::Raster(g) = &mut child_b.kind {
+            g.set_pixel(2, 2, [0.0, 0.0, 1.0, 1.0]);
+        }
+        let gid = doc.add_group("HiddenGrp", vec![child_a, child_b]);
+        doc.find_layer_mut(gid).unwrap().visible = false;
+
+        let outcome = doc.merge_group(gid).unwrap();
+        assert_eq!(outcome.removed.len(), 1);
+        let merged = doc.find_layer(outcome.merged_id).unwrap();
+        assert!(!merged.visible, "hidden group visibility must be preserved");
+        assert!(matches!(merged.kind, LayerKind::Raster(_)));
+        if let LayerKind::Raster(g) = &merged.kind {
+            let px = g
+                .get_tile(paint_core::TileCoord { x: 0, y: 0 })
+                .unwrap()
+                .get_pixel(2, 2)
+                .unwrap();
+            assert!(px[3] > 0.99, "hidden group children must still merge");
+            assert!(px[2] > 0.4 && px[1] > 0.4);
+        }
     }
 }

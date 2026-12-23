@@ -2,18 +2,23 @@
 //! brush presets, dynamics, tip/grain bitmaps, and pack source tags across sessions.
 
 use crate::preset::{BrushDynamics, BrushIoError, BrushSourceFormat, ImportedBrush, TipBitmap};
-use paint_core::{SmoothingMode, wet_paint::BrushPresetParams};
+use paint_core::{
+    BrushPressureCurves, BrushTiltSettings, PressureCurve, SmoothingMode,
+    wet_paint::BrushPresetParams,
+};
 use std::path::Path;
 
 const MAGIC_V1: &[u8; 6] = b"SLOPB\x01";
 const MAGIC_V2: &[u8; 6] = b"SLOPB\x02";
+const MAGIC_V3: &[u8; 6] = b"SLOPB\x03";
+const MAGIC_V4: &[u8; 6] = b"SLOPB\x04";
 
 /// Serializes brush presets and optional source file paths into a portable `.slopb` byte buffer.
 pub fn encode_brush_library(
     items: &[(ImportedBrush, Option<String>)],
 ) -> Result<Vec<u8>, BrushIoError> {
     let mut out = Vec::new();
-    out.extend_from_slice(MAGIC_V2);
+    out.extend_from_slice(MAGIC_V4);
     let count = u32::try_from(items.len()).map_err(|_| BrushIoError::Overflow("preset count"))?;
     out.extend_from_slice(&count.to_le_bytes());
 
@@ -49,7 +54,11 @@ pub fn encode_brush_library(
 pub fn decode_brush_library(
     bytes: &[u8],
 ) -> Result<Vec<(ImportedBrush, Option<String>)>, BrushIoError> {
-    let version = if bytes.starts_with(MAGIC_V2) {
+    let version = if bytes.starts_with(MAGIC_V4) {
+        4u8
+    } else if bytes.starts_with(MAGIC_V3) {
+        3u8
+    } else if bytes.starts_with(MAGIC_V2) {
         2u8
     } else if bytes.starts_with(MAGIC_V1) {
         1u8
@@ -58,7 +67,7 @@ pub fn decode_brush_library(
     };
     let mut cur = Cursor {
         data: bytes,
-        pos: MAGIC_V2.len(),
+        pos: MAGIC_V4.len(),
     };
     let count = cur.read_u32()? as usize;
     if count > 10_000 {
@@ -84,7 +93,13 @@ pub fn decode_brush_library(
             pressure_flow_curve: cur.read_f32()?,
         };
 
-        let dynamics = read_dynamics(&mut cur, version)?;
+        let mut dynamics = read_dynamics(&mut cur, version)?;
+        if version < 3 {
+            dynamics.pressure_curves = BrushPressureCurves::from_legacy_gammas(
+                params.pressure_size_curve,
+                params.pressure_flow_curve,
+            );
+        }
         let tip = read_opt_tip(&mut cur)?;
         let texture = read_opt_tip(&mut cur)?;
         out.push((
@@ -234,6 +249,27 @@ fn write_dynamics(out: &mut Vec<u8>, d: &BrushDynamics) {
         SmoothingMode::PulledString => 1u8,
     };
     out.push(sm);
+    let curves = d.pressure_curves.sanitized();
+    for curve in [curves.size, curves.opacity, curves.flow, curves.pickup] {
+        for pt in curve.points {
+            out.extend_from_slice(&pt[0].to_le_bytes());
+            out.extend_from_slice(&pt[1].to_le_bytes());
+        }
+    }
+    let tilt = d.tilt.sanitized();
+    out.push(u8::from(tilt.enabled));
+    out.push(u8::from(tilt.azimuth_follow));
+    for v in [
+        tilt.altitude_angle_deg,
+        tilt.altitude_size,
+        tilt.altitude_opacity,
+        tilt.altitude_roundness,
+        tilt.altitude_hardness,
+        tilt.azimuth_offset_deg,
+        tilt.azimuth_strength,
+    ] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
 }
 
 fn read_dynamics(cur: &mut Cursor<'_>, version: u8) -> Result<BrushDynamics, BrushIoError> {
@@ -289,6 +325,8 @@ fn read_dynamics(cur: &mut Cursor<'_>, version: u8) -> Result<BrushDynamics, Bru
         grain_moving,
         grain_invert,
         wet_edges: cur.read_f32()?,
+        pressure_curves: BrushPressureCurves::default(),
+        tilt: BrushTiltSettings::default(),
     };
     if version >= 2 {
         out.smoothing_mode = match cur.read_u8()? {
@@ -296,6 +334,38 @@ fn read_dynamics(cur: &mut Cursor<'_>, version: u8) -> Result<BrushDynamics, Bru
             1 => SmoothingMode::PulledString,
             _ => return Err(BrushIoError::InvalidHeader),
         };
+    }
+    if version >= 3 {
+        let mut read_curve = || -> Result<PressureCurve, BrushIoError> {
+            let mut points = [[0.0f32; 2]; 4];
+            for pt in &mut points {
+                pt[0] = cur.read_f32()?;
+                pt[1] = cur.read_f32()?;
+            }
+            Ok(PressureCurve { points }.sanitized())
+        };
+        out.pressure_curves = BrushPressureCurves {
+            size: read_curve()?,
+            opacity: read_curve()?,
+            flow: read_curve()?,
+            pickup: read_curve()?,
+        };
+    }
+    if version >= 4 {
+        let enabled = cur.read_bool()?;
+        let azimuth_follow = cur.read_bool()?;
+        out.tilt = BrushTiltSettings {
+            enabled,
+            altitude_angle_deg: cur.read_f32()?,
+            altitude_size: cur.read_f32()?,
+            altitude_opacity: cur.read_f32()?,
+            altitude_roundness: cur.read_f32()?,
+            altitude_hardness: cur.read_f32()?,
+            azimuth_follow,
+            azimuth_offset_deg: cur.read_f32()?,
+            azimuth_strength: cur.read_f32()?,
+        }
+        .sanitized();
     }
     Ok(out)
 }
@@ -366,6 +436,23 @@ mod tests {
         dyn_a.smoothing_mode = SmoothingMode::PulledString;
         dyn_a.wet_edges = 0.45;
         dyn_a.grain_moving = true;
+        dyn_a.pressure_curves.opacity = PressureCurve {
+            points: [[0.0, 0.2], [0.3, 0.5], [0.7, 0.85], [1.0, 1.0]],
+        };
+        dyn_a.pressure_curves.pickup = PressureCurve {
+            points: [[0.0, 0.1], [0.25, 0.4], [0.75, 0.9], [1.0, 1.0]],
+        };
+        dyn_a.tilt = BrushTiltSettings {
+            enabled: true,
+            altitude_angle_deg: 55.0,
+            altitude_size: 1.2,
+            altitude_opacity: -0.35,
+            altitude_roundness: 0.7,
+            altitude_hardness: -0.25,
+            azimuth_follow: true,
+            azimuth_offset_deg: 45.0,
+            azimuth_strength: 0.85,
+        };
         let tip = TipBitmap::new(2, 2, vec![0.1, 0.4, 0.8, 1.0]).unwrap();
         let brush = ImportedBrush {
             name: "Custom Ink".to_string(),
@@ -383,7 +470,7 @@ mod tests {
         };
         let encoded =
             encode_brush_library(&[(brush.clone(), Some("/packs/ink.brush".to_string()))]).unwrap();
-        assert!(encoded.starts_with(MAGIC_V2));
+        assert!(encoded.starts_with(MAGIC_V4));
         let decoded = decode_brush_library(&encoded).unwrap();
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].0, brush);
@@ -402,15 +489,52 @@ mod tests {
         };
         let mut v1 = encode_brush_library(&[(brush.clone(), None)]).unwrap();
         v1[..6].copy_from_slice(MAGIC_V1);
-        // Strip the trailing v2 smoothing_mode byte before tip=0, texture=0.
-        let sm_idx = v1.len() - 3;
-        v1.remove(sm_idx);
+        // Strip v4 tilt (2 + 28 = 30 B) + v3 curves (128 B) + v2 smoothing_mode (1 B) before tip=0, texture=0.
+        let tail_end = v1.len() - 2;
+        v1.drain((tail_end - 159)..tail_end);
         let decoded = decode_brush_library(&v1).unwrap();
         assert_eq!(decoded.len(), 1);
         assert_eq!(
             decoded[0].0.dynamics.smoothing_mode,
             SmoothingMode::MovingAverage
         );
+        assert_eq!(
+            decoded[0].0.dynamics.pressure_curves.opacity,
+            PressureCurve::flat_one()
+        );
+        assert!(!decoded[0].0.dynamics.tilt.enabled);
+    }
+
+    #[test]
+    fn slopb_v2_fixture_decodes_legacy_gamma_curves() {
+        let brush = ImportedBrush {
+            name: "LegacyV2".to_string(),
+            uuid: None,
+            params: BrushPresetParams {
+                pressure_size_curve: 1.8,
+                pressure_flow_curve: 0.6,
+                ..BrushPresetParams::default()
+            },
+            dynamics: BrushDynamics::for_format(BrushSourceFormat::Procreate),
+            tip: None,
+            texture: None,
+        };
+        let mut v2 = encode_brush_library(&[(brush, None)]).unwrap();
+        v2[..6].copy_from_slice(MAGIC_V2);
+        // Strip v4 tilt (30 B) + v3 curves (128 B) = 158 bytes before tip=0, texture=0.
+        let tail_end = v2.len() - 2;
+        v2.drain((tail_end - 158)..tail_end);
+        let decoded = decode_brush_library(&v2).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(
+            decoded[0].0.dynamics.pressure_curves.size,
+            PressureCurve::from_gamma(1.8)
+        );
+        assert_eq!(
+            decoded[0].0.dynamics.pressure_curves.flow,
+            PressureCurve::from_gamma(0.6)
+        );
+        assert!(!decoded[0].0.dynamics.tilt.enabled);
     }
 
     #[test]

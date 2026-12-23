@@ -7,6 +7,7 @@ use glam::Vec2;
 
 use crate::{
     TileGrid,
+    brush::{BrushPressureCurves, BrushTiltSettings},
     wet_paint::{BrushDabGpu, BrushPresetParams, BrushReservoir, StylusPoint, WetSurface},
 };
 
@@ -93,6 +94,82 @@ impl StrokeEngine {
                 }
             })
             .collect()
+    }
+
+    /// Evaluates only the newly appended Catmull-Rom segments into evenly spaced
+    /// `(position, pressure)` samples in `O(new segments)` time per move event.
+    fn eval_incremental_samples(
+        &self,
+        spacing: f32,
+        state: &mut DabExpansionState,
+    ) -> Vec<(Vec2, f32)> {
+        let pts = &self.points;
+        if pts.is_empty() {
+            return Vec::new();
+        }
+        let safe_spacing = if spacing.is_finite() && spacing > 0.0 {
+            spacing.max(0.5)
+        } else {
+            0.5
+        };
+
+        let mut out = Vec::new();
+        if !state.initialized_start {
+            state.initialized_start = true;
+            state.eval_seg_idx = 0;
+            state.carry_dist_px = safe_spacing;
+            out.push((pts[0].pos, pts[0].pressure));
+        }
+
+        if pts.len() < 2 {
+            return out;
+        }
+
+        let target_segs = pts.len() - 1;
+        while state.eval_seg_idx < target_segs
+            && state.dispatched_count + out.len() < MAX_DABS_PER_STROKE
+        {
+            let seg = state.eval_seg_idx;
+            let c0 = virtual_pos(pts, seg as isize - 1);
+            let (c1, p1) = (pts[seg].pos, pts[seg].pressure);
+            let (c2, p2) = (pts[seg + 1].pos, pts[seg + 1].pressure);
+            let c3 = virtual_pos(pts, seg as isize + 2);
+
+            let knots = CrKnots::new(c0, c1, c2, c3);
+            let seg_len = c1.distance(c2);
+            let steps = if seg_len > 256.0 {
+                ((seg_len / 12.0).ceil() as usize).clamp(SAMPLES_PER_SEGMENT, 96)
+            } else {
+                SAMPLES_PER_SEGMENT
+            };
+
+            let mut prev_pos = c1;
+            let mut prev_p = p1;
+            for k in 1..=steps {
+                let u = knots.t1 + (knots.t2 - knots.t1) * (k as f32 / steps as f32);
+                let cur_pos = cr_point(c0, c1, c2, c3, &knots, u);
+                let cur_p = p1 + (p2 - p1) * ((u - knots.t1) / (knots.t2 - knots.t1));
+                let chord = (cur_pos - prev_pos).length();
+                if chord > 1e-5 {
+                    let mut consumed = 0.0f32;
+                    let mut remaining = chord;
+                    while state.carry_dist_px <= remaining
+                        && state.dispatched_count + out.len() < MAX_DABS_PER_STROKE
+                    {
+                        consumed += state.carry_dist_px;
+                        remaining -= state.carry_dist_px;
+                        let t = (consumed / chord).clamp(0.0, 1.0);
+                        out.push((prev_pos.lerp(cur_pos, t), prev_p + (cur_p - prev_p) * t));
+                        state.carry_dist_px = safe_spacing;
+                    }
+                    state.carry_dist_px = (state.carry_dist_px - remaining).max(1e-4);
+                }
+                prev_pos = cur_pos;
+                prev_p = cur_p;
+            }
+            state.eval_seg_idx += 1;
+        }
+        out
     }
 
     /// Densely samples the centripetal Catmull-Rom spline through the
@@ -268,6 +345,8 @@ pub struct DabDynamics {
     pub hue_jitter: f32,
     pub saturation_jitter: f32,
     pub brightness_jitter: f32,
+    pub pressure_curves: BrushPressureCurves,
+    pub tilt: BrushTiltSettings,
 }
 
 impl Default for DabDynamics {
@@ -299,6 +378,8 @@ impl Default for DabDynamics {
             hue_jitter: 0.0,
             saturation_jitter: 0.0,
             brightness_jitter: 0.0,
+            pressure_curves: BrushPressureCurves::default(),
+            tilt: BrushTiltSettings::default(),
         }
     }
 }
@@ -319,6 +400,35 @@ pub struct DabExpansionState {
     pub stroke_seed: u32,
     pub step_counter: u32,
     pub tilt: [f32; 2],
+    /// Cumulative arc length traveled from stroke start (monotonic start taper).
+    pub distance_traveled_px: f32,
+    /// Last non-zero stroke direction (used for end-taper release tail).
+    pub last_tangent: Vec2,
+    /// Next Catmull-Rom segment index not yet evaluated incrementally.
+    pub eval_seg_idx: usize,
+    /// Remaining arc length until the next emitted dab.
+    pub carry_dist_px: f32,
+    /// Whether the initial dab at `points[0]` has been emitted.
+    pub initialized_start: bool,
+}
+
+impl DabExpansionState {
+    /// Creates a fresh incremental expansion state seeded with `stroke_seed`.
+    #[must_use]
+    pub fn new(stroke_seed: u32) -> Self {
+        Self {
+            dispatched_count: 0,
+            last_dab_pos: None,
+            stroke_seed,
+            step_counter: 0,
+            tilt: [0.0, 0.0],
+            distance_traveled_px: 0.0,
+            last_tangent: Vec2::ZERO,
+            eval_seg_idx: 0,
+            carry_dist_px: 0.0,
+            initialized_start: false,
+        }
+    }
 }
 
 /// Samples wet pigment from `grid` at integer canvas coordinates `(px, py)`.
@@ -615,8 +725,13 @@ fn dab_hash_bipolar(seed: u32, step: u32, channel: u32) -> f32 {
     dab_hash_unipolar(seed, step, channel) * 2.0 - 1.0
 }
 
-/// Expands pending stroke dabs from `engine` with brush dynamics, wet-paint
-/// reservoir pickup/depletion, HSB/secondary mixing, and symmetry duplication.
+/// Expands pending stroke dabs from `engine` with brush dynamics, per-channel
+/// pressure curves, wet-paint reservoir pickup/depletion, HSB/secondary mixing,
+/// non-repeating monotonic start/end taper, and symmetry duplication.
+///
+/// Pass `is_stroke_end = false` during live incremental flushes so only the
+/// monotonic start taper ramps once from stroke origin; pass `is_stroke_end = true`
+/// at stroke lift (or for single-shot preview strokes) to apply the end taper.
 #[allow(clippy::too_many_arguments)]
 pub fn expand_dabs<S>(
     engine: &StrokeEngine,
@@ -625,79 +740,148 @@ pub fn expand_dabs<S>(
     reservoir: &mut BrushReservoir,
     secondary_rgb: [f32; 3],
     grid: Option<&TileGrid>,
-    include_tail: bool,
+    is_stroke_end: bool,
     state: &mut DabExpansionState,
     mut symmetry_points: S,
 ) -> ExpandedDabs
 where
     S: FnMut(Vec2) -> Vec<Vec2>,
 {
-    let all_dabs = engine.dabs(params, reservoir.loaded_color);
-    let target_end = if include_tail {
-        all_dabs.len()
-    } else {
-        all_dabs.len().saturating_sub(1)
-    };
-    if target_end <= state.dispatched_count {
+    let was_empty = state.dispatched_count == 0;
+    let spacing = (params.radius_px * params.spacing_ratio).max(0.5);
+    let curves = dyn_cfg.pressure_curves.sanitized();
+    let tilt_eval = dyn_cfg.tilt.eval(state.tilt);
+
+    let mut samples = engine.eval_incremental_samples(spacing, state);
+    let single_shot_full = was_empty && is_stroke_end && samples.len() >= 2;
+
+    // On live stroke lift with end taper enabled, synthesize a short tapered release
+    // tail along the last stroke direction when fewer than 4 tail dabs arrived on lift.
+    let mut is_tail_flags: Vec<bool> = vec![false; samples.len()];
+    if !was_empty
+        && is_stroke_end
+        && dyn_cfg.taper_end > 0.001
+        && samples.len() < 4
+        && state.last_tangent.length_squared() > 1e-4
+    {
+        let dir = state.last_tangent.normalize();
+        let origin = samples
+            .last()
+            .map(|(p, _)| *p)
+            .or(state.last_dab_pos)
+            .unwrap_or(Vec2::ZERO);
+        let tail_pressure = samples.last().map_or(1.0, |(_, pr)| *pr);
+        let tail_len = dyn_cfg.taper_end * (params.radius_px * 2.5).max(12.0);
+        let tail_steps = ((tail_len / spacing.max(1.0)).ceil() as usize).clamp(2, 16);
+        for k in 1..=tail_steps {
+            let f = k as f32 / tail_steps as f32;
+            samples.push((origin + dir * (tail_len * f), tail_pressure));
+            is_tail_flags.push(true);
+        }
+    }
+
+    if samples.is_empty() {
         return ExpandedDabs::default();
     }
 
-    let new_count = target_end - state.dispatched_count;
     let dabs_per_step = dyn_cfg.count.clamp(1, 8) as usize;
     let mut out = ExpandedDabs {
-        dabs: Vec::with_capacity(new_count * dabs_per_step),
-        shapes: Vec::with_capacity(new_count * dabs_per_step),
+        dabs: Vec::with_capacity(samples.len() * dabs_per_step),
+        shapes: Vec::with_capacity(samples.len() * dabs_per_step),
     };
 
-    let total_len = all_dabs.len().max(1);
-    for (rel_idx, &base_dab) in all_dabs
-        .iter()
-        .enumerate()
-        .take(target_end)
-        .skip(state.dispatched_count)
-    {
-        let dab_pos = Vec2::new(base_dab.pos[0], base_dab.pos[1]);
+    let sample_count = samples.len();
+    let start_taper_len = (dyn_cfg.taper_start * (params.radius_px * 8.0).max(40.0)).max(0.0);
+    let live_end_taper_len = if !single_shot_full && is_stroke_end && dyn_cfg.taper_end > 0.001 {
+        sample_count.max(1)
+    } else {
+        0
+    };
+
+    for (rel_idx, &(dab_pos, raw_pressure)) in samples.iter().enumerate() {
         let prev_pos = state.last_dab_pos.unwrap_or(dab_pos);
         let dt_px = state
             .last_dab_pos
             .map_or(0.0, |prev| (dab_pos - prev).length());
         let tangent = if rel_idx > 0 {
-            dab_pos - Vec2::new(all_dabs[rel_idx - 1].pos[0], all_dabs[rel_idx - 1].pos[1])
-        } else if rel_idx + 1 < all_dabs.len() {
-            Vec2::new(all_dabs[rel_idx + 1].pos[0], all_dabs[rel_idx + 1].pos[1]) - dab_pos
+            dab_pos - samples[rel_idx - 1].0
+        } else if rel_idx + 1 < sample_count {
+            samples[rel_idx + 1].0 - dab_pos
         } else {
             dab_pos - prev_pos
         };
+        if tangent.length_squared() > 1e-4 {
+            state.last_tangent = tangent.normalize();
+        }
         state.last_dab_pos = Some(dab_pos);
+        state.distance_traveled_px += dt_px;
 
         let tangent_angle = if tangent.length_squared() > 1e-4 {
             tangent.y.atan2(tangent.x)
+        } else if state.last_tangent.length_squared() > 1e-4 {
+            state.last_tangent.y.atan2(state.last_tangent.x)
         } else {
             0.0
         };
         let perp = if tangent.length_squared() > 1e-4 {
             let n = tangent.normalize();
             Vec2::new(-n.y, n.x)
+        } else if state.last_tangent.length_squared() > 1e-4 {
+            Vec2::new(-state.last_tangent.y, state.last_tangent.x)
         } else {
             Vec2::Y
         };
         let fwd = Vec2::new(-perp.y, perp.x);
 
+        let p = raw_pressure.clamp(0.0, 1.0);
+        let size_curve_mul = curves.size.eval(p);
+        let opac_curve_mul = curves.opacity.eval(p);
+        let flow_curve_mul = curves.flow.eval(p);
+        let pickup_curve_mul = curves.pickup.eval(p);
+        let eff_pickup = (params.pickup_rate * pickup_curve_mul).clamp(0.0, 1.0);
+
         let surface = grid.and_then(|g| {
             sample_wet_surface(g, dab_pos.x.round() as i32, dab_pos.y.round() as i32)
         });
         let mut reservoir_params = *params;
-        reservoir_params.pickup_rate = shape_pickup_curve(params.pickup_rate);
+        reservoir_params.pickup_rate = shape_pickup_curve(eff_pickup);
         let remaining = reservoir.step_pickup_and_deplete(&reservoir_params, dt_px, surface);
 
-        let prog = rel_idx as f32 / (total_len.saturating_sub(1).max(1) as f32);
-        let (taper_r, taper_a) = stroke_taper_factors(
-            prog,
-            dyn_cfg.taper_start,
-            dyn_cfg.taper_end,
-            dyn_cfg.taper_size,
-            dyn_cfg.taper_opacity,
-        );
+        let (taper_r, taper_a) = if single_shot_full {
+            let prog = rel_idx as f32 / (sample_count.saturating_sub(1).max(1) as f32);
+            stroke_taper_factors(
+                prog,
+                dyn_cfg.taper_start,
+                dyn_cfg.taper_end,
+                dyn_cfg.taper_size,
+                dyn_cfg.taper_opacity,
+            )
+        } else {
+            // Live incremental stroke: start taper ramps monotonically once from origin
+            // and stays at 1.0 for the rest of the stroke (never repeats mid-stroke).
+            let mut t = 1.0f32;
+            if start_taper_len > 0.001 && state.distance_traveled_px < start_taper_len {
+                t = t.min((state.distance_traveled_px / start_taper_len).clamp(0.0, 1.0));
+            }
+            if live_end_taper_len > 0 {
+                let tail_t = if is_tail_flags[rel_idx] {
+                    let rem = sample_count.saturating_sub(1).saturating_sub(rel_idx) as f32;
+                    let total_tail = is_tail_flags.iter().filter(|&&f| f).count().max(1) as f32;
+                    (rem / total_tail).clamp(0.0, 1.0)
+                } else {
+                    let rem = sample_count.saturating_sub(1).saturating_sub(rel_idx) as f32;
+                    (rem / live_end_taper_len as f32).clamp(0.0, 1.0)
+                };
+                t = t.min(tail_t);
+            }
+            let size_mul = dyn_cfg.taper_size + (1.0 - dyn_cfg.taper_size) * t;
+            let opac_mul = dyn_cfg.taper_opacity + (1.0 - dyn_cfg.taper_opacity) * t;
+            (size_mul.clamp(0.05, 1.0), opac_mul.clamp(0.0, 1.0))
+        };
+
+        let base_radius = (params.radius_px * size_curve_mul).max(0.0);
+        let base_flow = (params.flow * flow_curve_mul).clamp(0.0, 1.0);
+        let base_opacity = (params.opacity * opac_curve_mul).clamp(0.0, 1.0);
 
         let c_rand = dab_hash_unipolar(state.stroke_seed, state.step_counter, 0);
         let effective_count = if dyn_cfg.count_jitter > 0.0 {
@@ -723,14 +907,19 @@ where
             let r_s = dab_hash_bipolar(state.stroke_seed, sub_salt, 12);
             let r_v = dab_hash_bipolar(state.stroke_seed, sub_salt, 13);
 
-            let scatter_dist = dyn_cfg.scatter * base_dab.radius * 2.0;
+            let scatter_dist = dyn_cfg.scatter * base_radius * 2.0;
             let mut pos = dab_pos + perp * (r_scat1 * scatter_dist);
             if dyn_cfg.scatter_both_axes {
                 pos += fwd * (r_scat2 * scatter_dist);
             }
 
-            let size_scale = (1.0 - dyn_cfg.size_jitter * r_size).clamp(0.05, 1.0) * taper_r;
-            let opac_scale = (1.0 - dyn_cfg.opacity_jitter * r_opac).clamp(0.0, 1.0) * taper_a;
+            let size_scale = (1.0 - dyn_cfg.size_jitter * r_size).clamp(0.05, 1.0)
+                * taper_r
+                * tilt_eval.size_mul;
+            let opac_scale = (1.0 - dyn_cfg.opacity_jitter * r_opac).clamp(0.0, 1.0)
+                * taper_a
+                * base_opacity
+                * tilt_eval.opacity_mul;
             let flow_scale = (1.0 - dyn_cfg.flow_jitter * r_flow).clamp(0.0, 1.0);
 
             let mut rgb = [
@@ -758,14 +947,23 @@ where
                 );
             }
 
-            let mut dab = base_dab;
-            dab.pos = [pos.x, pos.y];
-            dab.radius = (base_dab.radius * size_scale).max(0.5);
-            dab.color = [rgb[0], rgb[1], rgb[2], opac_scale];
-            dab.flow = (base_dab.flow * (0.15 + 0.85 * remaining) * flow_scale).clamp(0.0, 1.0);
+            let flow_out = (base_flow * (0.15 + 0.85 * remaining) * flow_scale).clamp(0.0, 1.0);
+            let dab = BrushDabGpu {
+                pos: [pos.x, pos.y],
+                radius: (base_radius * size_scale).max(0.5),
+                hardness: (params.hardness + tilt_eval.hardness_delta).clamp(0.0, 1.0),
+                color: [rgb[0], rgb[1], rgb[2], opac_scale],
+                flow: flow_out,
+                wetness: params.wetness.clamp(0.0, 1.0),
+                impasto: flow_out,
+                pickup_mix: eff_pickup,
+            };
 
+            let azimuth_rot = tilt_eval
+                .azimuth_angle_rad
+                .map_or(0.0, |az| az * dyn_cfg.tilt.azimuth_strength.clamp(0.0, 1.0));
             let base_angle = dyn_cfg.angle_deg.to_radians()
-                + state.tilt[0] * 0.35
+                + azimuth_rot
                 + if dyn_cfg.follow_direction {
                     tangent_angle
                 } else {
@@ -773,7 +971,9 @@ where
                 }
                 + (r_ang * 0.5 * dyn_cfg.angle_jitter_deg.to_radians());
 
-            let rnd = (dyn_cfg.roundness * (1.0 - dyn_cfg.roundness_jitter * r_rnd))
+            let rnd = (dyn_cfg.roundness
+                * (1.0 - dyn_cfg.roundness_jitter * r_rnd)
+                * tilt_eval.roundness_mul)
                 .max(dyn_cfg.min_roundness.min(dyn_cfg.roundness))
                 .clamp(0.02, 1.0);
 
@@ -791,7 +991,7 @@ where
         state.step_counter = state.step_counter.wrapping_add(1);
     }
 
-    state.dispatched_count = target_end;
+    state.dispatched_count += samples.len();
     out
 }
 
@@ -1016,13 +1216,7 @@ mod tests {
         let run = |seed: u32, mirror: bool| {
             let mut res = BrushReservoir::new();
             res.load(BLUE, 1.0);
-            let mut st = DabExpansionState {
-                dispatched_count: 0,
-                last_dab_pos: None,
-                stroke_seed: seed,
-                step_counter: 0,
-                tilt: [0.0, 0.0],
-            };
+            let mut st = DabExpansionState::new(seed);
             expand_dabs(
                 &engine,
                 &params,
@@ -1161,5 +1355,179 @@ mod tests {
 
         // Lifting pen in PulledString stops where the taut string rested (no corner snap).
         assert!(stab.finish().is_empty());
+    }
+
+    #[test]
+    fn incremental_taper_ramps_once_at_start_and_never_repeats_mid_stroke() {
+        let params = BrushPresetParams {
+            radius_px: 10.0,
+            spacing_ratio: 0.25,
+            opacity: 1.0,
+            flow: 1.0,
+            depletion_rate: 0.0,
+            ..Default::default()
+        };
+        let dyn_cfg = DabDynamics {
+            taper_start: 0.5,
+            taper_end: 0.5,
+            taper_size: 0.2,
+            taper_opacity: 0.2,
+            pressure_curves: BrushPressureCurves {
+                size: crate::brush::PressureCurve::flat_one(),
+                opacity: crate::brush::PressureCurve::flat_one(),
+                flow: crate::brush::PressureCurve::flat_one(),
+                pickup: crate::brush::PressureCurve::flat_one(),
+            },
+            ..Default::default()
+        };
+
+        let mut engine = StrokeEngine::new();
+        let mut res = BrushReservoir::new();
+        res.load(BLUE, 1.0);
+        let mut st = DabExpansionState::new(7);
+
+        let mut mid_radii = Vec::new();
+        for i in 0..=15 {
+            engine.push_point(point(i as f32 * 20.0, 50.0, 1.0));
+            let batch = expand_dabs(
+                &engine,
+                &params,
+                &dyn_cfg,
+                &mut res,
+                [0.0; 3],
+                None,
+                false,
+                &mut st,
+                |p| vec![p],
+            );
+            for d in batch.dabs {
+                mid_radii.push(d.radius);
+            }
+        }
+        assert!(mid_radii.len() > 40);
+        // Start dab is tapered down.
+        assert!(mid_radii[0] < 3.0);
+        // Once past the start taper length (40 px), every mid-stroke dab stays full radius!
+        for (idx, &r) in mid_radii.iter().enumerate().skip(25) {
+            assert!(
+                (r - 10.0).abs() < 0.05,
+                "mid-stroke dab {idx} unexpectedly tapered to {r}"
+            );
+        }
+
+        // Lift emits a tapered end tail.
+        let tail = expand_dabs(
+            &engine,
+            &params,
+            &dyn_cfg,
+            &mut res,
+            [0.0; 3],
+            None,
+            true,
+            &mut st,
+            |p| vec![p],
+        );
+        assert!(!tail.dabs.is_empty());
+        assert!(tail.dabs.last().unwrap().radius < 3.0);
+    }
+
+    #[test]
+    fn pressure_curves_modulate_size_opacity_flow_and_pickup_independently() {
+        let params = BrushPresetParams {
+            radius_px: 20.0,
+            opacity: 1.0,
+            flow: 1.0,
+            pickup_rate: 0.8,
+            depletion_rate: 0.0,
+            ..Default::default()
+        };
+        let dyn_cfg = DabDynamics {
+            pressure_curves: BrushPressureCurves {
+                size: crate::brush::PressureCurve::from_gamma(2.0), // 0.5 -> 0.25
+                opacity: crate::brush::PressureCurve::linear(),     // 0.5 -> 0.5
+                flow: crate::brush::PressureCurve::from_gamma(0.5), // 0.5 -> 0.707
+                pickup: crate::brush::PressureCurve::from_gamma(3.0), // 0.5 -> 0.125
+            },
+            ..Default::default()
+        };
+        let mut engine = StrokeEngine::new();
+        engine.push_point(point(10.0, 10.0, 0.5));
+        let mut res = BrushReservoir::new();
+        res.load(BLUE, 1.0);
+        let mut st = DabExpansionState::new(1);
+        let out = expand_dabs(
+            &engine,
+            &params,
+            &dyn_cfg,
+            &mut res,
+            [0.0; 3],
+            None,
+            false,
+            &mut st,
+            |p| vec![p],
+        );
+        assert_eq!(out.dabs.len(), 1);
+        let d = out.dabs[0];
+        assert!(approx_eq(d.radius, 20.0 * 0.25, 0.15));
+        assert!(approx_eq(d.color[3], 0.5, 0.03));
+        assert!(approx_eq(d.flow, 0.5_f32.sqrt(), 0.05));
+        assert!(approx_eq(d.pickup_mix, 0.8 * 0.125, 0.03));
+    }
+
+    #[test]
+    fn expand_dabs_applies_tilt_altitude_and_azimuth_settings() {
+        let params = BrushPresetParams {
+            radius_px: 10.0,
+            opacity: 1.0,
+            flow: 1.0,
+            hardness: 0.8,
+            depletion_rate: 0.0,
+            ..Default::default()
+        };
+        let dyn_cfg = DabDynamics {
+            pressure_curves: BrushPressureCurves {
+                size: crate::brush::PressureCurve::flat_one(),
+                opacity: crate::brush::PressureCurve::flat_one(),
+                flow: crate::brush::PressureCurve::flat_one(),
+                pickup: crate::brush::PressureCurve::flat_one(),
+            },
+            tilt: BrushTiltSettings {
+                enabled: true,
+                altitude_angle_deg: 60.0,
+                altitude_size: 1.0,
+                altitude_opacity: -0.5,
+                altitude_roundness: 0.6,
+                altitude_hardness: -0.3,
+                azimuth_follow: true,
+                azimuth_offset_deg: 0.0,
+                azimuth_strength: 1.0,
+            },
+            ..Default::default()
+        };
+        let mut engine = StrokeEngine::new();
+        engine.push_point(point(10.0, 10.0, 1.0));
+        let mut res = BrushReservoir::new();
+        res.load(BLUE, 1.0);
+        let mut st = DabExpansionState::new(3);
+        st.tilt = [0.0, 1.0]; // flat, pointing +Y (PI/2)
+        let out = expand_dabs(
+            &engine,
+            &params,
+            &dyn_cfg,
+            &mut res,
+            [0.0; 3],
+            None,
+            false,
+            &mut st,
+            |p| vec![p],
+        );
+        assert_eq!(out.dabs.len(), 1);
+        let d = out.dabs[0];
+        let s = out.shapes[0];
+        assert!(approx_eq(d.radius, 20.0, 0.1));
+        assert!(approx_eq(d.color[3], 0.5, 0.05));
+        assert!(approx_eq(d.hardness, 0.5, 0.05));
+        assert!(approx_eq(s[0], std::f32::consts::FRAC_PI_2, 0.02));
+        assert!(approx_eq(s[1], 0.4, 0.05));
     }
 }

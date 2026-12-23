@@ -624,6 +624,7 @@ pub(crate) struct EditorState {
     transform_preview_dirty: bool,
     pub last_ppp: f32,
     pending_tool_points: Vec<Vec2>,
+    brush_flush_pending: bool,
     clipboard: Option<CanvasClipboard>,
     cursor_screen_pos: Option<[f32; 2]>,
     hovered_drop_file: Option<std::path::PathBuf>,
@@ -672,6 +673,7 @@ impl EditorState {
             transform_preview_dirty: false,
             last_ppp: 1.0,
             pending_tool_points: Vec::new(),
+            brush_flush_pending: false,
             clipboard: None,
             cursor_screen_pos: None,
             hovered_drop_file: None,
@@ -1286,18 +1288,18 @@ impl EditorState {
                 last_pressure: clamped_pressure,
                 last_tilt: tilt,
                 last_timestamp_ms: timestamp_ms,
-                expansion: DabExpansionState {
-                    dispatched_count: 0,
-                    last_dab_pos: None,
-                    stroke_seed: (timestamp_ms as u32)
-                        ^ (self.studio.readback().total_strokes() as u32)
-                            .wrapping_mul(2_654_435_761),
-                    step_counter: 0,
-                    tilt,
+                expansion: {
+                    let mut st = DabExpansionState::new(
+                        (timestamp_ms as u32)
+                            ^ (self.studio.readback().total_strokes() as u32)
+                                .wrapping_mul(2_654_435_761),
+                    );
+                    st.tilt = tilt;
+                    st
                 },
                 tx: EditTransaction::new("Brush", active_id),
             });
-            self.flush_stroke_dabs(true, ctx);
+            self.flush_stroke_dabs(false, ctx);
             return;
         }
 
@@ -1428,7 +1430,8 @@ impl EditorState {
                     timestamp_ms,
                 });
             }
-            self.flush_stroke_dabs(true, ctx);
+            // Coalesce high-frequency touch/stylus move events into one GPU submit per frame.
+            self.brush_flush_pending = true;
             return;
         }
 
@@ -1456,6 +1459,10 @@ impl EditorState {
 
     /// Coalesces and executes queued high-frequency drag updates once per frame.
     pub fn flush_pending_interactive_work(&mut self, ctx: &mut EditorGpuCtx<'_>) {
+        if self.brush_flush_pending {
+            self.brush_flush_pending = false;
+            self.flush_stroke_dabs(false, ctx);
+        }
         if !self.pending_tool_points.is_empty() {
             let points = std::mem::take(&mut self.pending_tool_points);
             if let Some((layer_id, session)) = &mut self.active_tool_session {
@@ -1507,6 +1514,7 @@ impl EditorState {
         }
 
         if let Some(stroke) = &mut self.active_brush {
+            self.brush_flush_pending = false;
             let tail = stroke.stabilizer.finish();
             let pressure = stroke.last_pressure;
             let tilt = stroke.last_tilt;
@@ -1672,6 +1680,7 @@ impl EditorState {
         self.select_drag = None;
         self.transform_drag = None;
         self.pending_tool_points.clear();
+        self.brush_flush_pending = false;
         if let Some((layer_id, session)) = self.active_tool_session.take()
             // LassoFill only mutates the grid inside `end()` and Eyedropper/Select/
             // Transform never mutate, so dropping those sessions needs no rollback.
@@ -2726,6 +2735,7 @@ impl EditorState {
             self.perform_autosave(true);
         }
         if let Some(idx) = actions.select_brush_preset {
+            self.studio.view.brush_rename_target = None;
             self.apply_brush_preset(idx, ctx);
         }
         if actions.save_brush_settings {
@@ -2738,7 +2748,15 @@ impl EditorState {
                 self.save_brush_library_to_disk();
             }
         }
+        if let Some((idx, new_name)) = actions.rename_brush_preset
+            && self.studio.rename_brush_preset(idx, &new_name)
+        {
+            self.studio.view.brush_rename_target = None;
+            self.save_brush_library_to_disk();
+            self.set_status(format!("Renamed brush to \"{}\".", new_name.trim()));
+        }
         if let Some(idx) = actions.delete_brush_preset {
+            self.studio.view.brush_rename_target = None;
             self.delete_brush_preset(idx, ctx);
         }
         if let Some(pack_src) = actions.delete_brush_pack {
@@ -3004,6 +3022,75 @@ impl EditorState {
             }
             LayerCommand::MoveUp { id } => self.apply_tree_reorder(|doc| doc.move_layer_up(id)),
             LayerCommand::MoveDown { id } => self.apply_tree_reorder(|doc| doc.move_layer_down(id)),
+            LayerCommand::MergeDown { id } => {
+                if self.text_session.is_some()
+                    || self.floating_transform.is_some()
+                    || self.active_brush.is_some()
+                    || self.active_tool_session.is_some()
+                {
+                    self.cancel_or_end_active_input(ctx);
+                }
+                match self.doc.merge_layer_down(id) {
+                    Ok(outcome) => {
+                        let after = self
+                            .doc
+                            .find_layer(outcome.merged_id)
+                            .cloned()
+                            .into_iter()
+                            .collect();
+                        self.history.push_layer(LayerHistoryOp::ReplaceLayers {
+                            parent_id: outcome.parent_id,
+                            index: outcome.index,
+                            before: outcome.removed,
+                            after,
+                            before_active: outcome.prev_active,
+                            after_active: outcome.merged_id,
+                        });
+                        self.autosave_dirty = true;
+                        self.set_status("Merged layer down.".to_string());
+                        true
+                    }
+                    Err(e) => {
+                        self.set_status(format!("Cannot merge: {e}"));
+                        false
+                    }
+                }
+            }
+            LayerCommand::MergeGroup { id } => {
+                if self.text_session.is_some()
+                    || self.floating_transform.is_some()
+                    || self.active_brush.is_some()
+                    || self.active_tool_session.is_some()
+                {
+                    self.cancel_or_end_active_input(ctx);
+                }
+                match self.doc.merge_group(id) {
+                    Ok(outcome) => {
+                        self.studio.view.collapsed_groups.remove(&id);
+                        let after = self
+                            .doc
+                            .find_layer(outcome.merged_id)
+                            .cloned()
+                            .into_iter()
+                            .collect();
+                        self.history.push_layer(LayerHistoryOp::ReplaceLayers {
+                            parent_id: outcome.parent_id,
+                            index: outcome.index,
+                            before: outcome.removed,
+                            after,
+                            before_active: outcome.prev_active,
+                            after_active: outcome.merged_id,
+                        });
+                        self.autosave_dirty = true;
+                        self.set_status("Merged group into raster layer.".to_string());
+                        true
+                    }
+                    Err(e) => {
+                        self.set_status(format!("Cannot merge group: {e}"));
+                        false
+                    }
+                }
+            }
         }
     }
 
@@ -3382,6 +3469,7 @@ impl EditorState {
         self.transform_preview_dirty = false;
         self.select_drag = None;
         self.pending_tool_points.clear();
+        self.brush_flush_pending = false;
         self.selection.clear();
     }
 
@@ -3406,6 +3494,7 @@ impl EditorState {
         self.history = StudioHistory::default();
         self.sync_history_memory_budget();
         self.project_fonts = project_fonts;
+        self.studio.view.collapsed_groups.clear();
         self.clear_transient_edit_sessions();
         ctx.paint_gpu.clear_gpu_tiles();
         self.apply_canvas_background(ctx);
@@ -4947,6 +5036,8 @@ fn dab_dynamics_from_brush(d: &brush_io::BrushDynamics) -> DabDynamics {
         hue_jitter: d.hue_jitter,
         saturation_jitter: d.saturation_jitter,
         brightness_jitter: d.brightness_jitter,
+        pressure_curves: d.pressure_curves,
+        tilt: d.tilt,
     }
 }
 

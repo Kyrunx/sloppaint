@@ -1,8 +1,8 @@
 # PHASE_STATE.md
 
-- **Current Phase:** Post-Audit Studio Features (Background Height-Map Impasto, Brush Export, Preferences & UI Polish) — COMPLETE
-- **Current Batch:** Studio Feature Pass (Complete)
-- **Last Clean Commit:** `126863e` + `audit/batch-13` + Studio Feature Pass (`validate_shaders.sh`, `cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace`: 292 passed / 0 failed / 1 ignored)
+- **Current Phase:** v1.1.0 Feature Pass (Pressure Curves, Tilt Menu, Layer Merge, Group Collapse, Brush Rename, UI & Android Small-Brush Fixes) — COMPLETE
+- **Current Batch:** v1.1.0 Release
+- **Last Clean Commit:** `b844cd2` + v1.1.0 feature pass (`validate_shaders.sh`, `cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace`: 301 passed / 0 failed / 1 ignored)
 
 ## Completed Foundation (Phases 0–7)
 - [x] **Phases 0–7:** Workspace crates (`paint_core`, `paint_pigment`, `brush_io`, `tools_engine`, `layer_psd`, `anim_timeline`, `rulers_3d`, `app_shell`), Kubelka-Munk 8-band mixer, core tools + undo, `.abr`/`.sut`/`.psd`, timeline, perspective rulers + `.obj`/`.fbx` bone posing, and 5-platform shell.

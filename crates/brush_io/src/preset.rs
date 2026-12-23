@@ -1,8 +1,8 @@
 //! Shared data model, tip bitmaps, comprehensive brush settings (Photoshop/CSP/Procreate),
 //! and typed errors for `.abr`, `.sut`, `.brush`, and `.brushset` import.
 
-use paint_core::SmoothingMode;
 use paint_core::wet_paint::BrushPresetParams;
+use paint_core::{BrushPressureCurves, BrushTiltSettings, SmoothingMode};
 use png::{ColorType, Decoder, Transformations};
 use thiserror::Error;
 
@@ -464,6 +464,10 @@ pub struct BrushDynamics {
     pub grain_invert: bool,
     /// Watercolor edge pooling / Photoshop "Wet Edges" halo (`0.0..=1.0`).
     pub wet_edges: f32,
+    /// Per-channel editable stylus pressure curves (size, opacity, flow, pickup).
+    pub pressure_curves: BrushPressureCurves,
+    /// Stylus tilt altitude and azimuth modulation settings.
+    pub tilt: BrushTiltSettings,
 }
 
 impl BrushDynamics {
@@ -506,6 +510,8 @@ impl BrushDynamics {
             grain_moving: false,
             grain_invert: false,
             wet_edges: 0.0,
+            pressure_curves: BrushPressureCurves::default(),
+            tilt: BrushTiltSettings::default(),
         }
     }
 }

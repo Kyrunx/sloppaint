@@ -31,6 +31,41 @@ static ANDROID_SAVE_URI_MAP: Mutex<Option<HashMap<PathBuf, String>>> = Mutex::ne
 #[cfg(target_os = "android")]
 static ANDROID_ANIM_TREE_URI: Mutex<Option<String>> = Mutex::new(None);
 
+#[cfg(target_os = "android")]
+static ANDROID_TILT_RAD_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(target_os = "android")]
+static ANDROID_ORIENT_RAD_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(target_os = "android")]
+static ANDROID_TILT_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// JNI callback invoked by `SlopPaintActivity.dispatchTouchEvent` for hardware stylus tilt axes.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_sloppaint_app_SlopPaintActivity_nativeOnStylusTilt<'local>(
+    _env: jni::EnvUnowned<'local>,
+    _class: jni::objects::JClass<'local>,
+    tilt_rad: f32,
+    orientation_rad: f32,
+    active: u8,
+) {
+    use std::sync::atomic::Ordering;
+    let is_active = active != 0 && tilt_rad.is_finite() && orientation_rad.is_finite();
+    ANDROID_TILT_RAD_BITS.store(
+        if is_active { tilt_rad.to_bits() } else { 0 },
+        Ordering::Relaxed,
+    );
+    ANDROID_ORIENT_RAD_BITS.store(
+        if is_active {
+            orientation_rad.to_bits()
+        } else {
+            0
+        },
+        Ordering::Relaxed,
+    );
+    ANDROID_TILT_ACTIVE.store(is_active, Ordering::Release);
+}
+
 /// Maps [`DialogKind`] to the integer ID shared with `SlopPaintActivity.java`.
 #[must_use]
 pub const fn dialog_kind_to_android_id(kind: DialogKind) -> i32 {
@@ -413,7 +448,7 @@ pub fn stylus_from_winit_force(force: Option<Force>, azimuth_rad: f32) -> Stylus
 
 /// Converts Android `AMotionEvent` axis readings (`PRESSURE`, `ORIENTATION` radians, `TILT` radians
 /// away from vertical) into [`StylusReading`] for `paint_core::StylusPoint`.
-#[cfg(test)]
+#[cfg(any(test, target_os = "android"))]
 #[must_use]
 pub fn stylus_from_android_motion(
     pressure: f32,
@@ -709,7 +744,23 @@ impl TouchGestureRecognizer {
         } else {
             0.0
         };
-        let stylus = stylus_from_winit_force(touch.force, azimuth);
+        #[allow(unused_mut)]
+        let mut stylus = stylus_from_winit_force(touch.force, azimuth);
+        #[cfg(target_os = "android")]
+        if stylus.tilt_x == 0.0
+            && stylus.tilt_y == 0.0
+            && ANDROID_TILT_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
+        {
+            let tilt_rad =
+                f32::from_bits(ANDROID_TILT_RAD_BITS.load(std::sync::atomic::Ordering::Relaxed));
+            let orient_rad =
+                f32::from_bits(ANDROID_ORIENT_RAD_BITS.load(std::sync::atomic::Ordering::Relaxed));
+            let live = stylus_from_android_motion(stylus.pressure, orient_rad, tilt_rad);
+            stylus.tilt_x = live.tilt_x;
+            stylus.tilt_y = live.tilt_y;
+            stylus.azimuth_rad = live.azimuth_rad;
+            stylus.altitude_rad = live.altitude_rad;
+        }
         let touch_is_stylus = self.is_stylus_touch(touch);
 
         // When Palm Rejection is enabled and the stylus is already painting on canvas,

@@ -414,8 +414,13 @@ fn cs_paint_dab(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     for (var i = 0u; i < params.dab_count; i = i + 1u) {
         let dab = dabs[i];
+        let delta = canvas_pos - dab.pos;
+        let r = dab.radius;
+        if abs(delta.x) > r || abs(delta.y) > r || dot(delta, delta) > r * r {
+            continue;
+        }
         let shape = dab_shapes[i];
-        let mask = sample_dab_mask(canvas_pos, canvas_pos - dab.pos, dab.radius, dab.hardness, shape);
+        let mask = sample_dab_mask(canvas_pos, delta, r, dab.hardness, shape);
         if mask <= 0.0 {
             continue;
         }

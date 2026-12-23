@@ -20,6 +20,7 @@ pub mod surface;
 pub mod wet_paint;
 
 pub use background::{CanvasBackground, MAX_PAPER_TOOTH};
+pub use brush::{BrushPressureCurves, BrushTiltSettings, PressureCurve, TiltEval};
 pub use stroke::{SmoothingMode, StrokeStabilizer};
 
 use std::collections::HashMap;

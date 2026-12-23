@@ -39,6 +39,15 @@ pub enum LayerHistoryOp {
         before_active: LayerId,
         after_active: LayerId,
     },
+    /// Atomic replacement of a contiguous layer slice (used by Merge Down / Merge Group).
+    ReplaceLayers {
+        parent_id: Option<LayerId>,
+        index: usize,
+        before: Vec<Layer>,
+        after: Vec<Layer>,
+        before_active: LayerId,
+        after_active: LayerId,
+    },
 }
 
 /// Single step on the studio undo/redo stack.
@@ -177,6 +186,10 @@ fn step_bytes(step: &StudioHistoryStep) -> usize {
         StudioHistoryStep::Layer(op) => match op {
             LayerHistoryOp::InsertLayer { layer, .. }
             | LayerHistoryOp::RemoveLayer { layer, .. } => layer_subtree_bytes(layer),
+            LayerHistoryOp::ReplaceLayers { before, after, .. } => {
+                before.iter().map(layer_subtree_bytes).sum::<usize>()
+                    + after.iter().map(layer_subtree_bytes).sum::<usize>()
+            }
             LayerHistoryOp::SetMeta { .. } | LayerHistoryOp::ReorderTree { .. } => 0,
         },
     }
@@ -265,6 +278,29 @@ fn apply_layer_op(doc: &mut Document, op: &LayerHistoryOp, undo: bool) {
                 (after, *after_active)
             };
             if doc.apply_outline(target_outline) && doc.find_layer(target_active).is_some() {
+                doc.active_layer = target_active;
+            }
+        }
+        LayerHistoryOp::ReplaceLayers {
+            parent_id,
+            index,
+            before,
+            after,
+            before_active,
+            after_active,
+        } => {
+            let (remove_count, replacement_src, target_active) = if undo {
+                (after.len(), before, *before_active)
+            } else {
+                (before.len(), after, *after_active)
+            };
+            let mut restored: Vec<Layer> = replacement_src.clone();
+            for layer in &mut restored {
+                mark_layer_subtree_dirty(layer);
+            }
+            if doc.replace_layers_at(*parent_id, *index, remove_count, restored)
+                && doc.find_layer(target_active).is_some()
+            {
                 doc.active_layer = target_active;
             }
         }
