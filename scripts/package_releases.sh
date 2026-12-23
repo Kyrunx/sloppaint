@@ -14,6 +14,7 @@ IOS_MODE="ipa"
 ANDROID_ARGS=(--release)
 SIGN_MODE=""
 PUBLISH_GH=0
+KEEP_DIST=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -24,6 +25,10 @@ while [[ $# -gt 0 ]]; do
         --ios-mode)
             IOS_MODE="${2:-}"
             shift 2
+            ;;
+        --keep-dist)
+            KEEP_DIST=1
+            shift
             ;;
         --allow-debug-android-keystore)
             ANDROID_ARGS+=(--allow-debug-keystore)
@@ -46,6 +51,7 @@ while [[ $# -gt 0 ]]; do
 Usage: $0 [options]
   --targets <csv>                  Comma-separated targets (default: linux,windows,android,ios)
   --ios-mode <ipa|xcframework>     Build full .ipa via xtool or xcframework tarball (default: ipa)
+  --keep-dist                      Preserve existing artifacts in target/dist/ when rebuilding a subset
   --allow-debug-android-keystore   Permit debug keystore fallback for local Android test builds
   --sign-gpg                       Create detached SHA256SUMS.txt.asc signature via gpg
   --sign-minisign                  Create detached SHA256SUMS.txt.minisig signature via minisign
@@ -62,7 +68,9 @@ done
 
 verify_or_sync_versions "$ROOT_DIR" "$VERSION" "$VERSION_CODE" --check
 
-rm -rf "$DIST_DIR"
+if [[ "$KEEP_DIST" -ne 1 ]]; then
+    rm -rf "$DIST_DIR"
+fi
 mkdir -p "$DIST_DIR"
 
 has_target() {
@@ -87,22 +95,29 @@ if has_target linux; then
 fi
 
 if has_target windows; then
-    WIN_LIBS="${SLOPPAINT_WIN_LIBS:-$ROOT_DIR/packaging/win_libs}"
-    if ! command -v lld-link >/dev/null 2>&1; then
-        echo "Error: 'lld-link' is required to cross-compile the Windows MSVC release artifact." >&2
-        exit 1
-    fi
-    if [[ ! -d "$WIN_LIBS" ]]; then
-        echo "Error: Windows MSVC import libraries not found at '$WIN_LIBS'. Set SLOPPAINT_WIN_LIBS or vendor them into packaging/win_libs/." >&2
-        exit 1
-    fi
     echo "==> Packaging Windows x86_64 MSVC release bundle (v$VERSION)..."
-    (
-        cd "$ROOT_DIR" && \
-        CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=/usr/bin/lld-link \
-        RUSTFLAGS="-L native=$WIN_LIBS -C link-arg=/DEFAULTLIB:msvcrt.lib -C link-arg=/DEFAULTLIB:ucrtbase.lib -C link-arg=/DEFAULTLIB:crt_shim.lib" \
-        cargo build --release --offline --target x86_64-pc-windows-msvc -p app_shell --bin app_shell
-    )
+    if command -v cargo-xwin >/dev/null 2>&1; then
+        (
+            cd "$ROOT_DIR" && \
+            cargo xwin build --release --target x86_64-pc-windows-msvc -p app_shell --bin app_shell
+        )
+    else
+        WIN_LIBS="${SLOPPAINT_WIN_LIBS:-$ROOT_DIR/packaging/win_libs}"
+        if ! command -v lld-link >/dev/null 2>&1; then
+            echo "Error: 'cargo-xwin' or 'lld-link' is required to cross-compile the Windows MSVC release artifact." >&2
+            exit 1
+        fi
+        if [[ ! -d "$WIN_LIBS" ]]; then
+            echo "Error: Windows MSVC import libraries not found at '$WIN_LIBS'. Install cargo-xwin, set SLOPPAINT_WIN_LIBS, or vendor them into packaging/win_libs/." >&2
+            exit 1
+        fi
+        (
+            cd "$ROOT_DIR" && \
+            CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=/usr/bin/lld-link \
+            RUSTFLAGS="-L native=$WIN_LIBS -C link-arg=/DEFAULTLIB:msvcrt.lib -C link-arg=/DEFAULTLIB:ucrtbase.lib -C link-arg=/DEFAULTLIB:crt_shim.lib" \
+            cargo build --release --offline --target x86_64-pc-windows-msvc -p app_shell --bin app_shell
+        )
+    fi
     WIN_STAGE="$DIST_DIR/stage_win/sloppaint-v$VERSION-windows-x86_64"
     mkdir -p "$WIN_STAGE"
     cp "$ROOT_DIR/target/x86_64-pc-windows-msvc/release/app_shell.exe" "$WIN_STAGE/sloppaint.exe"
