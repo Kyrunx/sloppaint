@@ -70,15 +70,22 @@ pub fn export_procreate_brushset_bytes(
         ));
     }
     let mut folder_ids = Vec::with_capacity(brushes.len());
+    let mut used_folders = std::collections::HashSet::with_capacity(brushes.len());
     let mut files: Vec<(String, Vec<u8>)> = Vec::with_capacity(1 + brushes.len() * 3);
 
     for (idx, brush) in brushes.iter().enumerate() {
-        let folder = brush
+        let base = brush
             .uuid
             .as_deref()
             .map(sanitize_zip_segment)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("brush-{:04}", idx + 1));
+        let mut folder = base.clone();
+        let mut suffix = 2u32;
+        while !used_folders.insert(folder.clone()) {
+            folder = format!("{base}-{suffix}");
+            suffix += 1;
+        }
         folder_ids.push(folder);
     }
 
@@ -1521,5 +1528,32 @@ mod tests {
             m[pos] ^= 0x7F;
             let _ = import_procreate_bytes("corrupt", &m);
         }
+    }
+
+    #[test]
+    fn export_procreate_brushset_deduplicates_identical_uuids() {
+        let a = ImportedBrush {
+            name: "Brush Alpha".to_string(),
+            uuid: Some("same-uuid".to_string()),
+            params: BrushPresetParams::default(),
+            dynamics: BrushDynamics::for_format(BrushSourceFormat::Procreate),
+            tip: None,
+            texture: None,
+        };
+        let b = ImportedBrush {
+            name: "Brush Beta".to_string(),
+            uuid: Some("same-uuid".to_string()),
+            params: BrushPresetParams::default(),
+            dynamics: BrushDynamics::for_format(BrushSourceFormat::Procreate),
+            tip: None,
+            texture: None,
+        };
+
+        let zip = export_procreate_brushset_bytes("Dupes", &[a, b]).expect("export brushset");
+        let pack = import_procreate_bytes("Dupes", &zip).expect("reimport brushset");
+        assert_eq!(pack.brushes.len(), 2);
+        let mut names: Vec<&str> = pack.brushes.iter().map(|br| br.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, vec!["Brush Alpha", "Brush Beta"]);
     }
 }

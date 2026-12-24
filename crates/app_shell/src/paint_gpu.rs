@@ -1183,7 +1183,23 @@ impl PaintGpuPipeline {
         if dabs.is_empty() {
             return Vec::new();
         }
-        let touched = TileGrid::touched_tiles(dabs);
+        let bound_scale = if self.tip_width > 0 && self.tip_height > 0 {
+            std::f32::consts::SQRT_2
+        } else {
+            1.0
+        };
+        let touched = if bound_scale > 1.0 {
+            let expanded: Vec<BrushDabGpu> = dabs
+                .iter()
+                .map(|d| BrushDabGpu {
+                    radius: d.radius.max(0.0) * bound_scale,
+                    ..*d
+                })
+                .collect();
+            TileGrid::touched_tiles(&expanded)
+        } else {
+            TileGrid::touched_tiles(dabs)
+        };
         if touched.is_empty() {
             return Vec::new();
         }
@@ -1253,7 +1269,7 @@ impl PaintGpuPipeline {
                     let mut tile_dabs = Vec::new();
                     let mut tile_shapes = Vec::new();
                     for (dab, shape) in dabs.iter().zip(padded_shapes.iter()) {
-                        let r = dab.radius.max(0.0);
+                        let r = dab.radius.max(0.0) * bound_scale;
                         if dab.pos[0] + r >= ox
                             && dab.pos[0] - r <= tile_max_x
                             && dab.pos[1] + r >= oy
@@ -4016,5 +4032,94 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn headless_gpu_square_tip_bitmap_preserves_corners_unrotated_and_rotated() {
+        let Some((_gpu_guard, device, queue)) = create_headless_gpu() else {
+            return;
+        };
+        let mut pipe = PaintGpuPipeline::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            256,
+            256,
+            256,
+            256,
+        );
+        let tip = brush_io::TipBitmap::new(4, 4, vec![1.0; 16]).unwrap();
+        pipe.set_brush_tip(&device, Some(&tip));
+
+        let dab = BrushDabGpu {
+            pos: [128.0, 128.0],
+            radius: 20.0,
+            hardness: 1.0,
+            color: [1.0, 0.2, 0.1, 1.0],
+            flow: 1.0,
+            wetness: 0.0,
+            impasto: 0.0,
+            pickup_mix: 0.0,
+        };
+
+        // Unrotated square tip: corner at (128+17, 128+17) has dist ~24.0 > r=20.0, <= 20*sqrt(2).
+        let mut grid_unrot = TileGrid::new();
+        pipe.dispatch_dabs_on_layer_with_shape(
+            &device,
+            &queue,
+            &mut grid_unrot,
+            LayerId(1),
+            false,
+            0.0,
+            1.0,
+            &[dab],
+        );
+        pipe.readback_layer_tiles(
+            &device,
+            &queue,
+            LayerId(1),
+            &mut grid_unrot,
+            &[TileCoord { x: 0, y: 0 }],
+        )
+        .unwrap();
+        let corner_unrot = grid_unrot
+            .get_tile(TileCoord { x: 0, y: 0 })
+            .unwrap()
+            .get_pixel(145, 145)
+            .unwrap();
+        assert!(
+            corner_unrot[3] > 0.9,
+            "unrotated square tip corner clipped: {corner_unrot:?}"
+        );
+
+        // Rotated 45 deg: corner along +X at (128+24, 128) has dist ~24.0 > r=20.0, <= 20*sqrt(2).
+        let mut grid_rot = TileGrid::new();
+        pipe.dispatch_dabs_on_layer_with_shape(
+            &device,
+            &queue,
+            &mut grid_rot,
+            LayerId(2),
+            false,
+            std::f32::consts::FRAC_PI_4,
+            1.0,
+            &[dab],
+        );
+        pipe.readback_layer_tiles(
+            &device,
+            &queue,
+            LayerId(2),
+            &mut grid_rot,
+            &[TileCoord { x: 0, y: 0 }],
+        )
+        .unwrap();
+        let corner_rot = grid_rot
+            .get_tile(TileCoord { x: 0, y: 0 })
+            .unwrap()
+            .get_pixel(152, 128)
+            .unwrap();
+        assert!(
+            corner_rot[3] > 0.9,
+            "rotated square tip corner clipped: {corner_rot:?}"
+        );
     }
 }

@@ -756,6 +756,8 @@ fn decode_text_spec_v2(r: &mut BinReader<'_, AnimError>) -> Result<TextBoxSpec, 
     })
 }
 
+const MAX_LAYER_GROUP_DEPTH: usize = 64;
+
 pub(crate) fn decode_document_v2(
     r: &mut BinReader<'_, AnimError>,
     width: u32,
@@ -775,7 +777,7 @@ pub(crate) fn decode_document_v2(
     doc.background = decode_background_v2(r, assets, flags)?;
     let layer_count = r.read_u32()? as usize;
     for _ in 0..layer_count {
-        doc.layers.push(decode_layer_v2(r, assets, flags)?);
+        doc.layers.push(decode_layer_v2(r, assets, flags, 0)?);
     }
     if doc.layers.is_empty() {
         doc.add_raster_layer("Layer 1");
@@ -849,7 +851,14 @@ fn decode_layer_v2(
     r: &mut BinReader<'_, AnimError>,
     assets: &BlobTable,
     flags: V2SectionFlags,
+    depth: usize,
 ) -> Result<Layer, AnimError> {
+    if depth > MAX_LAYER_GROUP_DEPTH {
+        return Err(AnimError::CorruptData {
+            section: ".slop v2 layer",
+            reason: "layer group nesting exceeds depth limit",
+        });
+    }
     let id = LayerId(r.read_u64()?);
     let name = r.read_str()?;
     let visible = r.read_u8()? != 0;
@@ -895,7 +904,7 @@ fn decode_layer_v2(
             let child_count = r.read_u32()? as usize;
             let mut children = Vec::with_capacity(child_count.min(256));
             for _ in 0..child_count {
-                children.push(decode_layer_v2(r, assets, flags)?);
+                children.push(decode_layer_v2(r, assets, flags, depth + 1)?);
             }
             LayerKind::Group { children }
         }
@@ -1411,5 +1420,31 @@ mod tests {
             loaded.frame_docs[&0].background,
             CanvasBackground::TransparentCheckerboard
         );
+    }
+
+    #[test]
+    fn decode_layer_v2_rejects_excessive_group_nesting() {
+        let mut buf = Vec::new();
+        let depth = MAX_LAYER_GROUP_DEPTH + 2;
+        for i in 0..depth {
+            write_u64(&mut buf, (i + 1) as u64);
+            write_str(&mut buf, "G");
+            write_u8(&mut buf, 1); // visible
+            write_f32(&mut buf, 1.0); // opacity
+            write_u8(&mut buf, 0); // Normal
+            write_u8(&mut buf, 0); // alpha_lock
+            write_u8(&mut buf, 0); // clipping_mask
+            write_u8(&mut buf, 0); // wetness_locked
+            write_u8(&mut buf, 1); // Group tag
+            write_u32(&mut buf, 1); // 1 child
+        }
+        let assets = BlobTable::new();
+        let flags = V2SectionFlags {
+            has_background: false,
+            has_text: false,
+        };
+        let mut r = BinReader::for_section(&buf, ".slop v2 layer");
+        let err = decode_layer_v2(&mut r, &assets, flags, 0).unwrap_err();
+        assert!(matches!(err, AnimError::CorruptData { .. }));
     }
 }

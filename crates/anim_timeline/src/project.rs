@@ -419,6 +419,8 @@ fn encode_layer(w: &mut Vec<u8>, layer: &Layer) -> Result<(), AnimError> {
     Ok(())
 }
 
+const MAX_LAYER_GROUP_DEPTH: usize = 64;
+
 pub(crate) fn decode_document(
     r: &mut BinReader<'_, AnimError>,
     width: u32,
@@ -435,7 +437,7 @@ pub(crate) fn decode_document(
     doc.value_check_overlay = r.read_u8()? != 0;
     let layer_count = r.read_u32()? as usize;
     for _ in 0..layer_count {
-        doc.layers.push(decode_layer(r)?);
+        doc.layers.push(decode_layer(r, 0)?);
     }
     if doc.layers.is_empty() {
         doc.add_raster_layer("Layer 1");
@@ -446,7 +448,13 @@ pub(crate) fn decode_document(
     Ok(doc)
 }
 
-fn decode_layer(r: &mut BinReader<'_, AnimError>) -> Result<Layer, AnimError> {
+fn decode_layer(r: &mut BinReader<'_, AnimError>, depth: usize) -> Result<Layer, AnimError> {
+    if depth > MAX_LAYER_GROUP_DEPTH {
+        return Err(AnimError::CorruptData {
+            section: ".slop v1 layer",
+            reason: "layer group nesting exceeds depth limit",
+        });
+    }
     let id = LayerId(r.read_u64()?);
     let name = r.read_str()?;
     let visible = r.read_u8()? != 0;
@@ -486,7 +494,7 @@ fn decode_layer(r: &mut BinReader<'_, AnimError>) -> Result<Layer, AnimError> {
             let child_count = r.read_u32()? as usize;
             let mut children = Vec::with_capacity(child_count.min(256));
             for _ in 0..child_count {
-                children.push(decode_layer(r)?);
+                children.push(decode_layer(r, depth + 1)?);
             }
             LayerKind::Group { children }
         }

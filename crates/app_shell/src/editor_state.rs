@@ -45,9 +45,8 @@ use crate::ref_3d_gpu::Ref3dGpuPipeline;
 use crate::studio_state::LayerCommand;
 use crate::text_session::ActiveTextSession;
 use crate::ui::{
-    CanvasOverlay, ColorPalette, MAX_PALETTE_COLORS, ReferenceImageData, StudioMode, StudioState,
-    UiActions, apply_workspace_layout, decode_palettes_file, encode_palettes_file,
-    encode_workspace_layout,
+    CanvasOverlay, ColorPalette, MAX_PALETTE_COLORS, StudioMode, StudioState, UiActions,
+    apply_workspace_layout, decode_palettes_file, encode_palettes_file, encode_workspace_layout,
 };
 
 /// Headless-compatible GPU backend handles passed into [`EditorState`] mutating operations.
@@ -2570,6 +2569,12 @@ impl EditorState {
         if let Some(path) = actions.load_reference_image {
             self.load_reference_image_path(std::path::Path::new(&path));
         }
+        if let Some(path) = actions.load_ref_panel {
+            self.load_ref_panel_path(std::path::Path::new(&path));
+        }
+        if let Some(path) = actions.save_ref_panel {
+            self.save_ref_panel_path(std::path::Path::new(&path));
+        }
         if actions.reference_to_canvas {
             self.reference_to_canvas_layer(ctx);
         }
@@ -2578,6 +2583,17 @@ impl EditorState {
         }
         if actions.open_reference_image_dialog && self.pending_dialog.is_none() {
             self.open_file_dialog_or_browser(DialogKind::OpenReferenceImage, "");
+        }
+        if actions.open_ref_panel_dialog && self.pending_dialog.is_none() {
+            self.open_file_dialog_or_browser(DialogKind::OpenRefPanel, "board.sloppanel");
+        }
+        if actions.save_ref_panel_dialog && self.pending_dialog.is_none() {
+            let default_name = if self.studio.reference_board.board_name.is_empty() {
+                "board.sloppanel".to_string()
+            } else {
+                self.studio.reference_board.board_name.clone()
+            };
+            self.open_file_dialog_or_browser(DialogKind::SaveRefPanel, &default_name);
         }
         if actions.open_brush_dialog && self.pending_dialog.is_none() {
             let p = self.studio.readback().brush_path().to_string();
@@ -3382,6 +3398,8 @@ impl EditorState {
             }
             DialogKind::ImportCanvasImage => self.import_image_to_canvas_path(path, ctx),
             DialogKind::OpenReferenceImage => self.load_reference_image_path(path),
+            DialogKind::OpenRefPanel => self.load_ref_panel_path(path),
+            DialogKind::SaveRefPanel => self.save_ref_panel_path(path),
         }
     }
 
@@ -3807,7 +3825,7 @@ impl EditorState {
         self.studio.active_preset = Some(idx);
         self.studio.brush = preset.params;
         self.studio.brush_dynamics = preset.dynamics;
-        self.studio.readback_mut().set_active_tool(ToolKind::Brush);
+        self.set_active_tool(ToolKind::Brush, ctx);
         ctx.paint_gpu.set_brush_tip(ctx.device, preset.tip.as_ref());
         ctx.paint_gpu
             .set_brush_grain(ctx.device, preset.texture.as_ref());
@@ -4338,25 +4356,16 @@ impl EditorState {
                     .filter(|s| !s.is_empty())
                     .unwrap_or("Reference")
                     .to_string();
-                let next_ver = self
-                    .studio
-                    .reference_image
-                    .as_ref()
-                    .map_or(1, |r| r.version + 1);
-                self.studio.reference_image = Some(ReferenceImageData {
-                    name: name.clone(),
-                    path: path.display().to_string(),
-                    width: img.width,
-                    height: img.height,
-                    linear_pixels: img.linear,
-                    srgb_rgba: img.srgb,
-                    zoom: 1.0,
-                    grayscale: false,
-                    flip_h: false,
-                    version: next_ver,
-                });
+                self.studio.reference_board.add_image(
+                    name.clone(),
+                    img.width,
+                    img.height,
+                    img.srgb,
+                    img.linear,
+                    None,
+                );
                 self.studio.view.show_reference_window = true;
-                self.set_status(format!("Loaded reference image {name}"));
+                self.set_status(format!("Added reference image {name}"));
             }
             Err(err) => {
                 self.set_status(format!("Reference load error: {err}"));
@@ -4364,8 +4373,58 @@ impl EditorState {
         }
     }
 
+    fn load_ref_panel_path(&mut self, path: &std::path::Path) {
+        match crate::ref_panel::load_sloppanel(path) {
+            Ok(board) => {
+                let count = board.items.len();
+                let name = if board.board_name.is_empty() {
+                    path.file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("board.sloppanel")
+                        .to_string()
+                } else {
+                    board.board_name.clone()
+                };
+                self.studio.reference_board = {
+                    let mut board = board;
+                    board.downscale_images_to_max_dim(self.studio.max_gpu_tex_dim.clamp(256, 4096));
+                    board.version = self.studio.reference_board.version.saturating_add(1);
+                    board
+                };
+                self.studio.view.show_reference_window = true;
+                self.set_status(format!("Loaded {name} ({count} item(s))"));
+            }
+            Err(err) => {
+                self.set_status(format!("Reference board load error: {err}"));
+            }
+        }
+    }
+
+    fn save_ref_panel_path(&mut self, path: &std::path::Path) {
+        let target = if path.extension().is_none() {
+            path.with_extension("sloppanel")
+        } else {
+            path.to_path_buf()
+        };
+        if let Err(err) = crate::ref_panel::save_sloppanel(&target, &self.studio.reference_board) {
+            self.set_status(format!("Reference board save error: {err}"));
+            return;
+        }
+        let name = target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("board.sloppanel")
+            .to_string();
+        self.studio.reference_board.board_name = name.clone();
+        match crate::mobile_stubs::sync_android_saved_file(&target) {
+            Ok(true) => self.set_status(format!("Saved reference board to Android ({name})")),
+            Ok(false) => self.set_status(format!("Saved reference board to {}", target.display())),
+            Err(err) => self.set_status(format!("Saved locally, Android write error: {err}")),
+        }
+    }
+
     fn reference_to_canvas_layer(&mut self, ctx: &mut EditorGpuCtx<'_>) {
-        let Some(ref_img) = self.studio.reference_image.clone() else {
+        let Some(ref_img) = self.studio.reference_board.selected_or_top_image().cloned() else {
             return;
         };
         self.insert_linear_image_layer(
@@ -6294,5 +6353,30 @@ mod tests {
         assert_eq!(editor.doc.layers.len(), 1);
         editor.doc.active_layer = l2;
         assert!(read_active_pixel(&mut editor.doc, 40, 40)[3] > 0.1);
+    }
+
+    #[test]
+    fn apply_brush_preset_commits_active_text_session() {
+        let Some((_gpu_guard, device, queue, mut paint_gpu, mut editor)) =
+            setup_headless_editor_256()
+        else {
+            return;
+        };
+        let mut ctx = EditorGpuCtx {
+            device: &device,
+            queue: &queue,
+            paint_gpu: &mut paint_gpu,
+            ref_3d_gpu: None,
+            viewport: [256, 256],
+        };
+        editor.set_active_tool(ToolKind::Text, &mut ctx);
+        editor.try_begin_text_session([64.0, 64.0], &mut ctx);
+        editor.text_insert("Hi", &mut ctx);
+        assert!(editor.text_session.is_some());
+
+        editor.apply_brush_preset(0, &mut ctx);
+        assert!(editor.text_session.is_none());
+        assert_eq!(editor.studio.readback().active_tool(), ToolKind::Brush);
+        assert!(editor.history.undo_len() >= 1);
     }
 }

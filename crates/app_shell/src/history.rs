@@ -120,6 +120,9 @@ impl StudioHistory {
     /// Updates the maximum retained undo/redo byte budget, trimming oldest steps if needed.
     pub fn set_max_bytes(&mut self, max_bytes: usize) {
         self.max_bytes = max_bytes.max(1);
+        while !self.redo_stack.is_empty() && self.total_bytes() > self.max_bytes {
+            self.redo_stack.remove(0);
+        }
         while self.undo_stack.len() > 1 && self.total_bytes() > self.max_bytes {
             self.undo_stack.remove(0);
         }
@@ -304,5 +307,37 @@ fn apply_layer_op(doc: &mut Document, op: &LayerHistoryOp, undo: bool) {
                 doc.active_layer = target_active;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_max_bytes_trims_redo_stack_when_over_budget() {
+        let mut doc = Document::new(256, 256).unwrap();
+        let mut hist = StudioHistory::with_limits(16, usize::MAX);
+
+        let mut big = Layer::new_raster(doc.alloc_id(), "Big");
+        if let LayerKind::Raster(g) = &mut big.kind {
+            g.set_pixel(1, 1, [1.0, 0.0, 0.0, 1.0]);
+        }
+        let tile_bytes = single_tile_bytes();
+        hist.push_layer(LayerHistoryOp::InsertLayer {
+            parent_id: None,
+            index: 1,
+            layer: big,
+            prev_active: doc.active_layer,
+            next_active: LayerId(99),
+        });
+        assert!(hist.undo_on(&mut doc).is_some());
+        assert_eq!(hist.redo_len(), 1);
+        assert_eq!(hist.undo_len(), 0);
+        assert!(hist.total_bytes() >= tile_bytes);
+
+        hist.set_max_bytes(1);
+        assert_eq!(hist.redo_len(), 0);
+        assert_eq!(hist.total_bytes(), 0);
     }
 }

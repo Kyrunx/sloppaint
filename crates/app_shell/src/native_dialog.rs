@@ -59,10 +59,14 @@ pub enum DialogKind {
     SaveBrush,
     /// Export a multi-brush pack file (`.slopbrush`, `.brushset`, `.slopb`).
     SaveBrushPack,
+    /// Open a `.sloppanel` PureRef-style reference board.
+    OpenRefPanel,
+    /// Save a `.sloppanel` PureRef-style reference board.
+    SaveRefPanel,
 }
 
 /// Complete list of every [`DialogKind`] variant for exhaustive parity checks and spec lookup.
-pub const ALL_DIALOG_KINDS: [DialogKind; 24] = [
+pub const ALL_DIALOG_KINDS: [DialogKind; 26] = [
     DialogKind::OpenBrush,
     DialogKind::PickBrushDir,
     DialogKind::OpenPsd,
@@ -87,6 +91,8 @@ pub const ALL_DIALOG_KINDS: [DialogKind; 24] = [
     DialogKind::OpenFontFile,
     DialogKind::SaveBrush,
     DialogKind::SaveBrushPack,
+    DialogKind::OpenRefPanel,
+    DialogKind::SaveRefPanel,
 ];
 
 /// Picker interaction mode encoded in [`DialogSpec`].
@@ -114,6 +120,7 @@ pub struct DialogSpec {
 const EXT_BRUSH: &[&str] = &["slopbrush", "slopb", "abr", "sut", "brush", "brushset"];
 const EXT_SAVE_BRUSH: &[&str] = &["slopbrush", "brush", "brushset", "slopb"];
 const EXT_SAVE_BRUSH_PACK: &[&str] = &["slopbrush", "brushset", "slopb"];
+const EXT_SLOPPANEL: &[&str] = &["sloppanel"];
 const EXT_IMAGE: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp"];
 const EXT_PSD: &[&str] = &["psd"];
 const EXT_PNG: &[&str] = &["png"];
@@ -366,6 +373,26 @@ const SPEC_SAVE_BRUSH_PACK: DialogSpec = DialogSpec {
     android_id: 23,
     java_const: "KIND_SAVE_BRUSH_PACK",
 };
+const SPEC_OPEN_REF_PANEL: DialogSpec = DialogSpec {
+    kind: DialogKind::OpenRefPanel,
+    mode: DialogMode::OpenFile,
+    title: "Open Reference Board (.sloppanel)",
+    filter_label: "Reference Board",
+    extensions: EXT_SLOPPANEL,
+    default_name: "board.sloppanel",
+    android_id: 24,
+    java_const: "KIND_OPEN_REF_PANEL",
+};
+const SPEC_SAVE_REF_PANEL: DialogSpec = DialogSpec {
+    kind: DialogKind::SaveRefPanel,
+    mode: DialogMode::SaveFile,
+    title: "Save Reference Board (.sloppanel)",
+    filter_label: "Reference Board",
+    extensions: EXT_SLOPPANEL,
+    default_name: "board.sloppanel",
+    android_id: 25,
+    java_const: "KIND_SAVE_REF_PANEL",
+};
 
 /// Validation error returned when a picked file/directory fails the [`DialogSpec`] contract.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -442,6 +469,8 @@ impl DialogKind {
             Self::OpenFontFile => &SPEC_OPEN_FONT_FILE,
             Self::SaveBrush => &SPEC_SAVE_BRUSH,
             Self::SaveBrushPack => &SPEC_SAVE_BRUSH_PACK,
+            Self::OpenRefPanel => &SPEC_OPEN_REF_PANEL,
+            Self::SaveRefPanel => &SPEC_SAVE_REF_PANEL,
         }
     }
 
@@ -1094,7 +1123,7 @@ mod tests {
             .unwrap_or(0);
         assert!(
             java_src.contains(&format!("MAX_DIALOG_KIND = {max_expected}"))
-                || java_src.contains("MAX_DIALOG_KIND = KIND_SAVE_BRUSH_PACK"),
+                || java_src.contains("MAX_DIALOG_KIND = KIND_SAVE_REF_PANEL"),
             "SlopPaintActivity.java MAX_DIALOG_KIND must match max android_id ({max_expected})"
         );
 

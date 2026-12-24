@@ -361,23 +361,6 @@ pub struct FileBrowserModal {
     pub error: Option<String>,
 }
 
-/// Loaded floating reference image panel state.
-#[derive(Debug, Clone)]
-pub struct ReferenceImageData {
-    pub name: String,
-    pub path: String,
-    pub width: u32,
-    pub height: u32,
-    /// Linear RGBA pixels row-major for eyedropper sampling.
-    pub linear_pixels: Vec<[f32; 4]>,
-    /// sRGBA pixels row-major for preview texture upload.
-    pub srgb_rgba: Vec<u8>,
-    pub zoom: f32,
-    pub grayscale: bool,
-    pub flip_h: bool,
-    pub version: u64,
-}
-
 /// Dedicated status toast channel owned by the renderer readback snapshot and read by the UI.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ToastChannel {
@@ -459,6 +442,7 @@ pub struct ViewChrome {
     pub show_home_screen: bool,
     pub file_browser: Option<FileBrowserModal>,
     pub show_reference_window: bool,
+    pub ref_eyedrop_mode: bool,
     pub color_panel_tab: ColorPanelTab,
     pub color_panel_mode: RightPanelMode,
     pub layers_panel_mode: RightPanelMode,
@@ -501,6 +485,7 @@ impl Default for ViewChrome {
             show_home_screen: true,
             file_browser: None,
             show_reference_window: false,
+            ref_eyedrop_mode: false,
             color_panel_tab: ColorPanelTab::Colors,
             color_panel_mode: RightPanelMode::Docked,
             layers_panel_mode: RightPanelMode::Docked,
@@ -1280,7 +1265,7 @@ pub struct StudioState {
     pub palm_rejection: bool,
     pub autosave_enabled: bool,
     pub autosave_interval_secs: u32,
-    pub reference_image: Option<ReferenceImageData>,
+    pub reference_board: crate::ref_panel::ReferenceBoard,
     pub max_gpu_tex_dim: u32,
     // ── 3D / Rulers Session State ────────────────────────────────────────────
     pub ruler: PerspectiveRuler,
@@ -2359,7 +2344,7 @@ impl Default for StudioState {
             palm_rejection: false,
             autosave_enabled: true,
             autosave_interval_secs: 120,
-            reference_image: None,
+            reference_board: crate::ref_panel::ReferenceBoard::default(),
             max_gpu_tex_dim: 2048,
             ruler: PerspectiveRuler::for_canvas(1920.0, 1080.0),
             camera_3d: Camera3D::default(),
@@ -2542,6 +2527,10 @@ pub struct UiActions {
     pub import_canvas_image: Option<String>,
     pub open_reference_image_dialog: bool,
     pub load_reference_image: Option<String>,
+    pub open_ref_panel_dialog: bool,
+    pub save_ref_panel_dialog: bool,
+    pub load_ref_panel: Option<String>,
+    pub save_ref_panel: Option<String>,
     pub reference_to_canvas: bool,
     pub palettes_changed: bool,
     pub save_3dslop: Option<String>,

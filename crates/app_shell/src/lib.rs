@@ -14,6 +14,7 @@ pub mod native_dialog;
 pub mod paint_gpu;
 pub mod profiling;
 pub mod ref_3d_gpu;
+pub mod ref_panel;
 pub mod renderer;
 pub(crate) mod studio_state;
 pub mod text_session;

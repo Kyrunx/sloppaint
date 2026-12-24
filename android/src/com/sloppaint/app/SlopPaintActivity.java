@@ -33,7 +33,9 @@ public class SlopPaintActivity extends NativeActivity {
     private static final int KIND_OPEN_FONT_FILE = 21;
     private static final int KIND_SAVE_BRUSH = 22;
     private static final int KIND_SAVE_BRUSH_PACK = 23;
-    private static final int MAX_DIALOG_KIND = KIND_SAVE_BRUSH_PACK;
+    private static final int KIND_OPEN_REF_PANEL = 24;
+    private static final int KIND_SAVE_REF_PANEL = 25;
+    private static final int MAX_DIALOG_KIND = KIND_SAVE_REF_PANEL;
     private static final int KIND_PICK_BRUSH_DIR = 1;
     private static final int KIND_OPEN_PSD = 2;
     private static final int KIND_SAVE_PSD = 3;
@@ -78,8 +80,9 @@ public class SlopPaintActivity extends NativeActivity {
             } else {
                 int idx = ev.getActionIndex();
                 int ptrCount = ev.getPointerCount();
+                int skipIdx = (action == MotionEvent.ACTION_POINTER_UP) ? idx : -1;
                 int bestIdx = -1;
-                if (idx >= 0 && idx < ptrCount) {
+                if (idx >= 0 && idx < ptrCount && idx != skipIdx) {
                     int tt = ev.getToolType(idx);
                     if (tt == MotionEvent.TOOL_TYPE_STYLUS || tt == MotionEvent.TOOL_TYPE_ERASER) {
                         bestIdx = idx;
@@ -87,6 +90,9 @@ public class SlopPaintActivity extends NativeActivity {
                 }
                 if (bestIdx < 0) {
                     for (int i = 0; i < ptrCount; i++) {
+                        if (i == skipIdx) {
+                            continue;
+                        }
                         int tt = ev.getToolType(i);
                         if (tt == MotionEvent.TOOL_TYPE_STYLUS || tt == MotionEvent.TOOL_TYPE_ERASER) {
                             bestIdx = i;
@@ -98,7 +104,7 @@ public class SlopPaintActivity extends NativeActivity {
                     float tiltRad = ev.getAxisValue(MotionEvent.AXIS_TILT, bestIdx);
                     float orientRad = ev.getAxisValue(MotionEvent.AXIS_ORIENTATION, bestIdx);
                     nativeOnStylusTilt(tiltRad, orientRad, true);
-                } else if (action == MotionEvent.ACTION_DOWN) {
+                } else if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_UP) {
                     nativeOnStylusTilt(0f, 0f, false);
                 }
             }
@@ -176,7 +182,8 @@ public class SlopPaintActivity extends NativeActivity {
             case KIND_SAVE_SLOP:
             case KIND_SAVE_3DSLOP:
             case KIND_SAVE_BRUSH:
-            case KIND_SAVE_BRUSH_PACK: {
+            case KIND_SAVE_BRUSH_PACK:
+            case KIND_SAVE_REF_PANEL: {
                 Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
                 i.addCategory(Intent.CATEGORY_OPENABLE);
                 i.setType("application/octet-stream");
@@ -223,7 +230,8 @@ public class SlopPaintActivity extends NativeActivity {
             case KIND_OPEN_MODEL_3D:
             case KIND_NEW_3DSLOP_MODEL:
             case KIND_OPEN_3DSLOP:
-            case KIND_OPEN_FONT_FILE: {
+            case KIND_OPEN_FONT_FILE:
+            case KIND_OPEN_REF_PANEL: {
                 // These formats lack uniform MIME types on Android, so SAF offers all files
                 // and ensureDefaultExtension preserves/adds a safe suffix.
                 Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
@@ -309,7 +317,8 @@ public class SlopPaintActivity extends NativeActivity {
                 || kindId == KIND_SAVE_3D_RENDER_PNG
                 || kindId == KIND_SAVE_GIF
                 || kindId == KIND_SAVE_BRUSH
-                || kindId == KIND_SAVE_BRUSH_PACK) {
+                || kindId == KIND_SAVE_BRUSH_PACK
+                || kindId == KIND_SAVE_REF_PANEL) {
                 int id = importSeq.getAndIncrement();
                 File exportDir = new File(getCacheDir(), "saf_export/" + id);
                 if (!exportDir.mkdirs() && !exportDir.isDirectory()) {
@@ -573,6 +582,9 @@ public class SlopPaintActivity extends NativeActivity {
             case KIND_SAVE_BRUSH:
             case KIND_SAVE_BRUSH_PACK:
                 return name + ".slopbrush";
+            case KIND_OPEN_REF_PANEL:
+            case KIND_SAVE_REF_PANEL:
+                return name + ".sloppanel";
             default:
                 return name;
         }
@@ -586,6 +598,9 @@ public class SlopPaintActivity extends NativeActivity {
                 return "brush.slopbrush";
             case KIND_SAVE_BRUSH_PACK:
                 return "brushes.slopbrush";
+            case KIND_OPEN_REF_PANEL:
+            case KIND_SAVE_REF_PANEL:
+                return "board.sloppanel";
             case KIND_OPEN_PSD:
             case KIND_SAVE_PSD:
                 return "artwork.psd";

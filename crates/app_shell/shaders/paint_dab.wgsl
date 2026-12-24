@@ -416,7 +416,9 @@ fn cs_paint_dab(@builtin(global_invocation_id) gid: vec3<u32>) {
         let dab = dabs[i];
         let delta = canvas_pos - dab.pos;
         let r = dab.radius;
-        if abs(delta.x) > r || abs(delta.y) > r || dot(delta, delta) > r * r {
+        let has_tip = params.tip_width > 0u && params.tip_height > 0u;
+        let bound = select(r, r * 1.4142136, has_tip);
+        if abs(delta.x) > bound || abs(delta.y) > bound || dot(delta, delta) > bound * bound {
             continue;
         }
         let shape = dab_shapes[i];

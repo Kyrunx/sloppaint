@@ -443,18 +443,33 @@ impl Document {
             }
         };
 
+        if matches!(slice[idx - 1].kind, LayerKind::Adjustment(_)) {
+            return Err(LayerError::CannotMerge(
+                "cannot merge onto an adjustment layer",
+            ));
+        }
+
         let upper = slice.remove(idx);
         let lower = slice.remove(idx - 1);
         let merged_name = lower.name.clone();
         let merged_visible = lower.visible || upper.visible;
         let merged_clip = lower.clipping_mask;
+        let merged_blend = lower.blend_mode;
+        let merged_opacity = lower.opacity;
+
+        let mut lower_for_comp = lower.clone();
+        lower_for_comp.visible = true;
+        lower_for_comp.blend_mode = BlendMode::Normal;
+        lower_for_comp.opacity = 1.0;
 
         let mut buf = vec![[0.0f32; 4]; (width as usize).saturating_mul(height as usize)];
-        composite_stack(&[lower.clone(), upper.clone()], width, height, &mut buf);
+        composite_stack(&[lower_for_comp, upper.clone()], width, height, &mut buf);
 
         let mut merged = Layer::new_raster(merged_id, merged_name);
         merged.visible = merged_visible;
         merged.clipping_mask = merged_clip;
+        merged.blend_mode = merged_blend;
+        merged.opacity = merged_opacity;
         merged.kind = LayerKind::Raster(rgba_buffer_to_sparse_grid(width, height, &buf));
 
         slice.insert(idx - 1, merged);
@@ -504,17 +519,24 @@ impl Document {
         let group_name = group.name.clone();
         let group_visible = group.visible;
         let group_clip = group.clipping_mask;
+        let group_blend = group.blend_mode;
+        let group_opacity = group.opacity;
 
-        // Temporarily force visibility on while compositing so a hidden group merges
-        // its children instead of collapsing into an empty layer; preserve the flag afterwards.
+        // Temporarily force visibility on and neutral blend/opacity while compositing
+        // so a hidden or Multiply/translucent group preserves its outer compositing
+        // settings instead of losing them during flatten.
         let mut group_for_comp = group.clone();
         group_for_comp.visible = true;
+        group_for_comp.blend_mode = BlendMode::Normal;
+        group_for_comp.opacity = 1.0;
         let mut buf = vec![[0.0f32; 4]; (width as usize).saturating_mul(height as usize)];
         composite_stack(&[group_for_comp], width, height, &mut buf);
 
         let mut merged = Layer::new_raster(merged_id, group_name);
         merged.visible = group_visible;
         merged.clipping_mask = group_clip;
+        merged.blend_mode = group_blend;
+        merged.opacity = group_opacity;
         merged.kind = LayerKind::Raster(rgba_buffer_to_sparse_grid(width, height, &buf));
 
         slice.insert(idx, merged);
@@ -1273,5 +1295,80 @@ mod tests {
             assert!(px[3] > 0.99, "hidden group children must still merge");
             assert!(px[2] > 0.4 && px[1] > 0.4);
         }
+    }
+
+    #[test]
+    fn merge_layer_down_preserves_lower_blend_opacity_and_hidden_pixels() {
+        let mut doc = Document::new(4, 4).unwrap();
+        let base = doc.active_layer;
+        if let Some(layer) = doc.find_layer_mut(base) {
+            layer.blend_mode = BlendMode::Multiply;
+            layer.opacity = 0.6;
+            layer.visible = false;
+            if let LayerKind::Raster(g) = &mut layer.kind {
+                g.set_pixel(1, 1, [0.5, 0.2, 0.8, 1.0]);
+            }
+        }
+        let upper = doc.add_raster_layer("Upper");
+        if let Some(layer) = doc.find_layer_mut(upper)
+            && let LayerKind::Raster(g) = &mut layer.kind
+        {
+            g.set_pixel(2, 2, [0.2, 0.9, 0.3, 1.0]);
+        }
+
+        let outcome = doc.merge_layer_down(upper).unwrap();
+        let merged = doc.find_layer(outcome.merged_id).unwrap();
+        assert_eq!(merged.blend_mode, BlendMode::Multiply);
+        assert!((merged.opacity - 0.6).abs() < 1e-6);
+        assert!(merged.visible);
+        if let LayerKind::Raster(g) = &merged.kind {
+            let p_low = g
+                .get_tile(paint_core::TileCoord { x: 0, y: 0 })
+                .unwrap()
+                .get_pixel(1, 1)
+                .unwrap();
+            let p_up = g
+                .get_tile(paint_core::TileCoord { x: 0, y: 0 })
+                .unwrap()
+                .get_pixel(2, 2)
+                .unwrap();
+            assert!(p_low[3] > 0.99, "hidden lower pixel was erased: {p_low:?}");
+            assert!(p_up[3] > 0.99, "upper pixel missing: {p_up:?}");
+        }
+    }
+
+    #[test]
+    fn merge_layer_down_rejects_adjustment_lower_layer() {
+        let mut doc = Document::new(4, 4).unwrap();
+        let _adj = doc.add_adjustment_layer(
+            "Adj",
+            ValueCorrection::BrightnessContrast {
+                brightness: 0.2,
+                contrast: 0.0,
+            },
+        );
+        let top = doc.add_raster_layer("Top");
+        assert!(matches!(
+            doc.merge_layer_down(top),
+            Err(LayerError::CannotMerge(_))
+        ));
+    }
+
+    #[test]
+    fn merge_group_preserves_blend_mode_and_opacity() {
+        let mut doc = Document::new(4, 4).unwrap();
+        let mut child = Layer::new_raster(doc.alloc_id(), "Shadow");
+        if let LayerKind::Raster(g) = &mut child.kind {
+            g.set_pixel(1, 1, [0.4, 0.5, 0.6, 1.0]);
+        }
+        let gid = doc.add_group("ShadowGrp", vec![child]);
+        if let Some(layer) = doc.find_layer_mut(gid) {
+            layer.blend_mode = BlendMode::Multiply;
+            layer.opacity = 0.45;
+        }
+        let outcome = doc.merge_group(gid).unwrap();
+        let merged = doc.find_layer(outcome.merged_id).unwrap();
+        assert_eq!(merged.blend_mode, BlendMode::Multiply);
+        assert!((merged.opacity - 0.45).abs() < 1e-6);
     }
 }

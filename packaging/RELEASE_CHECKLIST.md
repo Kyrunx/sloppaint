@@ -1,4 +1,4 @@
-# Release Candidate Checklist (`v1.1.0`)
+# Release Candidate Checklist (`v1.1.1`)
 
 - **Versioning scheme:** Tag == crate version (`v<Cargo.toml version>`, e.g. `v1.0.0` for `1.0.0`; Android `versionCode` / iOS `CFBundleVersion` derived as `major * 100 + minor * 10 + patch` = `100`).
 - [x] Single version source in root `Cargo.toml` (`[workspace.package].version = "1.0.0"`), validated against `android/AndroidManifest.xml`, `ios/Info.plist`, `THIRD_PARTY_LICENSES.md`, and this checklist.
