@@ -50,6 +50,22 @@ find_iphoneos_sdk() {
     return 1
 }
 
+find_iphonesim_sdk() {
+    for candidate in \
+        "$HOME"/.xtool/sdk/*/iPhoneSimulator*.sdk \
+        "$HOME"/.xtool/sdk/*/*iPhoneSimulator*.sdk \
+        "$HOME"/.swiftpm/swift-sdks/*.artifactbundle/Developer/Platforms/iPhoneSimulator.platform/Developer/SDKs/iPhoneSimulator*.sdk \
+        "$HOME"/.swiftpm/swift-sdks/*/iPhoneSimulator*.sdk \
+        /Applications/Xcode.app/Contents/Developer/Platforms/iPhoneSimulator.platform/Developer/SDKs/iPhoneSimulator.sdk
+    do
+        if [[ -n "$candidate" ]] && [[ -d "$candidate" ]]; then
+            echo "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
 if [[ "$(uname -s)" == "Linux" ]]; then
     if ! command -v fusermount >/dev/null 2>&1 || [[ ! -e /dev/fuse ]]; then
         export APPIMAGE_EXTRACT_AND_RUN="${APPIMAGE_EXTRACT_AND_RUN:-1}"
@@ -63,6 +79,13 @@ if [[ "$(uname -s)" == "Linux" ]]; then
         echo "==> Using iPhoneOS SDK: $IOS_SDK"
     else
         echo "Note: No iPhoneOS C SDK found locally; pure-Rust staticlib build can still run (--xcframework-only)." >&2
+    fi
+    IOS_SIM_SDK="$(find_iphonesim_sdk || true)"
+    if [[ -n "$IOS_SIM_SDK" ]]; then
+        export CC_aarch64_apple_ios_sim="${CC_aarch64_apple_ios_sim:-clang}"
+        export AR_aarch64_apple_ios_sim="${AR_aarch64_apple_ios_sim:-llvm-ar}"
+        export CFLAGS_aarch64_apple_ios_sim="${CFLAGS_aarch64_apple_ios_sim:-} --target=aarch64-apple-ios-simulator -isysroot $IOS_SIM_SDK"
+        echo "==> Using iPhoneSimulator SDK: $IOS_SIM_SDK"
     fi
 fi
 
@@ -85,7 +108,7 @@ cp "$IOS_DIR/Headers/module.modulemap" "$XCFW_DIR/ios-arm64/Headers/"
 SIM_PLIST_ENTRY=""
 if [[ "$WITH_SIM" -eq 1 ]]; then
     echo "==> Building libapp_shell.a (aarch64-apple-ios-sim)..."
-    (cd "$ROOT_DIR" && cargo rustc --release --offline -p app_shell --lib --target aarch64-apple-ios-sim --crate-type staticlib)
+    (cd "$ROOT_DIR" && SDKROOT="${IOS_SIM_SDK:-${SDKROOT:-}}" cargo rustc --release --offline -p app_shell --lib --target aarch64-apple-ios-sim --crate-type staticlib)
     SIM_LIB="$ROOT_DIR/target/aarch64-apple-ios-sim/release/libapp_shell.a"
     mkdir -p "$XCFW_DIR/ios-arm64-simulator/Headers"
     cp "$SIM_LIB" "$XCFW_DIR/ios-arm64-simulator/libapp_shell.a"
