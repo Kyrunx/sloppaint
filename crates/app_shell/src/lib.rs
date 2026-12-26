@@ -6,6 +6,7 @@
 //! [`mobile_stubs::run_ios`] (iOS).
 
 pub mod app_icon;
+pub mod collab;
 pub(crate) mod editor_state;
 pub(crate) mod gpu_shell;
 pub(crate) mod history;

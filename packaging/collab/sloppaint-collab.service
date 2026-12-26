@@ -1,0 +1,38 @@
+[Unit]
+Description=SlopPaint Multiplayer Collab Relay Server (RAM-only Sandbox)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/collab_server --no-ui --bind 127.0.0.1:8443 --max-rooms 32 --max-peers 8 --idle-secs 1800
+Restart=on-failure
+RestartSec=3
+
+# Strict filesystem & privilege isolation
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6
+SystemCallFilter=@system-service
+
+# Resource caps
+MemoryMax=512M
+CPUQuota=200%
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

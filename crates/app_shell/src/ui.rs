@@ -323,6 +323,9 @@ pub fn draw_studio_ui(
     if state.view.show_reference_window {
         draw_reference_image_window(&ctx, state, &mut actions);
     }
+    if state.view.show_collab_window {
+        draw_collab_window(&ctx, state, doc, &mut actions);
+    }
     if state.view.show_profiler_hud {
         draw_profiler_hud(&ctx, state, &overlay.profiler);
     }
@@ -1029,6 +1032,7 @@ fn draw_view_menu_contents(
         &mut state.view.show_canvas_bg_window,
         "Show Canvas Background",
     );
+    ui.checkbox(&mut state.view.show_collab_window, "Show Collab Panel");
     ui.separator();
     let mut m_flag = compact_ui;
     if ui.checkbox(&mut m_flag, "Mobile Compact UI").changed() {
@@ -1525,34 +1529,16 @@ fn draw_top_bar(
                                 actions.fill_selection = true;
                             }
                         }
-                        if state.preferences.show_top_bar_tool_shortcuts {
-                            if ui
-                                .selectable_label(
-                                    state.readback().active_tool() == ToolKind::Transform,
-                                    "Transform",
-                                )
-                                .clicked()
-                            {
-                                actions.set_tool = Some(ToolKind::Transform);
-                            }
-                            if ui
-                                .selectable_label(
-                                    state.readback().active_tool() == ToolKind::Text,
-                                    "Text",
-                                )
-                                .clicked()
-                            {
-                                actions.set_tool = Some(ToolKind::Text);
-                            }
-                            if ui
-                                .selectable_label(
-                                    state.readback().active_tool() == ToolKind::Select,
-                                    "Select",
-                                )
-                                .clicked()
-                            {
-                                actions.set_tool = Some(ToolKind::Select);
-                            }
+                        let collab_label = if let Some(code) = &state.collab.room_code {
+                            format!("● {} ({})", code, state.collab.peers.len().max(1))
+                        } else {
+                            "Collab".to_string()
+                        };
+                        let collab_btn = ui
+                            .selectable_label(state.view.show_collab_window, collab_label)
+                            .on_hover_text("Multiplayer / Collab room (6-hex code)");
+                        if collab_btn.clicked() {
+                            state.view.show_collab_window = !state.view.show_collab_window;
                         }
                         let [dw, dh] = state.readback().document_size();
                         ui.label(
@@ -3173,6 +3159,10 @@ fn draw_layers_card_contents(
         compact_ui,
         ptr_pos,
         sec_clicked,
+        collab_connected: state.collab.status == crate::collab::CollabStatus::Connected,
+        collab_is_guest: state.collab.role == Some(collab_proto::CollabRole::Guest),
+        collab_self_peer_id: state.collab.self_peer_id,
+        collab_ownership: state.collab.ownership.clone(),
     };
     let export_excluded = &mut state.export_excluded;
     egui::ScrollArea::vertical()
@@ -3370,6 +3360,14 @@ struct LayerDragUiState {
     compact_ui: bool,
     ptr_pos: Option<egui::Pos2>,
     sec_clicked: bool,
+    collab_connected: bool,
+    collab_is_guest: bool,
+    collab_self_peer_id: Option<collab_proto::PeerId>,
+    collab_ownership: collab_proto::LayerOwnershipMap,
+}
+
+fn state_collab_connected(drag_ui: &LayerDragUiState) -> bool {
+    drag_ui.collab_connected
 }
 
 fn classify_layer_drop_zone(row_rect: egui::Rect, ptr_y: f32, target_id: LayerId) -> LayerDropZone {
@@ -3500,6 +3498,29 @@ fn draw_layer_rows(
                         _ => String::new(),
                     };
                     let label = format!("{prefix}{}{count_tag}{lock_tag}", layer.name);
+                    if state_collab_connected(drag_ui)
+                        && let Some(owner_pid) = drag_ui.collab_ownership.owner_of(layer.id.0)
+                    {
+                        let col_rgb = collab_proto::peer_color_rgb(owner_pid);
+                        let col = egui::Color32::from_rgb(col_rgb[0], col_rgb[1], col_rgb[2]);
+                        let is_locked_for_guest = drag_ui.collab_is_guest
+                            && drag_ui.collab_self_peer_id != Some(owner_pid);
+                        let (dot_rect, dot_resp) =
+                            ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                        ui.painter().circle_filled(dot_rect.center(), 3.2, col);
+                        if is_locked_for_guest {
+                            ui.painter().circle_stroke(
+                                dot_rect.center(),
+                                3.8,
+                                egui::Stroke::new(0.8, TEXT_MUTED),
+                            );
+                        }
+                        dot_resp.on_hover_text(if is_locked_for_guest {
+                            "Owned by another artist (read-only)"
+                        } else {
+                            "Collab layer owner"
+                        });
+                    }
                     let label_sense = if drag_ui.compact_ui {
                         egui::Sense::click()
                     } else {
@@ -6817,7 +6838,7 @@ fn draw_pref_section_heading(ui: &mut egui::Ui, title: &str, subtitle: &str) {
 fn draw_preferences_window(
     ctx: &egui::Context,
     state: &mut StudioState,
-    compact_ui: bool,
+    _compact_ui: bool,
     actions: &mut UiActions,
 ) {
     let screen = ctx.content_rect();
@@ -6862,6 +6883,11 @@ fn draw_preferences_window(
                     &mut state.view.preferences_tab,
                     PreferencesTab::FilesSystem,
                     "Files & System",
+                );
+                ui.selectable_value(
+                    &mut state.view.preferences_tab,
+                    PreferencesTab::Collab,
+                    "Collab",
                 );
             });
             ui.separator();
@@ -7007,12 +7033,6 @@ fn draw_preferences_window(
                             state.view.mobile_compact_ui = Some(true);
                         }
                     });
-                    if !compact_ui {
-                        ui.checkbox(
-                            &mut state.preferences.show_top_bar_tool_shortcuts,
-                            "Show Select / Text / Transform shortcuts in Top Bar",
-                        );
-                    }
                 }
 
                 PreferencesTab::CanvasView => {
@@ -7215,6 +7235,50 @@ fn draw_preferences_window(
                         egui::RichText::new("All preferences save automatically across sessions.")
                             .small()
                             .color(t.text_muted),
+                    );
+                }
+                PreferencesTab::Collab => {
+                    draw_pref_section_heading(
+                        ui,
+                        "Multiplayer / Collab Server",
+                        "Configure your relay server (e.g. wss:// from Cloudflare Tunnel) or leave blank for local Wi-Fi auto-discovery.",
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("Display Name:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.preferences.collab_display_name)
+                                .desired_width(180.0)
+                                .hint_text("Artist"),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Server URL:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.preferences.collab_server_url)
+                                .desired_width(240.0)
+                                .hint_text("wss://collab.example.com (blank = LAN)"),
+                        );
+                        #[cfg(target_os = "android")]
+                        if ui.button("Paste").clicked()
+                            && let Some(text) = crate::mobile_stubs::get_system_clipboard_text()
+                        {
+                            state.preferences.collab_server_url = text.trim().to_string();
+                        }
+                        if ui.button("Copy").clicked() {
+                            ui.ctx()
+                                .copy_text(state.preferences.collab_server_url.clone());
+                        }
+                    });
+                    ui.checkbox(
+                        &mut state.preferences.collab_lan_fallback,
+                        "Auto-discover collab server on local Wi-Fi (UDP port 41890)",
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "Run the sandboxed host server via ./packaging/collab/run_sandboxed.sh",
+                        )
+                        .small()
+                        .color(t.text_muted),
                     );
                 }
             }
@@ -7710,6 +7774,216 @@ fn draw_canvas_overlay(ctx: &egui::Context, overlay: &CanvasOverlay) {
             TEXT_PRIMARY,
         );
     }
+
+    for rc in &overlay.remote_cursors {
+        let p = to_pt(rc.screen_pos);
+        let col = egui::Color32::from_rgb(rc.color_rgb[0], rc.color_rgb[1], rc.color_rgb[2]);
+        painter.circle_stroke(p, 8.0, egui::Stroke::new(2.0, col));
+        painter.circle_filled(p, 2.5, col);
+        let label_pos = egui::pos2(p.x + 11.0, p.y - 11.0);
+        let galley = painter.layout_no_wrap(
+            rc.name.clone(),
+            egui::FontId::proportional(11.0),
+            egui::Color32::WHITE,
+        );
+        let bg_rect = egui::Rect::from_min_size(
+            label_pos - egui::vec2(4.0, 2.0),
+            galley.size() + egui::vec2(8.0, 4.0),
+        );
+        painter.rect_filled(
+            bg_rect,
+            4.0,
+            egui::Color32::from_rgba_unmultiplied(18, 22, 34, 210),
+        );
+        painter.rect_stroke(
+            bg_rect,
+            4.0,
+            egui::Stroke::new(1.0, col),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(label_pos, galley, egui::Color32::WHITE);
+    }
+}
+
+fn draw_collab_window(
+    ctx: &egui::Context,
+    state: &mut StudioState,
+    doc: &Document,
+    actions: &mut UiActions,
+) {
+    let mut open = state.view.show_collab_window;
+    let t = active_theme();
+    let is_connected = state.collab.status == crate::collab::CollabStatus::Connected
+        && state.collab.room_code.is_some();
+    let is_host = state.collab.role == Some(collab_proto::CollabRole::Host);
+
+    studio_window(
+        ctx,
+        StudioWindowSpec {
+            title: "Collab Room",
+            width: 300.0,
+            max_width: 360.0,
+            default_pos: Some([84.0, 62.0]),
+            resizable: false,
+            scroll_salt_and_height: None,
+        },
+        Some(&mut open),
+        |ui| {
+            if !is_connected {
+                ui.horizontal(|ui| {
+                    ui.label("Name:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.preferences.collab_display_name)
+                            .desired_width(180.0)
+                            .hint_text("Artist"),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Server:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.preferences.collab_server_url)
+                            .desired_width(if cfg!(target_os = "android") {
+                                150.0
+                            } else {
+                                180.0
+                            })
+                            .hint_text("wss://... (blank = LAN auto)"),
+                    );
+                    #[cfg(target_os = "android")]
+                    if ui.small_button("Paste").clicked()
+                        && let Some(text) = crate::mobile_stubs::get_system_clipboard_text()
+                    {
+                        state.preferences.collab_server_url = text.trim().to_string();
+                    }
+                });
+                ui.add_space(6.0);
+
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 28.0],
+                        egui::Button::new("Host Room (Current Canvas)"),
+                    )
+                    .clicked()
+                {
+                    actions.collab_host_room = true;
+                }
+                ui.separator();
+                ui.label("Join with 6-hex code:");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.collab_join_code_draft)
+                            .desired_width(120.0)
+                            .hint_text("A3F91C"),
+                    );
+                    #[cfg(target_os = "android")]
+                    if ui.small_button("Paste").clicked()
+                        && let Some(text) = crate::mobile_stubs::get_system_clipboard_text()
+                    {
+                        state.collab_join_code_draft = text.trim().to_string();
+                    }
+                    if ui.button("Join").clicked() {
+                        actions.collab_join_room = Some(state.collab_join_code_draft.clone());
+                    }
+                });
+                if !state.collab.status_line.is_empty() && state.collab.status_line != "Offline" {
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&state.collab.status_line)
+                                .small()
+                                .color(egui::Color32::from_rgb(251, 191, 36)),
+                        )
+                        .wrap(),
+                    );
+                }
+                return;
+            }
+
+            let code = state.collab.room_code.clone().unwrap_or_default();
+            ui.horizontal(|ui| {
+                ui.label("Room Code:");
+                ui.strong(
+                    egui::RichText::new(&code)
+                        .size(18.0)
+                        .color(t.accent_primary),
+                );
+                if ui.small_button("Copy").clicked() {
+                    ctx.copy_text(code.clone());
+                    actions.push_toast(format!("Copied room code {code}"));
+                }
+            });
+            ui.label(
+                egui::RichText::new(if is_host {
+                    "Role: Host (can edit all layers)"
+                } else {
+                    "Role: Guest (paint on your own layers)"
+                })
+                .small()
+                .color(t.text_muted),
+            );
+            ui.separator();
+
+            ui.label(egui::RichText::new("Participants").strong());
+            let self_pid = state.collab.self_peer_id;
+            let active_layer = doc.active_layer;
+            for peer in &state.collab.peers {
+                let col = egui::Color32::from_rgb(
+                    peer.color_rgb[0],
+                    peer.color_rgb[1],
+                    peer.color_rgb[2],
+                );
+                ui.horizontal(|ui| {
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot_rect.center(), 4.5, col);
+                    let suffix = if peer.role == collab_proto::CollabRole::Host {
+                        " (Host)"
+                    } else if self_pid == Some(peer.id) {
+                        " (You)"
+                    } else {
+                        ""
+                    };
+                    ui.label(format!("{}{suffix}", peer.name));
+                    if is_host && self_pid != Some(peer.id) {
+                        if ui
+                            .small_button("Give Layer")
+                            .on_hover_text("Assign active layer to this peer")
+                            .clicked()
+                        {
+                            actions.collab_reassign_layer = Some((active_layer, peer.id));
+                        }
+                        if ui.small_button("Kick").clicked() {
+                            actions.collab_kick_peer = Some(peer.id);
+                        }
+                    }
+                });
+            }
+
+            if is_host {
+                ui.separator();
+                let mut locked = state.collab.locked;
+                if ui
+                    .checkbox(&mut locked, "Lock room (block new joins)")
+                    .changed()
+                {
+                    actions.collab_set_locked = Some(locked);
+                }
+            }
+
+            ui.separator();
+            if ui
+                .add_sized(
+                    [ui.available_width(), 26.0],
+                    egui::Button::new(if is_host { "Close Room" } else { "Leave Room" }),
+                )
+                .clicked()
+            {
+                actions.collab_leave_room = true;
+            }
+        },
+    );
+
+    state.view.show_collab_window = open;
 }
 
 fn draw_rulers_3d_window(

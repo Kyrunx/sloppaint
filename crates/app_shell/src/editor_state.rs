@@ -632,6 +632,7 @@ pub(crate) struct EditorState {
     pub tex_3d_paint_dirty: bool,
     last_3d_uv_pos: Option<Vec2>,
     model_3d_source: String,
+    collab: crate::collab::CollabClient,
 }
 
 impl EditorState {
@@ -681,6 +682,7 @@ impl EditorState {
             tex_3d_paint_dirty: false,
             last_3d_uv_pos: None,
             model_3d_source: "mannequin".to_string(),
+            collab: crate::collab::CollabClient::new(),
         }
     }
 
@@ -797,6 +799,7 @@ impl EditorState {
     /// Runs per-frame pre-UI polling, animation frame stepping, and interactive work flushes.
     pub fn tick_and_flush_before_ui(&mut self, ctx: &mut EditorGpuCtx<'_>) -> bool {
         let _ = self.poll_file_dialog(ctx);
+        self.poll_collab_events(ctx);
         let now = Instant::now();
         let dt = now
             .saturating_duration_since(self.last_anim_tick)
@@ -808,6 +811,7 @@ impl EditorState {
         }
         self.flush_pending_interactive_work(ctx);
         self.sync_text_ui_state();
+        self.studio.collab = self.collab.ui_snapshot();
         self.timeline.playback.playing
     }
     /// Finishes active stroke/tool drag and commits any live text session cleanly before backgrounding
@@ -1005,6 +1009,7 @@ impl EditorState {
         let side = commit_entry_on_target(&mut target, &mut self.history, Some(entry), &coords);
         if side.mutated {
             self.autosave_dirty = true;
+            self.broadcast_layer_tiles(layer_id, &coords);
         }
         self.sync_text_ui_state();
     }
@@ -1216,6 +1221,24 @@ impl EditorState {
         ) {
             return;
         }
+        let active_tool = self.studio.readback().active_tool();
+        if self.collab.is_connected() {
+            self.collab.send_presence(
+                [canvas_pos.x, canvas_pos.y],
+                self.active_anim_frame,
+                tool_kind_to_wire(active_tool),
+                self.doc.active_layer.0,
+            );
+            if active_tool != ToolKind::Select
+                && active_tool != ToolKind::Eyedropper
+                && !self.collab.can_edit_layer(self.doc.active_layer)
+            {
+                self.set_status(
+                    "Layer is owned by another artist — select one of your layers".to_string(),
+                );
+                return;
+            }
+        }
         self.snap_lock = SnapStrokeLock {
             anchor: Some(canvas_pos),
             locked_dir: None,
@@ -1386,6 +1409,15 @@ impl EditorState {
             self.last_3d_uv_pos = Some(canvas_pos);
         }
 
+        if self.collab.is_connected() {
+            self.collab.send_presence(
+                [canvas_pos.x, canvas_pos.y],
+                self.active_anim_frame,
+                tool_kind_to_wire(self.studio.readback().active_tool()),
+                self.doc.active_layer.0,
+            );
+        }
+
         if let Some(drag) = &mut self.select_drag {
             drag.curr = canvas_pos;
             if drag
@@ -1528,6 +1560,9 @@ impl EditorState {
             }
             self.flush_stroke_dabs(true, ctx);
             if let Some(stroke) = self.active_brush.take() {
+                let stroke_layer = stroke.tx.layer_id;
+                let stroke_coords: Vec<TileCoord> =
+                    stroke.tx.touched_tiles.iter().copied().collect();
                 let mut target = recomposite_target!(self, ctx);
                 match commit_brush_stroke_on_target(stroke, &mut target, &mut self.history) {
                     Ok(side) => {
@@ -1536,6 +1571,7 @@ impl EditorState {
                         }
                         if side.mutated {
                             self.autosave_dirty = true;
+                            self.broadcast_layer_tiles(stroke_layer, &stroke_coords);
                         }
                     }
                     Err(err) => {
@@ -1564,6 +1600,7 @@ impl EditorState {
             }
             if outcome.mutated {
                 self.autosave_dirty = true;
+                self.broadcast_layer_tiles(layer_id, &outcome.touched_tiles);
             }
         }
     }
@@ -1708,17 +1745,29 @@ impl EditorState {
             self.cancel_transform_session(ctx);
             return;
         }
+        let active_id = self.doc.active_layer;
         let mut target = recomposite_target!(self, ctx);
-        if apply_history_dispatch_on_target(&mut target, &mut self.history, true) {
+        if let Some(outcome) =
+            apply_history_dispatch_on_target(&mut target, &mut self.history, true)
+        {
             self.autosave_dirty = true;
+            if !outcome.recomposite_all {
+                self.broadcast_layer_tiles(active_id, &outcome.touched_tiles);
+            }
         }
     }
 
     /// Redoes the latest undone edit (`Ctrl+Y`).
     pub fn redo(&mut self, ctx: &mut EditorGpuCtx<'_>) {
+        let active_id = self.doc.active_layer;
         let mut target = recomposite_target!(self, ctx);
-        if apply_history_dispatch_on_target(&mut target, &mut self.history, false) {
+        if let Some(outcome) =
+            apply_history_dispatch_on_target(&mut target, &mut self.history, false)
+        {
             self.autosave_dirty = true;
+            if !outcome.recomposite_all {
+                self.broadcast_layer_tiles(active_id, &outcome.touched_tiles);
+            }
         }
     }
 
@@ -1728,6 +1777,12 @@ impl EditorState {
             return;
         }
         let active_id = self.doc.active_layer;
+        if !self.collab.can_edit_layer(active_id) {
+            self.set_status(
+                "Layer is owned by another artist — select one of your layers".to_string(),
+            );
+            return;
+        }
         let Some(bounds) = self.selection.bounds() else {
             return;
         };
@@ -1756,6 +1811,7 @@ impl EditorState {
         let mut target = recomposite_target!(self, ctx);
         if commit_entry_on_target(&mut target, &mut self.history, Some(entry), &touched).mutated {
             self.autosave_dirty = true;
+            self.broadcast_layer_tiles(active_id, &touched);
         }
     }
 
@@ -1908,6 +1964,7 @@ impl EditorState {
         let mut target = recomposite_target!(self, ctx);
         if commit_entry_on_target(&mut target, &mut self.history, Some(entry), &touched).mutated {
             self.autosave_dirty = true;
+            self.broadcast_layer_tiles(layer_id, &touched);
         }
     }
 
@@ -2037,6 +2094,12 @@ impl EditorState {
 
     fn begin_transform_session(&mut self) {
         let active_id = self.doc.active_layer;
+        if !self.collab.can_edit_layer(active_id) {
+            self.set_status(
+                "Layer is owned by another artist — select one of your layers".to_string(),
+            );
+            return;
+        }
         let Some(layer) = self.doc.find_layer(active_id) else {
             return;
         };
@@ -2240,6 +2303,19 @@ impl EditorState {
             text_box_corners_screen,
             text_caret_screen,
             text_caret_bottom_screen,
+            remote_cursors: self
+                .collab
+                .remote_cursors
+                .values()
+                .filter(|c| {
+                    c.frame == self.active_anim_frame && !self.is_3d_paint_viewport_active()
+                })
+                .map(|c| crate::studio_state::RemoteCursorOverlay {
+                    name: c.name.clone(),
+                    color_rgb: c.color_rgb,
+                    screen_pos: to_screen(Vec2::new(c.canvas_pos[0], c.canvas_pos[1])),
+                })
+                .collect(),
             profiler: self.profiler.snapshot(),
         }
     }
@@ -2377,30 +2453,42 @@ impl EditorState {
         }
         if actions.fill_selection && !self.selection.is_empty() {
             let active_id = self.doc.active_layer;
-            let picked = self.studio.picker.picked_color();
-            if let Some(layer) = self.doc.find_layer_mut(active_id) {
-                let alpha_lock = layer.alpha_lock;
-                if let LayerKind::Raster(grid) = &mut layer.kind
-                    && let Some(bounds) = self.selection.bounds()
-                {
-                    let coords = tools_engine::tiles_in_radius(
-                        Vec2::new(
-                            (bounds[0] + bounds[2]) as f32 * 0.5,
-                            (bounds[1] + bounds[3]) as f32 * 0.5,
-                        ),
-                        ((bounds[2] - bounds[0]).max(bounds[3] - bounds[1]) as f32) * 0.75 + 2.0,
-                    );
-                    let mut builder = HistoryBuilder::new("Fill Selection", active_id.0);
-                    builder.snapshot_many(grid, &coords);
-                    let touched = self.selection.fill_selected(
-                        grid,
-                        [picked.r, picked.g, picked.b, picked.a],
-                        alpha_lock,
-                    );
-                    if !touched.is_empty() {
-                        self.history.push(builder.finish(grid));
-                        self.recomposite_tiles(Some(&touched), ctx);
+            if !self.collab.can_edit_layer(active_id) {
+                self.set_status(
+                    "Layer is owned by another artist — select one of your layers".to_string(),
+                );
+            } else {
+                let picked = self.studio.picker.picked_color();
+                let mut fill_touched = Vec::new();
+                if let Some(layer) = self.doc.find_layer_mut(active_id) {
+                    let alpha_lock = layer.alpha_lock;
+                    if let LayerKind::Raster(grid) = &mut layer.kind
+                        && let Some(bounds) = self.selection.bounds()
+                    {
+                        let coords = tools_engine::tiles_in_radius(
+                            Vec2::new(
+                                (bounds[0] + bounds[2]) as f32 * 0.5,
+                                (bounds[1] + bounds[3]) as f32 * 0.5,
+                            ),
+                            ((bounds[2] - bounds[0]).max(bounds[3] - bounds[1]) as f32) * 0.75
+                                + 2.0,
+                        );
+                        let mut builder = HistoryBuilder::new("Fill Selection", active_id.0);
+                        builder.snapshot_many(grid, &coords);
+                        let touched = self.selection.fill_selected(
+                            grid,
+                            [picked.r, picked.g, picked.b, picked.a],
+                            alpha_lock,
+                        );
+                        if !touched.is_empty() {
+                            self.history.push(builder.finish(grid));
+                            fill_touched = touched;
+                        }
                     }
+                }
+                if !fill_touched.is_empty() {
+                    self.recomposite_tiles(Some(&fill_touched), ctx);
+                    self.broadcast_layer_tiles(active_id, &fill_touched);
                 }
             }
         }
@@ -2474,23 +2562,42 @@ impl EditorState {
 
         if actions.clear_canvas {
             let active_id = self.doc.active_layer;
-            if let Some(layer) = self.doc.find_layer_mut(active_id)
-                && let LayerKind::Raster(grid) = &mut layer.kind
-            {
-                let existing: Vec<TileCoord> = grid.tiles().keys().copied().collect();
-                let mut builder = HistoryBuilder::new("Clear Layer", active_id.0);
-                builder.snapshot_many(grid, &existing);
-                grid.clear();
-                self.history.push(builder.finish(grid));
+            if !self.collab.can_edit_layer(active_id) {
+                self.set_status(
+                    "Layer is owned by another artist — select one of your layers".to_string(),
+                );
+            } else {
+                let mut cleared_coords = Vec::new();
+                if let Some(layer) = self.doc.find_layer_mut(active_id)
+                    && let LayerKind::Raster(grid) = &mut layer.kind
+                {
+                    let existing: Vec<TileCoord> = grid.tiles().keys().copied().collect();
+                    let mut builder = HistoryBuilder::new("Clear Layer", active_id.0);
+                    builder.snapshot_many(grid, &existing);
+                    grid.clear();
+                    self.history.push(builder.finish(grid));
+                    cleared_coords = existing;
+                }
+                self.broadcast_layer_tiles(active_id, &cleared_coords);
+                ctx.paint_gpu.clear_gpu_tiles();
+                need_recomposite = true;
             }
-            ctx.paint_gpu.clear_gpu_tiles();
-            need_recomposite = true;
         }
         if actions.dry_paint {
-            if let Some(grid) = self.doc.active_raster_mut() {
-                grid.dry_all();
+            let active_id = self.doc.active_layer;
+            if !self.collab.can_edit_layer(active_id) {
+                self.set_status(
+                    "Layer is owned by another artist — select one of your layers".to_string(),
+                );
+            } else {
+                let mut dried_coords = Vec::new();
+                if let Some(grid) = self.doc.active_raster_mut() {
+                    dried_coords = grid.tiles().keys().copied().collect();
+                    grid.dry_all();
+                }
+                self.broadcast_layer_tiles(active_id, &dried_coords);
+                need_recomposite = true;
             }
-            need_recomposite = true;
         }
         if let Some(corr) = actions.apply_correction {
             let active_id = self.doc.active_layer;
@@ -2843,17 +2950,36 @@ impl EditorState {
         }
         if actions.add_anim_keyframe {
             self.add_anim_keyframe_cel(ctx);
+            self.collab.send_op(collab_proto::CollabOp::Timeline(
+                collab_proto::CollabTimelineOp::AddKeyframe {
+                    frame: self.active_anim_frame,
+                },
+            ));
             need_recomposite = true;
         }
         if actions.extend_anim_timeline {
             self.timeline.total_frames = self.timeline.total_frames.saturating_add(1);
+            self.collab.send_op(collab_proto::CollabOp::Timeline(
+                collab_proto::CollabTimelineOp::ExtendTimeline,
+            ));
         }
         if actions.delete_anim_frame {
+            let frame = self.active_anim_frame;
             self.delete_active_anim_frame(ctx);
+            self.collab.send_op(collab_proto::CollabOp::Timeline(
+                collab_proto::CollabTimelineOp::DeleteFrame { frame },
+            ));
             need_recomposite = true;
         }
         if actions.adjust_anim_hold != 0 {
-            self.adjust_active_cel_hold(actions.adjust_anim_hold);
+            let delta = actions.adjust_anim_hold;
+            self.adjust_active_cel_hold(delta);
+            self.collab.send_op(collab_proto::CollabOp::Timeline(
+                collab_proto::CollabTimelineOp::AdjustHold {
+                    frame: self.active_anim_frame,
+                    delta,
+                },
+            ));
             need_recomposite = true;
         }
         if actions.sync_anim_frame {
@@ -2865,6 +2991,15 @@ impl EditorState {
         if actions.export_sprite_sheet {
             self.export_anim_sprite_sheet();
         }
+        self.handle_collab_actions(
+            actions.collab_host_room,
+            actions.collab_join_room,
+            actions.collab_leave_room,
+            actions.collab_kick_peer,
+            actions.collab_set_locked,
+            actions.collab_reassign_layer,
+        );
+        self.studio.collab = self.collab.ui_snapshot();
 
         self.sync_viewport_size(ctx.viewport);
         self.sync_history_memory_budget();
@@ -2888,37 +3023,132 @@ impl EditorState {
     }
 
     fn apply_layer_command(&mut self, cmd: LayerCommand, ctx: &mut EditorGpuCtx<'_>) -> bool {
+        let frame = self.active_anim_frame;
+        if self.collab.is_connected() {
+            let target_id = match &cmd {
+                LayerCommand::Rename { id, .. }
+                | LayerCommand::ToggleClipping { id }
+                | LayerCommand::ToggleAlphaLock { id }
+                | LayerCommand::ToggleVisible { id }
+                | LayerCommand::SetBlendMode { id, .. }
+                | LayerCommand::SetOpacity { id, .. }
+                | LayerCommand::SetAdjustment { id, .. }
+                | LayerCommand::DeleteLayer { id }
+                | LayerCommand::MoveUp { id }
+                | LayerCommand::MoveDown { id }
+                | LayerCommand::MergeDown { id }
+                | LayerCommand::MergeGroup { id } => Some(*id),
+                LayerCommand::MoveRelative { source, .. }
+                | LayerCommand::GroupOnto { source, .. } => Some(*source),
+                LayerCommand::AddRasterLayer
+                | LayerCommand::AddGroup
+                | LayerCommand::AddAdjustmentLayer { .. } => None,
+            };
+            if let Some(tid) = target_id
+                && !self.collab.can_edit_layer(tid)
+            {
+                self.set_status(
+                    "Layer is owned by another artist — select one of your layers".to_string(),
+                );
+                return false;
+            }
+            if let LayerCommand::MergeDown { id } = &cmd
+                && !self.collab.is_host()
+                && let Some((parent_id, idx)) = self.doc.layer_parent_and_index(*id)
+                && idx > 0
+            {
+                let lower_id = match parent_id {
+                    None => self.doc.layers.get(idx - 1).map(|l| l.id),
+                    Some(pid) => self.doc.find_layer(pid).and_then(|p| match &p.kind {
+                        LayerKind::Group { children } => children.get(idx - 1).map(|l| l.id),
+                        _ => None,
+                    }),
+                };
+                if let Some(lid) = lower_id
+                    && !self.collab.can_edit_layer(lid)
+                {
+                    self.set_status(
+                        "Cannot merge onto a layer owned by another artist".to_string(),
+                    );
+                    return false;
+                }
+            }
+        }
         match cmd {
             LayerCommand::Rename { id, new_name } => {
                 let clean = new_name.trim().to_string();
                 if clean.is_empty() {
                     return false;
                 }
-                self.update_layer_meta(id, |layer| layer.name = clean).1
+                let ok = self
+                    .update_layer_meta(id, |layer| layer.name = clean.clone())
+                    .1;
+                if ok && self.collab.is_connected() {
+                    self.collab.send_op(collab_proto::CollabOp::Layer {
+                        frame,
+                        cmd: collab_proto::CollabLayerCmd::Rename {
+                            id: id.0,
+                            new_name: clean,
+                        },
+                    });
+                }
+                ok
             }
             LayerCommand::ToggleClipping { id } => {
-                self.update_layer_meta(id, |layer| {
-                    layer.clipping_mask = !layer.clipping_mask;
-                })
-                .0
+                let ok = self
+                    .update_layer_meta(id, |layer| {
+                        layer.clipping_mask = !layer.clipping_mask;
+                    })
+                    .0;
+                if ok && self.collab.is_connected() {
+                    self.collab.send_op(collab_proto::CollabOp::Layer {
+                        frame,
+                        cmd: collab_proto::CollabLayerCmd::ToggleClipping { id: id.0 },
+                    });
+                }
+                ok
             }
             LayerCommand::ToggleAlphaLock { id } => {
-                self.update_layer_meta(id, |layer| {
-                    layer.alpha_lock = !layer.alpha_lock;
-                })
-                .1
+                let ok = self
+                    .update_layer_meta(id, |layer| {
+                        layer.alpha_lock = !layer.alpha_lock;
+                    })
+                    .1;
+                if ok && self.collab.is_connected() {
+                    self.collab.send_op(collab_proto::CollabOp::Layer {
+                        frame,
+                        cmd: collab_proto::CollabLayerCmd::ToggleAlphaLock { id: id.0 },
+                    });
+                }
+                ok
             }
             LayerCommand::ToggleVisible { id } => {
-                self.update_layer_meta(id, |layer| {
-                    layer.visible = !layer.visible;
-                })
-                .0
+                let ok = self
+                    .update_layer_meta(id, |layer| {
+                        layer.visible = !layer.visible;
+                    })
+                    .0;
+                if ok && self.collab.is_connected() {
+                    self.collab.send_op(collab_proto::CollabOp::Layer {
+                        frame,
+                        cmd: collab_proto::CollabLayerCmd::ToggleVisible { id: id.0 },
+                    });
+                }
+                ok
             }
             LayerCommand::SetBlendMode { id, mode } => {
-                self.update_layer_meta(id, |layer| {
-                    layer.blend_mode = mode;
-                })
-                .0
+                let ok = self
+                    .update_layer_meta(id, |layer| {
+                        layer.blend_mode = mode;
+                    })
+                    .0;
+                if ok && self.collab.is_connected() {
+                    self.collab.send_op(collab_proto::CollabOp::Layer {
+                        frame,
+                        cmd: collab_proto::CollabLayerCmd::SetBlendMode { id: id.0, mode },
+                    });
+                }
+                ok
             }
             LayerCommand::SetOpacity {
                 id,
@@ -2942,6 +3172,15 @@ impl EditorState {
                         before: before_meta,
                         after,
                     });
+                    if self.collab.is_connected() {
+                        self.collab.send_op(collab_proto::CollabOp::Layer {
+                            frame,
+                            cmd: collab_proto::CollabLayerCmd::SetOpacity {
+                                id: id.0,
+                                opacity: clamped,
+                            },
+                        });
+                    }
                 }
                 self.autosave_dirty = true;
                 true
@@ -2961,6 +3200,7 @@ impl EditorState {
                 *cur = correction;
                 let adj_changed = commit && before != *cur;
                 if adj_changed {
+                    let sent = cur.clone();
                     let after = layer.meta_snapshot();
                     let before_meta = layer_psd::LayerMetaSnapshot {
                         adjustment: Some(before),
@@ -2971,6 +3211,15 @@ impl EditorState {
                         before: before_meta,
                         after,
                     });
+                    if self.collab.is_connected() {
+                        self.collab.send_op(collab_proto::CollabOp::Layer {
+                            frame,
+                            cmd: collab_proto::CollabLayerCmd::SetAdjustment {
+                                id: id.0,
+                                correction: sent,
+                            },
+                        });
+                    }
                 }
                 self.autosave_dirty = true;
                 true
@@ -2978,23 +3227,79 @@ impl EditorState {
             LayerCommand::AddRasterLayer => {
                 let prev_active = self.doc.active_layer;
                 let n = self.doc.layers.len() + 1;
-                let id = self.doc.add_raster_layer(format!("Layer {n}"));
+                let name = format!("Layer {n}");
+                let id = if let Some(cid) = self.collab.alloc_layer_id() {
+                    self.doc
+                        .layers
+                        .push(layer_psd::Layer::new_raster(cid, name.clone()));
+                    self.doc.active_layer = cid;
+                    self.collab.send_op(collab_proto::CollabOp::Layer {
+                        frame,
+                        cmd: collab_proto::CollabLayerCmd::AddRaster { id: cid.0, name },
+                    });
+                    cid
+                } else {
+                    self.doc.add_raster_layer(name)
+                };
                 self.record_inserted_layer(id, prev_active, id);
                 true
             }
             LayerCommand::AddGroup => {
                 let prev_active = self.doc.active_layer;
                 let n = self.doc.layers.len() + 1;
-                let child_id = self.doc.alloc_id();
-                let child = layer_psd::Layer::new_raster(child_id, format!("Group Layer {n}"));
-                let grp_id = self.doc.add_group(format!("Group {n}"), vec![child]);
-                self.doc.active_layer = child_id;
+                let gname = format!("Group {n}");
+                let cname = format!("Group Layer {n}");
+                let (grp_id, child_id) = if let (Some(gid), Some(cid)) =
+                    (self.collab.alloc_layer_id(), self.collab.alloc_layer_id())
+                {
+                    let child = layer_psd::Layer::new_raster(cid, cname.clone());
+                    self.doc.layers.push(layer_psd::Layer::new_group(
+                        gid,
+                        gname.clone(),
+                        vec![child],
+                    ));
+                    self.doc.active_layer = cid;
+                    self.collab.send_op(collab_proto::CollabOp::Layer {
+                        frame,
+                        cmd: collab_proto::CollabLayerCmd::AddGroup {
+                            id: gid.0,
+                            child_id: cid.0,
+                            name: gname,
+                            child_name: cname,
+                        },
+                    });
+                    (gid, cid)
+                } else {
+                    let cid = self.doc.alloc_id();
+                    let child = layer_psd::Layer::new_raster(cid, cname);
+                    let gid = self.doc.add_group(gname, vec![child]);
+                    self.doc.active_layer = cid;
+                    (gid, cid)
+                };
                 self.record_inserted_layer(grp_id, prev_active, child_id);
                 true
             }
             LayerCommand::AddAdjustmentLayer { name, correction } => {
                 let prev_active = self.doc.active_layer;
-                let id = self.doc.add_adjustment_layer(name, correction);
+                let id = if let Some(aid) = self.collab.alloc_layer_id() {
+                    self.doc.layers.push(layer_psd::Layer::new_adjustment(
+                        aid,
+                        name.clone(),
+                        correction.clone(),
+                    ));
+                    self.doc.active_layer = aid;
+                    self.collab.send_op(collab_proto::CollabOp::Layer {
+                        frame,
+                        cmd: collab_proto::CollabLayerCmd::AddAdjustment {
+                            id: aid.0,
+                            name,
+                            correction,
+                        },
+                    });
+                    aid
+                } else {
+                    self.doc.add_adjustment_layer(name, correction)
+                };
                 self.doc.active_layer = id;
                 self.record_inserted_layer(id, prev_active, id);
                 true
@@ -3019,6 +3324,12 @@ impl EditorState {
                             layer: removed,
                             prev_active,
                         });
+                        if self.collab.is_connected() {
+                            self.collab.send_op(collab_proto::CollabOp::Layer {
+                                frame,
+                                cmd: collab_proto::CollabLayerCmd::Delete { id: id.0 },
+                            });
+                        }
                         self.autosave_dirty = true;
                         true
                     }
@@ -3032,12 +3343,54 @@ impl EditorState {
                 source,
                 target,
                 above,
-            } => self.apply_tree_reorder(|doc| doc.move_layer_relative(source, target, above)),
-            LayerCommand::GroupOnto { source, target } => {
-                self.apply_tree_reorder(|doc| doc.group_layers(source, target))
+            } => {
+                let ok =
+                    self.apply_tree_reorder(|doc| doc.move_layer_relative(source, target, above));
+                if ok && self.collab.is_connected() {
+                    self.collab.send_op(collab_proto::CollabOp::Layer {
+                        frame,
+                        cmd: collab_proto::CollabLayerCmd::MoveRelative {
+                            source: source.0,
+                            target: target.0,
+                            above,
+                        },
+                    });
+                }
+                ok
             }
-            LayerCommand::MoveUp { id } => self.apply_tree_reorder(|doc| doc.move_layer_up(id)),
-            LayerCommand::MoveDown { id } => self.apply_tree_reorder(|doc| doc.move_layer_down(id)),
+            LayerCommand::GroupOnto { source, target } => {
+                let ok = self.apply_tree_reorder(|doc| doc.group_layers(source, target));
+                if ok && self.collab.is_connected() {
+                    self.collab.send_op(collab_proto::CollabOp::Layer {
+                        frame,
+                        cmd: collab_proto::CollabLayerCmd::GroupOnto {
+                            source: source.0,
+                            target: target.0,
+                        },
+                    });
+                }
+                ok
+            }
+            LayerCommand::MoveUp { id } => {
+                let ok = self.apply_tree_reorder(|doc| doc.move_layer_up(id));
+                if ok && self.collab.is_connected() {
+                    self.collab.send_op(collab_proto::CollabOp::Layer {
+                        frame,
+                        cmd: collab_proto::CollabLayerCmd::MoveUp { id: id.0 },
+                    });
+                }
+                ok
+            }
+            LayerCommand::MoveDown { id } => {
+                let ok = self.apply_tree_reorder(|doc| doc.move_layer_down(id));
+                if ok && self.collab.is_connected() {
+                    self.collab.send_op(collab_proto::CollabOp::Layer {
+                        frame,
+                        cmd: collab_proto::CollabLayerCmd::MoveDown { id: id.0 },
+                    });
+                }
+                ok
+            }
             LayerCommand::MergeDown { id } => {
                 if self.text_session.is_some()
                     || self.floating_transform.is_some()
@@ -3047,7 +3400,23 @@ impl EditorState {
                     self.cancel_or_end_active_input(ctx);
                 }
                 match self.doc.merge_layer_down(id) {
-                    Ok(outcome) => {
+                    Ok(mut outcome) => {
+                        if let Some(cid) = self.collab.alloc_layer_id() {
+                            if let Some(m) = self.doc.find_layer_mut(outcome.merged_id) {
+                                m.id = cid;
+                            }
+                            if self.doc.active_layer == outcome.merged_id {
+                                self.doc.active_layer = cid;
+                            }
+                            outcome.merged_id = cid;
+                            self.collab.send_op(collab_proto::CollabOp::Layer {
+                                frame,
+                                cmd: collab_proto::CollabLayerCmd::MergeDown {
+                                    id: id.0,
+                                    merged_id: cid.0,
+                                },
+                            });
+                        }
                         let after = self
                             .doc
                             .find_layer(outcome.merged_id)
@@ -3081,8 +3450,24 @@ impl EditorState {
                     self.cancel_or_end_active_input(ctx);
                 }
                 match self.doc.merge_group(id) {
-                    Ok(outcome) => {
+                    Ok(mut outcome) => {
                         self.studio.view.collapsed_groups.remove(&id);
+                        if let Some(cid) = self.collab.alloc_layer_id() {
+                            if let Some(m) = self.doc.find_layer_mut(outcome.merged_id) {
+                                m.id = cid;
+                            }
+                            if self.doc.active_layer == outcome.merged_id {
+                                self.doc.active_layer = cid;
+                            }
+                            outcome.merged_id = cid;
+                            self.collab.send_op(collab_proto::CollabOp::Layer {
+                                frame,
+                                cmd: collab_proto::CollabLayerCmd::MergeGroup {
+                                    id: id.0,
+                                    merged_id: cid.0,
+                                },
+                            });
+                        }
                         let after = self
                             .doc
                             .find_layer(outcome.merged_id)
@@ -5164,6 +5549,7 @@ struct ToolSessionCommitOutcome {
     picked_color: Option<paint_pigment::LinearRgba>,
     stroked: bool,
     mutated: bool,
+    touched_tiles: Vec<TileCoord>,
 }
 
 fn recomposite_touched_on_target(target: &mut RecompositeTarget<'_>, touched: &[TileCoord]) {
@@ -5191,21 +5577,18 @@ fn apply_history_dispatch_on_target(
     target: &mut RecompositeTarget<'_>,
     history: &mut StudioHistory,
     undo: bool,
-) -> bool {
+) -> Option<crate::history::StudioHistoryOutcome> {
     let outcome = if undo {
         history.undo_on(target.doc)
     } else {
         history.redo_on(target.doc)
-    };
-    let Some(outcome) = outcome else {
-        return false;
-    };
+    }?;
     if outcome.recomposite_all {
         recomposite_tiles_with_state(target, None);
     } else {
         recomposite_touched_on_target(target, &outcome.touched_tiles);
     }
-    true
+    Some(outcome)
 }
 
 fn finish_brush_stroke_after_readback(
@@ -5312,6 +5695,503 @@ fn commit_tool_session_and_recomposite(
         picked_color: commit.picked_color,
         stroked: side.stroked,
         mutated: side.mutated,
+        touched_tiles: commit.touched_tiles,
+    }
+}
+
+fn tool_kind_to_wire(tool: ToolKind) -> u8 {
+    match tool {
+        ToolKind::Brush => 0,
+        ToolKind::Eraser => 1,
+        ToolKind::Smudge => 2,
+        ToolKind::Blur => 3,
+        ToolKind::Liquify => 4,
+        ToolKind::BucketFill => 5,
+        ToolKind::LassoFill => 6,
+        ToolKind::Eyedropper => 7,
+        ToolKind::Select => 8,
+        ToolKind::Transform => 9,
+        ToolKind::Text => 10,
+    }
+}
+
+fn collect_layer_ids(layers: &[layer_psd::Layer], out: &mut Vec<u64>) {
+    for layer in layers {
+        out.push(layer.id.0);
+        if let LayerKind::Group { children } = &layer.kind {
+            collect_layer_ids(children, out);
+        }
+    }
+}
+
+impl EditorState {
+    fn encode_collab_snapshot(&mut self) -> Result<(collab_proto::CollabMode, Vec<u8>), String> {
+        match self.studio.studio_mode {
+            StudioMode::TexturePaint3D => {
+                let proj = anim_timeline::Slop3dProject {
+                    tex_width: self.doc.width.clamp(64, 4096),
+                    tex_height: self.doc.height.clamp(64, 4096),
+                    model_source: self.model_3d_source.clone(),
+                    mesh: self.mesh_3d.clone(),
+                    camera: self.studio.camera_3d,
+                    document: self.doc.clone(),
+                };
+                anim_timeline::encode_slop3d_project(&proj)
+                    .map(|b| (collab_proto::CollabMode::Paint3D, b))
+                    .map_err(|e| format!("3D snapshot encode failed: {e}"))
+            }
+            StudioMode::Canvas2D => {
+                let proj = anim_timeline::SlopProject {
+                    width: self.doc.width,
+                    height: self.doc.height,
+                    timeline: self.timeline.clone(),
+                    frame_docs: self.snapshot_frame_docs(),
+                    export_excluded: self.studio.export_excluded.clone(),
+                    fonts: self.project_fonts.clone(),
+                };
+                anim_timeline::encode_slop_project(&proj)
+                    .map(|b| (collab_proto::CollabMode::Canvas2D, b))
+                    .map_err(|e| format!("2D snapshot encode failed: {e}"))
+            }
+        }
+    }
+
+    fn handle_collab_actions(
+        &mut self,
+        host_room: bool,
+        join_room: Option<String>,
+        leave_room: bool,
+        kick_peer: Option<collab_proto::PeerId>,
+        set_locked: Option<bool>,
+        reassign_layer: Option<(LayerId, collab_proto::PeerId)>,
+    ) {
+        if leave_room {
+            self.collab.disconnect();
+            self.set_status("Left collab room".to_string());
+        }
+        if host_room {
+            match self.encode_collab_snapshot() {
+                Ok((mode, snapshot_bytes)) => {
+                    let mut existing_ids = Vec::new();
+                    collect_layer_ids(&self.doc.layers, &mut existing_ids);
+                    for fdoc in self.frame_docs.values() {
+                        collect_layer_ids(&fdoc.layers, &mut existing_ids);
+                    }
+                    existing_ids.sort_unstable();
+                    existing_ids.dedup();
+                    let url = self.studio.preferences.collab_server_url.clone();
+                    let lan = self.studio.preferences.collab_lan_fallback;
+                    let name = self.studio.preferences.collab_display_name.clone();
+                    self.collab.host_room(
+                        &url,
+                        lan,
+                        name,
+                        mode,
+                        self.active_anim_frame,
+                        existing_ids,
+                        snapshot_bytes,
+                    );
+                    self.set_status("Creating collab room...".to_string());
+                }
+                Err(err) => self.set_status(err),
+            }
+        }
+        if let Some(raw_code) = join_room {
+            match collab_proto::RoomCode::parse(&raw_code) {
+                Ok(code) => {
+                    let url = self.studio.preferences.collab_server_url.clone();
+                    let lan = self.studio.preferences.collab_lan_fallback;
+                    let name = self.studio.preferences.collab_display_name.clone();
+                    self.collab.join_room(&url, lan, code, name);
+                    self.set_status(format!("Joining room {code}..."));
+                }
+                Err(_) => {
+                    self.set_status("Enter a valid 6-digit hexadecimal room code".to_string());
+                }
+            }
+        }
+        if let Some(pid) = kick_peer {
+            self.collab
+                .send_host_command(collab_proto::HostCommand::Kick(pid));
+        }
+        if let Some(locked) = set_locked {
+            self.collab
+                .send_host_command(collab_proto::HostCommand::SetLocked(locked));
+        }
+        if let Some((lid, new_owner)) = reassign_layer {
+            self.collab
+                .send_host_command(collab_proto::HostCommand::ReassignLayer {
+                    layer_id: lid.0,
+                    new_owner,
+                });
+        }
+    }
+
+    fn broadcast_layer_tiles(&self, layer_id: LayerId, coords: &[TileCoord]) {
+        if !self.collab.is_connected() || coords.is_empty() {
+            return;
+        }
+        let Some(layer) = self.doc.find_layer(layer_id) else {
+            return;
+        };
+        let LayerKind::Raster(grid) = &layer.kind else {
+            return;
+        };
+        let mut patches = Vec::with_capacity(coords.len());
+        for &coord in coords {
+            if let Ok(patch) = collab_proto::encode_tile_patch(coord, grid.get_tile(coord)) {
+                patches.push(patch);
+            }
+        }
+        if !patches.is_empty() {
+            self.collab.send_op(collab_proto::CollabOp::TileDelta {
+                frame: self.active_anim_frame,
+                layer_id: layer_id.0,
+                patches,
+            });
+        }
+    }
+
+    fn poll_collab_events(&mut self, ctx: &mut EditorGpuCtx<'_>) {
+        let events = self.collab.poll_events();
+        for ev in events {
+            match ev {
+                crate::collab::CollabEvent::StatusChanged { status, message } => {
+                    self.collab.status = status;
+                    self.collab.status_line = message.clone();
+                    self.set_status(message);
+                }
+                crate::collab::CollabEvent::Disconnected { reason } => {
+                    self.collab.disconnect();
+                    self.collab.status_line = reason.clone();
+                    log::warn!("Collab disconnected: {reason}");
+                    self.set_status(reason);
+                }
+                crate::collab::CollabEvent::Server(msg) => {
+                    match &msg {
+                        collab_proto::ServerMsg::RoomCreated {
+                            peer_id, color_rgb, ..
+                        } => {
+                            let mut ids = Vec::new();
+                            collect_layer_ids(&self.doc.layers, &mut ids);
+                            for fdoc in self.frame_docs.values() {
+                                collect_layer_ids(&fdoc.layers, &mut ids);
+                            }
+                            for id in ids {
+                                self.collab.ownership.assign(id, *peer_id);
+                            }
+                            self.collab.peers = vec![collab_proto::PeerInfo {
+                                id: *peer_id,
+                                name: self.studio.preferences.collab_display_name.clone(),
+                                role: collab_proto::CollabRole::Host,
+                                color_rgb: *color_rgb,
+                            }];
+                        }
+                        collab_proto::ServerMsg::RoomJoined {
+                            mode,
+                            active_frame,
+                            assigned_layer_id,
+                            snapshot_bytes,
+                            ..
+                        } => {
+                            match mode {
+                                collab_proto::CollabMode::Canvas2D => {
+                                    if let Ok(proj) =
+                                        anim_timeline::decode_slop_project(snapshot_bytes)
+                                    {
+                                        let mut frame_docs = proj.frame_docs;
+                                        let doc =
+                                            frame_docs.remove(active_frame).unwrap_or_else(|| {
+                                                Document::new_clamped(proj.width, proj.height)
+                                            });
+                                        self.studio.studio_mode = StudioMode::Canvas2D;
+                                        self.install_document_state(
+                                            doc,
+                                            proj.timeline,
+                                            *active_frame,
+                                            frame_docs,
+                                            proj.fonts,
+                                            ctx,
+                                        );
+                                    }
+                                }
+                                collab_proto::CollabMode::Paint3D => {
+                                    if let Ok(proj) =
+                                        anim_timeline::decode_slop3d_project(snapshot_bytes)
+                                    {
+                                        self.studio.studio_mode = StudioMode::TexturePaint3D;
+                                        self.mesh_3d = proj.mesh;
+                                        self.model_3d_source = proj.model_source;
+                                        if let Some(r3d) = ctx.ref_3d_gpu.as_deref_mut() {
+                                            r3d.upload_mesh(ctx.device, &self.mesh_3d);
+                                        }
+                                        let tl = Timeline::new_clamped(1, 12.0);
+                                        self.install_document_state(
+                                            proj.document,
+                                            tl,
+                                            0,
+                                            BTreeMap::new(),
+                                            BTreeMap::new(),
+                                            ctx,
+                                        );
+                                        self.tex_3d_paint_dirty = true;
+                                    }
+                                }
+                            }
+                            if let Some(lid) = assigned_layer_id {
+                                let layer_id = LayerId(*lid);
+                                if self.doc.find_layer(layer_id).is_none() {
+                                    let name = format!(
+                                        "{}'s Layer",
+                                        self.studio.preferences.collab_display_name
+                                    );
+                                    self.doc
+                                        .layers
+                                        .push(layer_psd::Layer::new_raster(layer_id, name));
+                                }
+                                self.doc.active_layer = layer_id;
+                            }
+                            self.recomposite_tiles(None, ctx);
+                        }
+                        collab_proto::ServerMsg::PeerJoined {
+                            peer,
+                            assigned_layer_id: Some(lid),
+                        } => {
+                            let layer_id = LayerId(*lid);
+                            if self.doc.find_layer(layer_id).is_none() {
+                                let name = format!("{}'s Layer", peer.name);
+                                self.doc
+                                    .layers
+                                    .push(layer_psd::Layer::new_raster(layer_id, name));
+                                self.recomposite_tiles(None, ctx);
+                            }
+                        }
+                        collab_proto::ServerMsg::RequestSnapshot => {
+                            if let Ok((_, bytes)) = self.encode_collab_snapshot() {
+                                self.collab
+                                    .send_snapshot_update(self.active_anim_frame, bytes);
+                            }
+                        }
+                        collab_proto::ServerMsg::OpBroadcast { op, .. } => {
+                            self.apply_remote_collab_op(op, ctx);
+                        }
+                        _ => {}
+                    }
+                    if let Some(toast) = self.collab.handle_server_bookkeeping(&msg) {
+                        self.set_status(toast);
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_remote_collab_op(&mut self, op: &collab_proto::CollabOp, ctx: &mut EditorGpuCtx<'_>) {
+        match op {
+            collab_proto::CollabOp::TileDelta {
+                frame,
+                layer_id,
+                patches,
+            } => {
+                let target_doc = if *frame == self.active_anim_frame {
+                    &mut self.doc
+                } else if let Some(d) = self.frame_docs.get_mut(frame) {
+                    d
+                } else {
+                    return;
+                };
+                let Some(layer) = target_doc.find_layer_mut(LayerId(*layer_id)) else {
+                    return;
+                };
+                let LayerKind::Raster(grid) = &mut layer.kind else {
+                    return;
+                };
+                let mut touched = Vec::with_capacity(patches.len());
+                for patch in patches {
+                    if collab_proto::apply_tile_patch(grid, patch).is_ok() {
+                        touched.push(patch.coord);
+                    }
+                }
+                if *frame == self.active_anim_frame && !touched.is_empty() {
+                    self.recomposite_tiles(Some(&touched), ctx);
+                    self.tex_3d_paint_dirty = true;
+                }
+            }
+            collab_proto::CollabOp::Layer { frame, cmd } => {
+                let is_active = *frame == self.active_anim_frame;
+                let target_doc = if is_active {
+                    &mut self.doc
+                } else if let Some(d) = self.frame_docs.get_mut(frame) {
+                    d
+                } else {
+                    return;
+                };
+                match cmd {
+                    collab_proto::CollabLayerCmd::AddRaster { id, name } => {
+                        if target_doc.find_layer(LayerId(*id)).is_none() {
+                            target_doc
+                                .layers
+                                .push(layer_psd::Layer::new_raster(LayerId(*id), name.clone()));
+                        }
+                    }
+                    collab_proto::CollabLayerCmd::Rename { id, new_name } => {
+                        if let Some(l) = target_doc.find_layer_mut(LayerId(*id)) {
+                            l.name = new_name.clone();
+                        }
+                    }
+                    collab_proto::CollabLayerCmd::ToggleVisible { id } => {
+                        if let Some(l) = target_doc.find_layer_mut(LayerId(*id)) {
+                            l.visible = !l.visible;
+                        }
+                    }
+                    collab_proto::CollabLayerCmd::ToggleClipping { id } => {
+                        if let Some(l) = target_doc.find_layer_mut(LayerId(*id)) {
+                            l.clipping_mask = !l.clipping_mask;
+                        }
+                    }
+                    collab_proto::CollabLayerCmd::ToggleAlphaLock { id } => {
+                        if let Some(l) = target_doc.find_layer_mut(LayerId(*id)) {
+                            l.alpha_lock = !l.alpha_lock;
+                        }
+                    }
+                    collab_proto::CollabLayerCmd::SetBlendMode { id, mode } => {
+                        if let Some(l) = target_doc.find_layer_mut(LayerId(*id)) {
+                            l.blend_mode = *mode;
+                        }
+                    }
+                    collab_proto::CollabLayerCmd::SetOpacity { id, opacity } => {
+                        if let Some(l) = target_doc.find_layer_mut(LayerId(*id)) {
+                            l.opacity = opacity.clamp(0.0, 1.0);
+                        }
+                    }
+                    collab_proto::CollabLayerCmd::SetAdjustment { id, correction } => {
+                        if let Some(l) = target_doc.find_layer_mut(LayerId(*id))
+                            && let LayerKind::Adjustment(cur) = &mut l.kind
+                        {
+                            *cur = correction.clone();
+                        }
+                    }
+                    collab_proto::CollabLayerCmd::Delete { id } => {
+                        let _ = target_doc.remove_layer(LayerId(*id));
+                    }
+                    collab_proto::CollabLayerCmd::MoveRelative {
+                        source,
+                        target,
+                        above,
+                    } => {
+                        target_doc.move_layer_relative(LayerId(*source), LayerId(*target), *above);
+                    }
+                    collab_proto::CollabLayerCmd::GroupOnto { source, target } => {
+                        target_doc.group_layers(LayerId(*source), LayerId(*target));
+                    }
+                    collab_proto::CollabLayerCmd::MoveUp { id } => {
+                        target_doc.move_layer_up(LayerId(*id));
+                    }
+                    collab_proto::CollabLayerCmd::MoveDown { id } => {
+                        target_doc.move_layer_down(LayerId(*id));
+                    }
+                    collab_proto::CollabLayerCmd::AddGroup {
+                        id,
+                        child_id,
+                        name,
+                        child_name,
+                    } => {
+                        if target_doc.find_layer(LayerId(*id)).is_none() {
+                            let child = layer_psd::Layer::new_raster(
+                                LayerId(*child_id),
+                                child_name.clone(),
+                            );
+                            target_doc.layers.push(layer_psd::Layer::new_group(
+                                LayerId(*id),
+                                name.clone(),
+                                vec![child],
+                            ));
+                        }
+                    }
+                    collab_proto::CollabLayerCmd::AddAdjustment {
+                        id,
+                        name,
+                        correction,
+                    } => {
+                        if target_doc.find_layer(LayerId(*id)).is_none() {
+                            target_doc.layers.push(layer_psd::Layer::new_adjustment(
+                                LayerId(*id),
+                                name.clone(),
+                                correction.clone(),
+                            ));
+                        }
+                    }
+                    collab_proto::CollabLayerCmd::MergeDown { id, merged_id } => {
+                        if let Ok(outcome) = target_doc.merge_layer_down(LayerId(*id)) {
+                            let new_id = LayerId(*merged_id);
+                            if let Some(m) = target_doc.find_layer_mut(outcome.merged_id) {
+                                m.id = new_id;
+                            }
+                            if target_doc.active_layer == outcome.merged_id {
+                                target_doc.active_layer = new_id;
+                            }
+                        }
+                    }
+                    collab_proto::CollabLayerCmd::MergeGroup { id, merged_id } => {
+                        if let Ok(outcome) = target_doc.merge_group(LayerId(*id)) {
+                            let new_id = LayerId(*merged_id);
+                            if let Some(m) = target_doc.find_layer_mut(outcome.merged_id) {
+                                m.id = new_id;
+                            }
+                            if target_doc.active_layer == outcome.merged_id {
+                                target_doc.active_layer = new_id;
+                            }
+                        }
+                    }
+                }
+                if is_active {
+                    self.recomposite_tiles(None, ctx);
+                    self.tex_3d_paint_dirty = true;
+                }
+            }
+            collab_proto::CollabOp::Timeline(top) => match top {
+                collab_proto::CollabTimelineOp::ExtendTimeline => {
+                    self.timeline.total_frames = self.timeline.total_frames.saturating_add(1);
+                }
+                collab_proto::CollabTimelineOp::SetFps { fps } => {
+                    self.timeline.fps = fps.clamp(1.0, 60.0);
+                }
+                collab_proto::CollabTimelineOp::DeleteFrame { frame } => {
+                    let _ = self.timeline.delete_frame(*frame);
+                }
+                collab_proto::CollabTimelineOp::AddKeyframe { frame } => {
+                    if let Some(track) = self.timeline.tracks.first() {
+                        let _ =
+                            self.timeline
+                                .add_cel(track.id, *frame, 1, Some(self.doc.active_layer));
+                    }
+                }
+                collab_proto::CollabTimelineOp::AdjustHold { frame, delta } => {
+                    if let Some(track) = self.timeline.tracks.first_mut()
+                        && let Some(cel) = track
+                            .cels
+                            .iter_mut()
+                            .find(|c| *frame >= c.start_frame && *frame <= c.end_frame())
+                    {
+                        cel.duration = (cel.duration as i32 + *delta).clamp(1, 120) as u32;
+                    }
+                }
+            },
+            collab_proto::CollabOp::Scene3d(sop) => match sop {
+                collab_proto::CollabScene3dOp::SetPartVisible { index, visible } => {
+                    if let Some(part) = self.mesh_3d.parts.get_mut(*index as usize) {
+                        part.visible = *visible;
+                    }
+                }
+                collab_proto::CollabScene3dOp::SetBlendshape { index, weight } => {
+                    if let Some(bs) = self.mesh_3d.blendshapes.get_mut(*index as usize) {
+                        bs.weight = *weight;
+                    }
+                }
+                collab_proto::CollabScene3dOp::SetAoStrength { ao_strength } => {
+                    self.studio.camera_3d.ao_strength = ao_strength.clamp(0.0, 1.0);
+                }
+            },
+        }
     }
 }
 
@@ -5844,19 +6724,11 @@ mod tests {
             commit_tool_session_and_recomposite(active_id, session, &mut target, &mut history);
         assert!(outcome.mutated);
         assert_eq!(history.undo_len(), 1);
-        assert!(apply_history_dispatch_on_target(
-            &mut target,
-            &mut history,
-            true
-        ));
+        assert!(apply_history_dispatch_on_target(&mut target, &mut history, true).is_some());
         assert_eq!(history.undo_len(), 0);
         assert_eq!(history.redo_len(), 1);
         assert!(target.doc.active_raster_mut().unwrap().tiles().is_empty());
-        assert!(apply_history_dispatch_on_target(
-            &mut target,
-            &mut history,
-            false
-        ));
+        assert!(apply_history_dispatch_on_target(&mut target, &mut history, false).is_some());
         assert_eq!(history.undo_len(), 1);
         assert!(
             target
@@ -6378,5 +7250,114 @@ mod tests {
         assert!(editor.text_session.is_none());
         assert_eq!(editor.studio.readback().active_tool(), ToolKind::Brush);
         assert!(editor.history.undo_len() >= 1);
+    }
+
+    #[test]
+    fn collab_ownership_guard_and_remote_tile_delta_isolation() {
+        let Some((_gpu_guard, device, queue, mut paint_gpu, mut editor)) =
+            setup_headless_editor_256()
+        else {
+            return;
+        };
+        let mut ctx = EditorGpuCtx {
+            device: &device,
+            queue: &queue,
+            paint_gpu: &mut paint_gpu,
+            ref_3d_gpu: None,
+            viewport: [256, 256],
+        };
+        let host_layer = editor.doc.active_layer;
+        let guest_layer = editor.doc.add_raster_layer("Guest");
+
+        editor.collab.status = crate::collab::CollabStatus::Connected;
+        editor.collab.room_code = Some(collab_proto::RoomCode([0xAA, 0xBB, 0xCC]));
+        editor.collab.self_peer_id = Some(collab_proto::PeerId(2));
+        editor.collab.role = Some(collab_proto::CollabRole::Guest);
+        editor
+            .collab
+            .ownership
+            .assign(host_layer.0, collab_proto::PeerId(1));
+        editor
+            .collab
+            .ownership
+            .assign(guest_layer.0, collab_proto::PeerId(2));
+
+        assert!(!editor.collab.can_edit_layer(host_layer));
+        assert!(editor.collab.can_edit_layer(guest_layer));
+
+        // Remote TileDelta updates host_layer without pushing to guest's local UndoStack.
+        let mut src_grid = TileGrid::new();
+        src_grid.set_pixel(10, 12, [0.9, 0.2, 0.1, 1.0]);
+        let patch = collab_proto::encode_tile_patch(
+            TileCoord { x: 0, y: 0 },
+            src_grid.get_tile(TileCoord { x: 0, y: 0 }),
+        )
+        .unwrap();
+        editor.apply_remote_collab_op(
+            &collab_proto::CollabOp::TileDelta {
+                frame: 0,
+                layer_id: host_layer.0,
+                patches: vec![patch],
+            },
+            &mut ctx,
+        );
+        assert_eq!(editor.history.undo_len(), 0);
+        let LayerKind::Raster(host_grid) = &editor.doc.find_layer(host_layer).unwrap().kind else {
+            panic!("expected raster layer");
+        };
+        let px = host_grid
+            .get_tile(TileCoord { x: 0, y: 0 })
+            .unwrap()
+            .get_pixel(10, 12)
+            .unwrap();
+        assert!((px[0] - 0.9).abs() < 0.01 && (px[3] - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn guest_add_layer_is_partitioned_and_merge_down_into_host_is_blocked() {
+        let Some((_gpu_guard, device, queue, mut paint_gpu, mut editor)) =
+            setup_headless_editor_256()
+        else {
+            return;
+        };
+        let mut ctx = EditorGpuCtx {
+            device: &device,
+            queue: &queue,
+            paint_gpu: &mut paint_gpu,
+            ref_3d_gpu: None,
+            viewport: [256, 256],
+        };
+        let host_layer = editor.doc.active_layer;
+        editor.collab.status = crate::collab::CollabStatus::Connected;
+        editor.collab.room_code = Some(collab_proto::RoomCode([0x11, 0x22, 0x33]));
+        editor.collab.self_peer_id = Some(collab_proto::PeerId(2));
+        editor.collab.role = Some(collab_proto::CollabRole::Guest);
+        editor
+            .collab
+            .ownership
+            .assign(host_layer.0, collab_proto::PeerId(1));
+
+        assert!(editor.apply_layer_command(LayerCommand::AddRasterLayer, &mut ctx));
+        let guest_layer = editor.doc.active_layer;
+        assert_eq!(guest_layer.0 >> 32, 2);
+        assert!(editor.collab.can_edit_layer(guest_layer));
+
+        // Guest cannot merge their own layer down into the host-owned layer directly below.
+        assert!(!editor.apply_layer_command(LayerCommand::MergeDown { id: guest_layer }, &mut ctx));
+
+        // Remote MergeDown preserves the exact merged_id.
+        let extra = editor.doc.add_raster_layer("Extra");
+        let merged_id = collab_proto::alloc_peer_layer_id(collab_proto::PeerId(1), 77);
+        editor.apply_remote_collab_op(
+            &collab_proto::CollabOp::Layer {
+                frame: 0,
+                cmd: collab_proto::CollabLayerCmd::MergeDown {
+                    id: extra.0,
+                    merged_id: merged_id.0,
+                },
+            },
+            &mut ctx,
+        );
+        assert!(editor.doc.find_layer(merged_id).is_some());
     }
 }

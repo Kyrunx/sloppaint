@@ -1,4 +1,4 @@
-# Third-Party Licenses & Attribution Notice (v1.1.0)
+# Third-Party Licenses & Attribution Notice (v1.1.1)
 
 `sloppaint` is dual-licensed under `MIT OR Apache-2.0`.
 

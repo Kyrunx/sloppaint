@@ -77,8 +77,8 @@ const F16_RAW_LEN: usize = 7 * TILE_PIXELS * 2;
 /// Section feature flags stored in `.slop` v2 header flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct V2SectionFlags {
-    has_background: bool,
-    has_text: bool,
+    pub(crate) has_background: bool,
+    pub(crate) has_text: bool,
 }
 
 impl V2SectionFlags {
@@ -328,7 +328,7 @@ impl BlobTable {
         Ok(())
     }
 
-    fn encode(&self, w: &mut Vec<u8>) {
+    pub(crate) fn encode(&self, w: &mut Vec<u8>) {
         write_u32(w, self.entries.len() as u32);
         for entry in &self.entries {
             write_u64(w, entry.hash);
@@ -338,7 +338,10 @@ impl BlobTable {
         }
     }
 
-    fn decode(r: &mut BinReader<'_, AnimError>, section: &'static str) -> Result<Self, AnimError> {
+    pub(crate) fn decode(
+        r: &mut BinReader<'_, AnimError>,
+        section: &'static str,
+    ) -> Result<Self, AnimError> {
         let count = r.read_u32()? as usize;
         let mut entries = Vec::with_capacity(count.min(4096));
         let mut index = HashMap::with_capacity(count.min(4096));

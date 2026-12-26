@@ -102,6 +102,63 @@ fn init_android_activity_class(android_app: &winit::platform::android::activity:
     });
 }
 
+/// Writes plain text to the system clipboard (Android JNI bridge; no-op on other targets).
+pub fn set_system_clipboard_text(text: &str) {
+    #[cfg(target_os = "android")]
+    {
+        let Some(cls) = SLOP_ACTIVITY_CLASS.get() else {
+            return;
+        };
+        let Ok(jvm) = jni::JavaVM::singleton() else {
+            return;
+        };
+        let owned = text.to_string();
+        let _ = jvm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            let j_text = jni::objects::JString::from_str(env, &owned)?;
+            let _ = env.call_static_method(
+                &**cls,
+                jni::jni_str!("setClipboardText"),
+                jni::jni_sig!("(Ljava/lang/String;)V"),
+                &[jni::objects::JValue::Object(j_text.as_ref())],
+            )?;
+            Ok(())
+        });
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = text;
+}
+
+/// Reads plain text from the system clipboard (Android JNI bridge; returns `None` elsewhere).
+#[must_use]
+pub fn get_system_clipboard_text() -> Option<String> {
+    #[cfg(target_os = "android")]
+    {
+        let cls = SLOP_ACTIVITY_CLASS.get()?;
+        let jvm = jni::JavaVM::singleton().ok()?;
+        let text = jvm
+            .attach_current_thread(|env| -> jni::errors::Result<String> {
+                let val = env.call_static_method(
+                    &**cls,
+                    jni::jni_str!("getClipboardText"),
+                    jni::jni_sig!("()Ljava/lang/String;"),
+                    &[],
+                )?;
+                let obj = val.l()?;
+                if obj.is_null() {
+                    return Ok(String::new());
+                }
+                let jstr = env.cast_local::<jni::objects::JString>(obj)?;
+                jstr.try_to_string(env)
+            })
+            .ok()?;
+        if text.is_empty() { None } else { Some(text) }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        None
+    }
+}
+
 /// Launches the Android native Storage Access Framework (`ACTION_OPEN_DOCUMENT` /
 /// `ACTION_CREATE_DOCUMENT` / `ACTION_OPEN_DOCUMENT_TREE`) picker via `SlopPaintActivity`.
 #[cfg(target_os = "android")]

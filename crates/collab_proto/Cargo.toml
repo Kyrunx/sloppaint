@@ -1,0 +1,16 @@
+[package]
+name = "collab_proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+flate2 = "1.1.1"
+paint_core = { path = "../paint_core" }
+layer_psd = { path = "../layer_psd" }
+anim_timeline = { path = "../anim_timeline" }
+
+[lints]
+workspace = true

@@ -1,8 +1,12 @@
 //! Binary `.3dslop` project format storing an embedded `.obj`/`.fbx` 3D mesh,
 //! orbit camera state, and a full multi-layer painted UV texture [`Document`].
 
+use std::io::{Read, Write};
 use std::path::Path;
 
+use flate2::Compression;
+use flate2::read::DeflateDecoder;
+use flate2::write::DeflateEncoder;
 use layer_psd::Document;
 use rulers_3d::{BlendShape3D, Camera3D, Mesh3D, MeshPart3D, Skeleton3D};
 
@@ -10,10 +14,17 @@ use crate::binio::{
     BinReader, write_f32, write_file_ensuring_parent, write_str, write_u8, write_u32,
 };
 use crate::error::AnimError;
-use crate::project::{decode_document, encode_document};
+use crate::project::decode_document;
+#[cfg(test)]
+use crate::project::encode_document;
+use crate::project_v2::{BlobTable, V2SectionFlags, decode_document_v2, encode_document_v2};
 
 const PROJECT_3D_MAGIC_V1: &[u8; 8] = b"3DSLP001";
 const PROJECT_3D_MAGIC_V2: &[u8; 8] = b"3DSLP002";
+const PROJECT_3D_MAGIC_V3: &[u8; 8] = b"3DSLP003";
+
+const MAX_HEADER_RAW_BYTES: usize = 128 * 1024 * 1024;
+const MAX_HEADER_COMP_BYTES: usize = 64 * 1024 * 1024;
 
 /// Texture dimension bounds for `.3dslop` projects. The paint texture is uploaded
 /// as `Rgba32Float` (16 bytes/texel), so 8192² would need ~1 GiB of VRAM and can
@@ -44,94 +55,131 @@ pub fn load_slop3d_project(path: &Path) -> Result<Slop3dProject, AnimError> {
     decode_slop3d_project(&bytes)
 }
 
-/// Serializes a `.3dslop` project to an in-memory buffer.
+/// Serializes a `.3dslop` project to a compressed v3 (`3DSLP003`) in-memory buffer.
 pub fn encode_slop3d_project(project: &Slop3dProject) -> Result<Vec<u8>, AnimError> {
+    let mut header_raw = Vec::with_capacity(16 * 1024);
+    encode_scene_header_v2(&mut header_raw, project);
+
+    let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&header_raw)?;
+    let header_comp = enc.finish()?;
+
+    let raw_len = u32::try_from(header_raw.len())
+        .map_err(|_| AnimError::Overflow(".3dslop header byte length"))?;
+    let comp_len = u32::try_from(header_comp.len())
+        .map_err(|_| AnimError::Overflow(".3dslop compressed header length"))?;
+
+    let mut assets = BlobTable::new();
+    let flags = V2SectionFlags {
+        has_background: true,
+        has_text: false,
+    };
+    let mut doc_buf = Vec::new();
+    encode_document_v2(&mut doc_buf, &project.document, &mut assets, flags)?;
+
+    let mut w = Vec::with_capacity(32 + header_comp.len() + doc_buf.len());
+    w.extend_from_slice(PROJECT_3D_MAGIC_V3);
+    write_u32(&mut w, project.tex_width);
+    write_u32(&mut w, project.tex_height);
+    write_u32(&mut w, raw_len);
+    write_u32(&mut w, comp_len);
+    w.extend_from_slice(&header_comp);
+    assets.encode(&mut w);
+    w.extend_from_slice(&doc_buf);
+    Ok(w)
+}
+
+#[cfg(test)]
+fn encode_slop3d_project_v2(project: &Slop3dProject) -> Result<Vec<u8>, AnimError> {
     let mut w = Vec::with_capacity(64 * 1024);
     w.extend_from_slice(PROJECT_3D_MAGIC_V2);
     write_u32(&mut w, project.tex_width);
     write_u32(&mut w, project.tex_height);
-    write_str(&mut w, &project.model_source);
-
-    // Camera state.
-    let cam = &project.camera;
-    for f in cam.target {
-        write_f32(&mut w, f);
-    }
-    write_f32(&mut w, cam.yaw_deg);
-    write_f32(&mut w, cam.pitch_deg);
-    write_f32(&mut w, cam.roll_deg);
-    write_f32(&mut w, cam.distance);
-    write_f32(&mut w, cam.fov_y_deg);
-    for f in cam.light_dir {
-        write_f32(&mut w, f);
-    }
-
-    // Mesh geometry.
-    let m = &project.mesh;
-    write_str(&mut w, &m.name);
-    for f in m.material_color {
-        write_f32(&mut w, f);
-    }
-    write_u32(&mut w, m.bind_positions.len() as u32);
-    for p in &m.bind_positions {
-        for f in p {
-            write_f32(&mut w, *f);
-        }
-    }
-    write_u32(&mut w, m.bind_normals.len() as u32);
-    for n in &m.bind_normals {
-        for f in n {
-            write_f32(&mut w, *f);
-        }
-    }
-    write_u32(&mut w, m.uvs.len() as u32);
-    for uv in &m.uvs {
-        write_f32(&mut w, uv[0]);
-        write_f32(&mut w, uv[1]);
-    }
-    write_u32(&mut w, m.indices.len() as u32);
-    for &idx in &m.indices {
-        write_u32(&mut w, idx);
-    }
-
-    // V2 metadata: camera AO strength, parts visibility, blendshapes, and baked vertex AO.
-    write_f32(&mut w, cam.ao_strength);
-    write_u32(&mut w, m.parts.len() as u32);
-    for pt in &m.parts {
-        write_str(&mut w, &pt.name);
-        write_u32(&mut w, pt.first_index);
-        write_u32(&mut w, pt.index_count);
-        write_u8(&mut w, u8::from(pt.visible));
-    }
-    write_u32(&mut w, m.blendshapes.len() as u32);
-    for bs in &m.blendshapes {
-        write_str(&mut w, &bs.name);
-        write_f32(&mut w, bs.weight);
-        write_u32(&mut w, bs.deltas.len() as u32);
-        for &(vi, d) in &bs.deltas {
-            write_u32(&mut w, vi);
-            write_f32(&mut w, d[0]);
-            write_f32(&mut w, d[1]);
-            write_f32(&mut w, d[2]);
-        }
-    }
-    write_u32(&mut w, m.vertex_ao.len() as u32);
-    for &ao in &m.vertex_ao {
-        write_f32(&mut w, ao);
-    }
-
-    // Multi-layer texture document.
+    encode_scene_header_v2(&mut w, project);
     encode_document(&mut w, &project.document)?;
     Ok(w)
 }
 
-/// Deserializes a `.3dslop` project buffer safely with explicit bounds checking.
+fn encode_scene_header_v2(w: &mut Vec<u8>, project: &Slop3dProject) {
+    write_str(w, &project.model_source);
+
+    // Camera state.
+    let cam = &project.camera;
+    for f in cam.target {
+        write_f32(w, f);
+    }
+    write_f32(w, cam.yaw_deg);
+    write_f32(w, cam.pitch_deg);
+    write_f32(w, cam.roll_deg);
+    write_f32(w, cam.distance);
+    write_f32(w, cam.fov_y_deg);
+    for f in cam.light_dir {
+        write_f32(w, f);
+    }
+
+    // Mesh geometry.
+    let m = &project.mesh;
+    write_str(w, &m.name);
+    for f in m.material_color {
+        write_f32(w, f);
+    }
+    write_u32(w, m.bind_positions.len() as u32);
+    for p in &m.bind_positions {
+        for f in p {
+            write_f32(w, *f);
+        }
+    }
+    write_u32(w, m.bind_normals.len() as u32);
+    for n in &m.bind_normals {
+        for f in n {
+            write_f32(w, *f);
+        }
+    }
+    write_u32(w, m.uvs.len() as u32);
+    for uv in &m.uvs {
+        write_f32(w, uv[0]);
+        write_f32(w, uv[1]);
+    }
+    write_u32(w, m.indices.len() as u32);
+    for &idx in &m.indices {
+        write_u32(w, idx);
+    }
+
+    // V2 metadata: camera AO strength, parts visibility, blendshapes, and baked vertex AO.
+    write_f32(w, cam.ao_strength);
+    write_u32(w, m.parts.len() as u32);
+    for pt in &m.parts {
+        write_str(w, &pt.name);
+        write_u32(w, pt.first_index);
+        write_u32(w, pt.index_count);
+        write_u8(w, u8::from(pt.visible));
+    }
+    write_u32(w, m.blendshapes.len() as u32);
+    for bs in &m.blendshapes {
+        write_str(w, &bs.name);
+        write_f32(w, bs.weight);
+        write_u32(w, bs.deltas.len() as u32);
+        for &(vi, d) in &bs.deltas {
+            write_u32(w, vi);
+            write_f32(w, d[0]);
+            write_f32(w, d[1]);
+            write_f32(w, d[2]);
+        }
+    }
+    write_u32(w, m.vertex_ao.len() as u32);
+    for &ao in &m.vertex_ao {
+        write_f32(w, ao);
+    }
+}
+
+/// Deserializes a `.3dslop` project buffer (v1, v2, or compressed v3) with explicit bounds checking.
 pub fn decode_slop3d_project(bytes: &[u8]) -> Result<Slop3dProject, AnimError> {
     let mut r = BinReader::for_section(bytes, ".3dslop");
     let magic = r.read_bytes(8)?;
-    let is_v2 = match magic {
-        m if m == PROJECT_3D_MAGIC_V1 => false,
-        m if m == PROJECT_3D_MAGIC_V2 => true,
+    let version = match magic {
+        m if m == PROJECT_3D_MAGIC_V1 => 1u8,
+        m if m == PROJECT_3D_MAGIC_V2 => 2u8,
+        m if m == PROJECT_3D_MAGIC_V3 => 3u8,
         _ => {
             return Err(AnimError::CorruptData {
                 section: ".3dslop header",
@@ -148,6 +196,59 @@ pub fn decode_slop3d_project(bytes: &[u8]) -> Result<Slop3dProject, AnimError> {
             ".3dslop texture dimensions outside the supported 64..=4096 range",
         ));
     }
+
+    if version == 3 {
+        let raw_len = r.read_checked_count(MAX_HEADER_RAW_BYTES)?;
+        let comp_len = r.read_checked_count(MAX_HEADER_COMP_BYTES)?;
+        let comp_bytes = r.read_bytes(comp_len)?;
+        let mut decoder = DeflateDecoder::new(comp_bytes).take(raw_len as u64 + 1);
+        let mut raw_header = Vec::with_capacity(raw_len.min(64 * 1024));
+        decoder
+            .read_to_end(&mut raw_header)
+            .map_err(|_| AnimError::CorruptData {
+                section: ".3dslop v3 header",
+                reason: "failed to inflate compressed scene header",
+            })?;
+        if raw_header.len() != raw_len {
+            return Err(AnimError::CorruptData {
+                section: ".3dslop v3 header",
+                reason: "inflated scene header length mismatch",
+            });
+        }
+        let mut hr = BinReader::for_section(&raw_header, ".3dslop");
+        let (model_source, camera, mesh) = decode_scene_header(&mut hr, true)?;
+        let assets = BlobTable::decode(&mut r, ".3dslop v3 assets")?;
+        let flags = V2SectionFlags {
+            has_background: true,
+            has_text: false,
+        };
+        let document = decode_document_v2(&mut r, tex_width, tex_height, &assets, flags)?;
+        return Ok(Slop3dProject {
+            tex_width,
+            tex_height,
+            model_source,
+            mesh,
+            camera,
+            document,
+        });
+    }
+
+    let (model_source, camera, mesh) = decode_scene_header(&mut r, version == 2)?;
+    let document = decode_document(&mut r, tex_width, tex_height)?;
+    Ok(Slop3dProject {
+        tex_width,
+        tex_height,
+        model_source,
+        mesh,
+        camera,
+        document,
+    })
+}
+
+fn decode_scene_header(
+    r: &mut BinReader<'_, AnimError>,
+    is_v2: bool,
+) -> Result<(String, Camera3D, Mesh3D), AnimError> {
     let model_source = r.read_str()?;
 
     let target = [r.read_f32()?, r.read_f32()?, r.read_f32()?];
@@ -249,17 +350,7 @@ pub fn decode_slop3d_project(bytes: &[u8]) -> Result<Slop3dProject, AnimError> {
         vertex_ao,
     };
     mesh.ensure_valid_uvs();
-
-    let document = decode_document(&mut r, tex_width, tex_height)?;
-
-    Ok(Slop3dProject {
-        tex_width,
-        tex_height,
-        model_source,
-        mesh,
-        camera,
-        document,
-    })
+    Ok((model_source, camera, mesh))
 }
 
 #[cfg(test)]
@@ -326,10 +417,14 @@ mod tests {
             panic!("expected raster layer");
         };
         let (c, lx, ly) = TileGrid::canvas_to_tile(12, 24);
-        assert_eq!(
-            g.get_tile(c).unwrap().get_pixel(lx, ly).unwrap(),
-            [0.9, 0.3, 0.2, 1.0]
-        );
+        let px = g.get_tile(c).unwrap().get_pixel(lx, ly).unwrap();
+        let expected = [0.9f32, 0.3, 0.2, 1.0];
+        for i in 0..4 {
+            assert!(
+                (px[i] - expected[i]).abs() < 0.005,
+                "channel {i} mismatch: got {px:?} expected {expected:?}"
+            );
+        }
     }
 
     #[test]
@@ -438,5 +533,56 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn slop3d_v3_is_substantially_smaller_than_v2_and_round_trips() {
+        let mut doc = Document::new(512, 512).unwrap();
+        let l1 = doc.active_layer;
+        if let Some(LayerKind::Raster(grid)) = doc.find_layer_mut(l1).map(|l| &mut l.kind) {
+            for y in 0..16 {
+                for x in 0..16 {
+                    grid.set_pixel(x, y, [0.25, 0.5, 0.75, 1.0]);
+                }
+            }
+        }
+        let proj = Slop3dProject {
+            tex_width: 512,
+            tex_height: 512,
+            model_source: "cube.obj".to_string(),
+            mesh: Mesh3D {
+                name: "Cube".to_string(),
+                bind_positions: vec![[0.0; 3]; 128],
+                bind_normals: vec![[0.0, 1.0, 0.0]; 128],
+                uvs: vec![[0.5, 0.5]; 128],
+                indices: (0..120).collect(),
+                skin_weights: Vec::new(),
+                material_color: [0.8, 0.8, 0.8, 1.0],
+                skeleton: Skeleton3D::default(),
+                parts: Vec::new(),
+                blendshapes: Vec::new(),
+                vertex_ao: vec![1.0; 128],
+            },
+            camera: Camera3D::default(),
+            document: doc,
+        };
+        let v2_bytes = encode_slop3d_project_v2(&proj).unwrap();
+        let v3_bytes = encode_slop3d_project(&proj).unwrap();
+        assert!(v3_bytes.starts_with(PROJECT_3D_MAGIC_V3));
+        assert!(
+            v3_bytes.len() * 5 < v2_bytes.len(),
+            "expected >80% smaller .3dslop v3: v3={} vs v2={}",
+            v3_bytes.len(),
+            v2_bytes.len()
+        );
+        let decoded = decode_slop3d_project(&v3_bytes).unwrap();
+        assert_eq!(decoded.tex_width, 512);
+        assert_eq!(decoded.mesh.bind_positions.len(), 128);
+        let LayerKind::Raster(g) = &decoded.document.layers[0].kind else {
+            panic!("expected raster layer");
+        };
+        let (c, lx, ly) = TileGrid::canvas_to_tile(4, 4);
+        let px = g.get_tile(c).unwrap().get_pixel(lx, ly).unwrap();
+        assert!((px[0] - 0.25).abs() < 0.01 && (px[2] - 0.75).abs() < 0.01);
     }
 }

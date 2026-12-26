@@ -2,7 +2,10 @@ package com.sloppaint.app;
 
 import android.app.Activity;
 import android.app.NativeActivity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ContentResolver;
+import android.content.Context;
 import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
@@ -17,7 +20,10 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class SlopPaintActivity extends NativeActivity {
     static {
@@ -130,6 +136,63 @@ public class SlopPaintActivity extends NativeActivity {
             currentInstance = null;
         }
         super.onDestroy();
+    }
+
+    public static void setClipboardText(final String text) {
+        final SlopPaintActivity act = currentInstance;
+        if (act == null || act.isFinishing()) {
+            return;
+        }
+        act.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    ClipboardManager cm = (ClipboardManager) act.getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (cm != null) {
+                        cm.setPrimaryClip(ClipData.newPlainText("SlopPaint", text != null ? text : ""));
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "Failed writing clipboard", t);
+                }
+            }
+        });
+    }
+
+    public static String getClipboardText() {
+        final SlopPaintActivity act = currentInstance;
+        if (act == null || act.isFinishing()) {
+            return "";
+        }
+        final AtomicReference<String> out = new AtomicReference<>("");
+        final CountDownLatch latch = new CountDownLatch(1);
+        act.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    ClipboardManager cm = (ClipboardManager) act.getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (cm != null && cm.hasPrimaryClip()) {
+                        ClipData clip = cm.getPrimaryClip();
+                        if (clip != null && clip.getItemCount() > 0) {
+                            CharSequence cs = clip.getItemAt(0).coerceToText(act);
+                            if (cs != null) {
+                                out.set(cs.toString());
+                            }
+                        }
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "Failed reading clipboard", t);
+                } finally {
+                    latch.countDown();
+                }
+            }
+        });
+        try {
+            latch.await(500, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
+        String res = out.get();
+        return res != null ? res : "";
     }
 
     public static String launchFilePicker(final int kindId, final String defaultName) {

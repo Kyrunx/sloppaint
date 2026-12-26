@@ -106,6 +106,7 @@ pub enum PreferencesTab {
     CanvasView,
     InputStylus,
     FilesSystem,
+    Collab,
 }
 
 /// How "Fit Canvas to Screen" frames the document inside the viewport.
@@ -225,6 +226,9 @@ pub struct StudioPreferences {
     pub wheel_zoom_speed: f32,
     pub touch_undo_redo_gestures: bool,
     pub undo_memory_limit_mb: u32,
+    pub collab_server_url: String,
+    pub collab_lan_fallback: bool,
+    pub collab_display_name: String,
 }
 
 impl Default for StudioPreferences {
@@ -240,6 +244,9 @@ impl Default for StudioPreferences {
             wheel_zoom_speed: 1.0,
             touch_undo_redo_gestures: true,
             undo_memory_limit_mb: 256,
+            collab_server_url: String::new(),
+            collab_lan_fallback: true,
+            collab_display_name: "Artist".to_string(),
         }
     }
 }
@@ -320,6 +327,14 @@ impl Default for AdjustmentDraft {
     }
 }
 
+/// Live remote collaborator cursor projected to screen space for [`CanvasOverlay`].
+#[derive(Debug, Clone)]
+pub struct RemoteCursorOverlay {
+    pub name: String,
+    pub color_rgb: [u8; 3],
+    pub screen_pos: [f32; 2],
+}
+
 /// Read-only snapshot of live canvas overlays (selection, lasso, transform box) for egui drawing.
 #[derive(Debug, Default, Clone)]
 pub struct CanvasOverlay {
@@ -349,6 +364,7 @@ pub struct CanvasOverlay {
     /// Text-tool caret top and bottom endpoints (canvas-space caret rect).
     pub text_caret_screen: Option<[f32; 2]>,
     pub text_caret_bottom_screen: Option<[f32; 2]>,
+    pub remote_cursors: Vec<RemoteCursorOverlay>,
     pub profiler: ProfilerSnapshot,
 }
 
@@ -455,6 +471,7 @@ pub struct ViewChrome {
     pub launcher_tab: LauncherTab,
     pub show_3d_scene_panel: bool,
     pub show_preferences_window: bool,
+    pub show_collab_window: bool,
     pub preferences_tab: PreferencesTab,
     /// When `true`, the Home Launcher's "Screen" size preset tracks live rotated screen dimensions.
     pub home_use_screen_size: bool,
@@ -498,6 +515,7 @@ impl Default for ViewChrome {
             launcher_tab: LauncherTab::Canvas2D,
             show_3d_scene_panel: false,
             show_preferences_window: false,
+            show_collab_window: false,
             preferences_tab: PreferencesTab::Appearance,
             home_use_screen_size: false,
             brush_import_draft: String::new(),
@@ -1266,6 +1284,8 @@ pub struct StudioState {
     pub autosave_enabled: bool,
     pub autosave_interval_secs: u32,
     pub reference_board: crate::ref_panel::ReferenceBoard,
+    pub collab: crate::collab::CollabUiSnapshot,
+    pub collab_join_code_draft: String,
     pub max_gpu_tex_dim: u32,
     // ── 3D / Rulers Session State ────────────────────────────────────────────
     pub ruler: PerspectiveRuler,
@@ -1497,7 +1517,10 @@ pub fn encode_workspace_layout(state: &StudioState) -> String {
          theme_surface_card={}\n\
          theme_text_primary={}\n\
          theme_workspace_desk={}\n\
-         theme_card_opacity={}\n",
+         theme_card_opacity={}\n\
+         collab_server_url={}\n\
+         collab_lan_fallback={}\n\
+         collab_display_name={}\n",
         v.show_tools_hud,
         v.show_brush_editor,
         v.show_timeline_bar,
@@ -1529,6 +1552,9 @@ pub fn encode_workspace_layout(state: &StudioState) -> String {
         encode_rgb_triplet(t.text_primary),
         encode_rgb_triplet(t.workspace_desk),
         t.card_opacity.clamp(180, 255),
+        p.collab_server_url.trim().replace('\n', ""),
+        p.collab_lan_fallback,
+        p.collab_display_name.trim().replace('\n', ""),
     )
 }
 
@@ -1669,6 +1695,20 @@ pub fn apply_workspace_layout(state: &mut StudioState, text: &str) {
             "touch_undo_redo_gestures" => {
                 if let Some(b) = parse_bool(v) {
                     state.preferences.touch_undo_redo_gestures = b;
+                }
+            }
+            "collab_server_url" => {
+                state.preferences.collab_server_url = v.trim().to_string();
+            }
+            "collab_lan_fallback" => {
+                if let Some(b) = parse_bool(v) {
+                    state.preferences.collab_lan_fallback = b;
+                }
+            }
+            "collab_display_name" => {
+                let clean = v.trim();
+                if !clean.is_empty() {
+                    state.preferences.collab_display_name = clean.chars().take(32).collect();
                 }
             }
             "undo_memory_limit_mb" => {
@@ -2345,6 +2385,8 @@ impl Default for StudioState {
             autosave_enabled: true,
             autosave_interval_secs: 120,
             reference_board: crate::ref_panel::ReferenceBoard::default(),
+            collab: crate::collab::CollabUiSnapshot::default(),
+            collab_join_code_draft: String::new(),
             max_gpu_tex_dim: 2048,
             ruler: PerspectiveRuler::for_canvas(1920.0, 1080.0),
             camera_3d: Camera3D::default(),
@@ -2560,6 +2602,12 @@ pub struct UiActions {
     pub text_cancel: bool,
     pub text_open_font_dialog: bool,
     pub load_font_file: Option<String>,
+    pub collab_host_room: bool,
+    pub collab_join_room: Option<String>,
+    pub collab_leave_room: bool,
+    pub collab_kick_peer: Option<collab_proto::PeerId>,
+    pub collab_set_locked: Option<bool>,
+    pub collab_reassign_layer: Option<(LayerId, collab_proto::PeerId)>,
 }
 
 impl UiActions {

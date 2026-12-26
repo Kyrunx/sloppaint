@@ -1,0 +1,12 @@
+# Multi-stage sandboxed container for SlopPaint collab_server (RAM-only, non-root, no disk access).
+FROM rust:1.88-bookworm AS builder
+WORKDIR /src
+COPY . .
+RUN cargo build --release -p collab_server
+
+FROM gcr.io/distroless/cc-debian12:nonroot
+COPY --from=builder /src/target/release/collab_server /collab_server
+USER 65532:65532
+EXPOSE 8443 8444
+ENTRYPOINT ["/collab_server"]
+CMD ["--bind", "0.0.0.0:8443"]

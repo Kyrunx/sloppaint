@@ -1,0 +1,588 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>SlopPaint Collab Server</title>
+<style>
+  :root {
+    --bg: #0f1117;
+    --panel: #171a23;
+    --panel-alt: #1e222e;
+    --border: #2a3040;
+    --text: #e6e9f2;
+    --muted: #8b93a8;
+    --accent: #7c5cff;
+    --accent-hover: #9175ff;
+    --ok: #34d399;
+    --warn: #fbbf24;
+    --err: #f87171;
+    --info: #38bdf8;
+    --radius: 10px;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  .wrap { max-width: 1280px; margin: 0 auto; padding: 16px; display: flex; flex-direction: column; gap: 16px; }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 18px;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .brand h1 { margin: 0; font-size: 18px; letter-spacing: 0.2px; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border-radius: 999px;
+    font-size: 12px; font-weight: 600; background: var(--panel-alt); border: 1px solid var(--border);
+  }
+  .badge.ok { color: var(--ok); border-color: rgba(52,211,153,.35); }
+  .badge.err { color: var(--err); border-color: rgba(248,113,113,.35); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+  .meta { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; color: var(--muted); font-size: 12px; font-family: var(--mono); }
+  button {
+    cursor: pointer; border: 1px solid var(--border); background: var(--panel-alt); color: var(--text);
+    padding: 6px 12px; border-radius: 7px; font-size: 13px; font-weight: 500; transition: background .12s, border-color .12s;
+  }
+  button:hover { background: #262c3c; border-color: #3a4258; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.primary:hover { background: var(--accent-hover); }
+  button.danger { color: var(--err); border-color: rgba(248,113,113,.4); }
+  button.danger:hover { background: rgba(248,113,113,.15); }
+  button.sm { padding: 3px 8px; font-size: 12px; }
+  .stats-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px;
+  }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 16px;
+  }
+  .stat-label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.5px; }
+  .stat-value { font-size: 22px; font-weight: 700; margin-top: 4px; font-family: var(--mono); }
+  .stat-sub { color: var(--muted); font-size: 12px; margin-top: 4px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .main-grid { display: grid; grid-template-columns: 1.4fr 1fr; gap: 16px; }
+  @media (max-width: 960px) { .main-grid { grid-template-columns: 1fr; } }
+  .panel-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    margin-bottom: 12px; padding-bottom: 8px; border-bottom: 1px solid var(--border);
+  }
+  .panel-head h2 { margin: 0; font-size: 15px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.4px; }
+  td.mono { font-family: var(--mono); }
+  .empty { color: var(--muted); font-style: italic; padding: 14px 4px; text-align: center; }
+  .peers-wrap { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+  .peer-chip {
+    display: inline-flex; align-items: center; gap: 6px; background: var(--panel-alt);
+    border: 1px solid var(--border); border-radius: 999px; padding: 2px 8px; font-size: 12px;
+  }
+  .peer-chip button { padding: 0 5px; font-size: 11px; border-radius: 999px; border: none; background: transparent; color: var(--err); }
+  .peer-chip button:hover { background: rgba(248,113,113,.2); }
+  .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 12px; }
+  @media (max-width: 520px) { .form-grid { grid-template-columns: 1fr; } }
+  label.field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+  label.check { flex-direction: row; align-items: center; gap: 8px; color: var(--text); font-size: 13px; padding-top: 18px; }
+  input[type="number"], input[type="text"] {
+    background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 7px;
+    padding: 7px 10px; font-family: var(--mono); font-size: 13px; width: 100%;
+  }
+  input:focus { outline: none; border-color: var(--accent); }
+  input[readonly] { color: var(--muted); }
+  .form-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
+  .status-msg { font-size: 12px; color: var(--ok); }
+  .status-msg.err { color: var(--err); }
+  .terminal {
+    background: #0b0d12; border: 1px solid var(--border); border-radius: 8px;
+    height: 290px; overflow-y: auto; padding: 10px 12px; font-family: var(--mono); font-size: 12px;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .log-line { margin: 1px 0; }
+  .log-ts { color: #5b6378; }
+  .log-INFO { color: var(--ok); }
+  .log-WARN { color: var(--warn); }
+  .log-ERROR { color: var(--err); }
+  .log-DEBUG, .log-TRACE { color: var(--info); }
+  .cmd-bar { display: flex; gap: 8px; margin-top: 10px; align-items: center; }
+  .cmd-prefix { font-family: var(--mono); color: var(--accent); font-weight: 700; font-size: 15px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <h1>SlopPaint Collab Server</h1>
+      <span id="statusBadge" class="badge ok"><span class="dot"></span><span id="statusText">ONLINE</span></span>
+      <span id="beaconBadge" class="badge">LAN Beacon: off</span>
+    </div>
+    <div class="meta">
+      <span id="publicUrl">URL: —</span>
+      <button id="copyUrlBtn" class="sm">Copy URL</button>
+      <span id="wsBind">WS: —</span>
+      <span id="uiBind">UI: —</span>
+      <span id="uptime">Uptime: 00:00:00</span>
+      <button id="shutdownBtn" class="danger sm">Shutdown</button>
+    </div>
+  </header>
+
+  <section class="stats-grid">
+    <div class="card">
+      <div class="stat-label">Active Rooms</div>
+      <div class="stat-value" id="statRooms">0 / 0</div>
+      <div class="stat-sub"><span id="statRoomsTotal">Total created: 0</span></div>
+    </div>
+    <div class="card">
+      <div class="stat-label">Active Peers</div>
+      <div class="stat-value" id="statPeers">0</div>
+      <div class="stat-sub"><span id="statMaxPeers">Max per room: 8</span></div>
+    </div>
+    <div class="card">
+      <div class="stat-label">Connections</div>
+      <div class="stat-value" id="statConns">0</div>
+      <div class="stat-sub"><span id="statConnsTotal">Total: 0</span></div>
+    </div>
+    <div class="card">
+      <div class="stat-label">Operations</div>
+      <div class="stat-value" id="statOps">0</div>
+      <div class="stat-sub"><span id="statOpsRate">0.0 ops/s</span></div>
+    </div>
+    <div class="card">
+      <div class="stat-label">Traffic (RX / TX)</div>
+      <div class="stat-value" style="font-size:17px" id="statTraffic">0 B / 0 B</div>
+      <div class="stat-sub"><span>WebSocket binary frames</span></div>
+    </div>
+    <div class="card">
+      <div class="stat-label">Rate-Limited Joins</div>
+      <div class="stat-value" id="statRateLimited">0</div>
+      <div class="stat-sub">
+        <span>Blocked attempts</span>
+        <button id="clearBansBtn" class="sm">Clear Bans</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="main-grid">
+    <div class="card">
+      <div class="panel-head">
+        <h2>Active Rooms &amp; Peers</h2>
+        <button id="pruneBtn" class="sm">Prune Idle Rooms</button>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>Code</th>
+            <th>Mode</th>
+            <th>Peers</th>
+            <th>Seq</th>
+            <th>Idle</th>
+            <th>Snap</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody id="roomsBody">
+          <tr><td colspan="7" class="empty">No active rooms</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <div class="panel-head">
+        <h2>Server Settings</h2>
+        <span id="settingsDirty" class="badge" style="display:none;color:var(--warn)">Unsaved</span>
+      </div>
+      <form id="settingsForm">
+        <div class="form-grid">
+          <label class="field">WS Bind Address (live rebind)
+            <input id="setWsBind" type="text" required />
+          </label>
+          <label class="field">Public / Server URL
+            <input id="setPublicUrl" type="text" placeholder="ws://127.0.0.1:8443" required />
+          </label>
+          <label class="field">Max Rooms
+            <input id="setMaxRooms" type="number" min="1" max="10000" required />
+          </label>
+          <label class="field">Max Peers / Room
+            <input id="setMaxPeers" type="number" min="2" max="64" required />
+          </label>
+          <label class="field">Idle Timeout (secs)
+            <input id="setIdleSecs" type="number" min="30" max="86400" required />
+          </label>
+          <label class="field">Snapshot Refresh (ops)
+            <input id="setSnapOps" type="number" min="1" max="10000" required />
+          </label>
+          <label class="field">Rate Limit Window (secs)
+            <input id="setRateWindow" type="number" min="5" max="3600" required />
+          </label>
+          <label class="field">Rate Limit Max Failures
+            <input id="setRateMax" type="number" min="1" max="1000" required />
+          </label>
+          <label class="field">LAN Beacon UDP Port
+            <input id="setLanPort" type="number" min="1024" max="65535" required />
+          </label>
+          <label class="field check">
+            <input id="setLanEnabled" type="checkbox" />
+            <span>Enable LAN Discovery Beacon</span>
+          </label>
+        </div>
+        <div class="form-actions">
+          <button type="submit" class="primary">Apply Settings</button>
+          <button type="button" id="resetSettingsBtn">Revert</button>
+          <span id="settingsMsg" class="status-msg"></span>
+        </div>
+      </form>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="panel-head">
+      <h2>Live Server Terminal</h2>
+      <div style="display:flex;align-items:center;gap:10px;font-size:12px;color:var(--muted)">
+        <label style="display:flex;align-items:center;gap:5px;cursor:pointer">
+          <input id="autoScroll" type="checkbox" checked /> Auto-scroll
+        </label>
+        <button id="clearLogsBtn" class="sm">Clear</button>
+      </div>
+    </div>
+    <div id="terminal" class="terminal"></div>
+    <form id="cmdForm" class="cmd-bar">
+      <span class="cmd-prefix">&gt;</span>
+      <input id="cmdInput" type="text" placeholder="Type command: help, stats, rooms, config, set max_rooms 64, lock <code>, kick <code> <peer_id>, prune, unban, clear, quit" autocomplete="off" />
+      <button type="submit" class="primary">Run</button>
+    </form>
+  </section>
+</div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  let lastLogSeq = 0;
+  let settingsDirty = false;
+  let lastServerSettings = null;
+  let cmdHistory = [];
+  let histIdx = -1;
+
+  const fmtBytes = (b) => {
+    if (b >= 1073741824) return (b / 1073741824).toFixed(2) + " GB";
+    if (b >= 1048576) return (b / 1048576).toFixed(2) + " MB";
+    if (b >= 1024) return (b / 1024).toFixed(1) + " KB";
+    return b + " B";
+  };
+
+  const fmtUptime = (sec) => {
+    const h = String(Math.floor(sec / 3600)).padStart(2, "0");
+    const m = String(Math.floor((sec % 3600) / 60)).padStart(2, "0");
+    const s = String(sec % 60).padStart(2, "0");
+    return `${h}:${m}:${s}`;
+  };
+
+  const setDirty = (dirty) => {
+    settingsDirty = dirty;
+    $("settingsDirty").style.display = dirty ? "inline-flex" : "none";
+  };
+
+  const populateSettings = (s) => {
+    $("setWsBind").value = s.ws_bind;
+    $("setPublicUrl").value = s.public_url;
+    $("setMaxRooms").value = s.max_rooms;
+    $("setMaxPeers").value = s.max_peers_per_room;
+    $("setIdleSecs").value = s.idle_secs;
+    $("setSnapOps").value = s.snapshot_refresh_ops;
+    $("setRateWindow").value = s.rate_limit_window_secs;
+    $("setRateMax").value = s.rate_limit_max_failures;
+    $("setLanPort").value = s.lan_beacon_port;
+    $("setLanEnabled").checked = !!s.lan_beacon_enabled;
+  };
+
+  const appendLog = (entry) => {
+    const term = $("terminal");
+    const div = document.createElement("div");
+    div.className = "log-line";
+    const ts = document.createElement("span");
+    ts.className = "log-ts";
+    ts.textContent = `[${String(entry.elapsed_secs).padStart(5, "0")}s] `;
+    const lvl = document.createElement("span");
+    lvl.className = `log-${entry.level}`;
+    lvl.textContent = `${entry.level.padEnd(5, " ")} `;
+    const msg = document.createElement("span");
+    msg.textContent = entry.message;
+    div.appendChild(ts);
+    div.appendChild(lvl);
+    div.appendChild(msg);
+    term.appendChild(div);
+    while (term.childElementCount > 600) term.removeChild(term.firstChild);
+    if ($("autoScroll").checked) term.scrollTop = term.scrollHeight;
+  };
+
+  const renderRooms = (rooms, maxPeers) => {
+    const tbody = $("roomsBody");
+    tbody.innerHTML = "";
+    if (!rooms.length) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 7;
+      td.className = "empty";
+      td.textContent = "No active rooms";
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+    for (const r of rooms) {
+      const tr = document.createElement("tr");
+
+      const tdCode = document.createElement("td");
+      tdCode.className = "mono";
+      tdCode.textContent = r.code + (r.locked ? " [L]" : "");
+      tr.appendChild(tdCode);
+
+      const tdMode = document.createElement("td");
+      tdMode.textContent = r.mode;
+      tr.appendChild(tdMode);
+
+      const tdPeers = document.createElement("td");
+      const count = document.createElement("div");
+      count.className = "mono";
+      count.textContent = `${r.peer_count}/${maxPeers}`;
+      tdPeers.appendChild(count);
+      const wrap = document.createElement("div");
+      wrap.className = "peers-wrap";
+      for (const p of r.peers) {
+        const chip = document.createElement("span");
+        chip.className = "peer-chip";
+        const d = document.createElement("span");
+        d.className = "dot";
+        d.style.color = `rgb(${p.color_rgb[0]},${p.color_rgb[1]},${p.color_rgb[2]})`;
+        chip.appendChild(d);
+        const label = document.createElement("span");
+        label.textContent = `#${p.id} ${p.name} (${p.role})`;
+        chip.appendChild(label);
+        if (p.role !== "HOST") {
+          const kb = document.createElement("button");
+          kb.textContent = "×";
+          kb.title = `Kick peer #${p.id}`;
+          kb.onclick = () => roomAction("kick", r.code, p.id);
+          chip.appendChild(kb);
+        }
+        wrap.appendChild(chip);
+      }
+      tdPeers.appendChild(wrap);
+      tr.appendChild(tdPeers);
+
+      const tdSeq = document.createElement("td");
+      tdSeq.className = "mono";
+      tdSeq.textContent = String(r.seq);
+      tr.appendChild(tdSeq);
+
+      const tdIdle = document.createElement("td");
+      tdIdle.className = "mono";
+      tdIdle.textContent = `${r.idle_secs}s`;
+      tr.appendChild(tdIdle);
+
+      const tdSnap = document.createElement("td");
+      tdSnap.className = "mono";
+      tdSnap.textContent = fmtBytes(r.snapshot_bytes);
+      tr.appendChild(tdSnap);
+
+      const tdAct = document.createElement("td");
+      tdAct.style.whiteSpace = "nowrap";
+      const lockBtn = document.createElement("button");
+      lockBtn.className = "sm";
+      lockBtn.textContent = r.locked ? "Unlock" : "Lock";
+      lockBtn.onclick = () => roomAction(r.locked ? "unlock" : "lock", r.code, null);
+      tdAct.appendChild(lockBtn);
+      const sp = document.createTextNode(" ");
+      tdAct.appendChild(sp);
+      const closeBtn = document.createElement("button");
+      closeBtn.className = "sm danger";
+      closeBtn.textContent = "Close";
+      closeBtn.onclick = () => {
+        if (confirm(`Close room ${r.code}?`)) roomAction("close", r.code, null);
+      };
+      tdAct.appendChild(closeBtn);
+      tr.appendChild(tdAct);
+
+      tbody.appendChild(tr);
+    }
+  };
+
+  async function postJson(url, body) {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || {}),
+    });
+    return await res.json();
+  }
+
+  async function roomAction(action, code, peerId) {
+    try {
+      await postJson("/api/rooms/action", { action, code, peer_id: peerId });
+      await poll();
+    } catch (e) {
+      appendLog({ elapsed_secs: 0, level: "ERROR", message: `Action failed: ${e}` });
+    }
+  }
+
+  async function poll() {
+    try {
+      const res = await fetch(`/api/state?since_log=${lastLogSeq}`, { cache: "no-store" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const d = await res.json();
+
+      $("statusBadge").className = "badge ok";
+      $("statusText").textContent = "ONLINE";
+      $("publicUrl").textContent = `URL: ${d.settings.public_url}`;
+      $("wsBind").textContent = `WS: ${d.settings.ws_bind}`;
+      $("uiBind").textContent = `UI: ${d.ui_bind}`;
+      $("uptime").textContent = `Uptime: ${fmtUptime(d.stats.uptime_secs)}`;
+      $("beaconBadge").textContent = d.settings.lan_beacon_enabled
+        ? `LAN Beacon: UDP:${d.settings.lan_beacon_port}`
+        : "LAN Beacon: off";
+
+      const totalPeers = d.rooms.reduce((acc, r) => acc + r.peer_count, 0);
+      $("statRooms").textContent = `${d.rooms.length} / ${d.settings.max_rooms}`;
+      $("statRoomsTotal").textContent = `Total created: ${d.stats.rooms_created}`;
+      $("statPeers").textContent = String(totalPeers);
+      $("statMaxPeers").textContent = `Max per room: ${d.settings.max_peers_per_room}`;
+      $("statConns").textContent = String(d.stats.active_connections);
+      $("statConnsTotal").textContent = `Total: ${d.stats.total_connections}`;
+      $("statOps").textContent = String(d.stats.total_ops);
+      $("statOpsRate").textContent = `${d.stats.ops_per_sec.toFixed(1)} ops/s`;
+      $("statTraffic").textContent = `${fmtBytes(d.stats.bytes_in)} / ${fmtBytes(d.stats.bytes_out)}`;
+      $("statRateLimited").textContent = String(d.stats.rate_limited_joins);
+
+      renderRooms(d.rooms, d.settings.max_peers_per_room);
+
+      lastServerSettings = d.settings;
+      if (!settingsDirty) populateSettings(d.settings);
+
+      for (const entry of d.logs) {
+        if (entry.seq > lastLogSeq) {
+          lastLogSeq = entry.seq;
+          appendLog(entry);
+        }
+      }
+    } catch {
+      $("statusBadge").className = "badge err";
+      $("statusText").textContent = "OFFLINE";
+    }
+  }
+
+  for (const id of [
+    "setWsBind", "setPublicUrl",
+    "setMaxRooms", "setMaxPeers", "setIdleSecs", "setSnapOps",
+    "setRateWindow", "setRateMax", "setLanPort", "setLanEnabled",
+  ]) {
+    $(id).addEventListener("input", () => setDirty(true));
+    $(id).addEventListener("change", () => setDirty(true));
+  }
+
+  $("copyUrlBtn").addEventListener("click", async () => {
+    const url = lastServerSettings ? lastServerSettings.public_url : "";
+    if (!url) return;
+    try {
+      await navigator.clipboard.writeText(url);
+      $("copyUrlBtn").textContent = "Copied!";
+      setTimeout(() => { $("copyUrlBtn").textContent = "Copy URL"; }, 1500);
+    } catch {}
+  });
+
+  $("resetSettingsBtn").addEventListener("click", () => {
+    if (lastServerSettings) populateSettings(lastServerSettings);
+    setDirty(false);
+    $("settingsMsg").textContent = "";
+  });
+
+  $("settingsForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const payload = {
+      ws_bind: $("setWsBind").value.trim(),
+      public_url: $("setPublicUrl").value.trim(),
+      max_rooms: Number($("setMaxRooms").value),
+      max_peers_per_room: Number($("setMaxPeers").value),
+      idle_secs: Number($("setIdleSecs").value),
+      snapshot_refresh_ops: Number($("setSnapOps").value),
+      rate_limit_window_secs: Number($("setRateWindow").value),
+      rate_limit_max_failures: Number($("setRateMax").value),
+      lan_beacon_enabled: $("setLanEnabled").checked,
+      lan_beacon_port: Number($("setLanPort").value),
+    };
+    try {
+      const r = await postJson("/api/settings", payload);
+      if (r.ok && r.settings) {
+        lastServerSettings = r.settings;
+        populateSettings(r.settings);
+        setDirty(false);
+        $("settingsMsg").className = "status-msg";
+        $("settingsMsg").textContent = "Settings applied live.";
+        setTimeout(() => { $("settingsMsg").textContent = ""; }, 3000);
+      } else {
+        $("settingsMsg").className = "status-msg err";
+        $("settingsMsg").textContent = r.error || "Failed to apply settings";
+      }
+      await poll();
+    } catch (err) {
+      $("settingsMsg").className = "status-msg err";
+      $("settingsMsg").textContent = String(err);
+    }
+  });
+
+  $("pruneBtn").addEventListener("click", async () => {
+    await postJson("/api/prune");
+    await poll();
+  });
+
+  $("clearBansBtn").addEventListener("click", async () => {
+    await postJson("/api/clear-rate-limits");
+    await poll();
+  });
+
+  $("clearLogsBtn").addEventListener("click", async () => {
+    await postJson("/api/clear-logs");
+    $("terminal").innerHTML = "";
+  });
+
+  $("shutdownBtn").addEventListener("click", async () => {
+    if (!confirm("Shut down the collab server now?")) return;
+    try { await postJson("/api/shutdown"); } catch {}
+  });
+
+  $("cmdForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const input = $("cmdInput");
+    const cmd = input.value.trim();
+    if (!cmd) return;
+    cmdHistory.push(cmd);
+    histIdx = cmdHistory.length;
+    input.value = "";
+    try {
+      const r = await postJson("/api/command", { command: cmd });
+      if (r.clear) {
+        $("terminal").innerHTML = "";
+      }
+      await poll();
+    } catch (err) {
+      appendLog({ elapsed_secs: 0, level: "ERROR", message: `Command failed: ${err}` });
+    }
+  });
+
+  $("cmdInput").addEventListener("keydown", (e) => {
+    if (e.key === "ArrowUp" && cmdHistory.length) {
+      e.preventDefault();
+      histIdx = Math.max(0, histIdx - 1);
+      e.target.value = cmdHistory[histIdx] || "";
+    } else if (e.key === "ArrowDown" && cmdHistory.length) {
+      e.preventDefault();
+      histIdx = Math.min(cmdHistory.length, histIdx + 1);
+      e.target.value = cmdHistory[histIdx] || "";
+    }
+  });
+
+  poll();
+  setInterval(poll, 1000);
+})();
+</script>
+</body>
+</html>

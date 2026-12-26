@@ -567,7 +567,32 @@ impl Renderer {
         self.editor
             .sync_viewport_size([self.gpu.width, self.gpu.height]);
         let overlay = self.editor.build_overlay();
-        let raw_input = egui_state.take_egui_input(window);
+        #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
+        let mut raw_input = egui_state.take_egui_input(window);
+        #[cfg(target_os = "android")]
+        {
+            let has_paste = raw_input
+                .events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Paste(_)));
+            let wants_paste = raw_input.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key {
+                        key: egui::Key::V,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if modifiers.command
+                )
+            });
+            if wants_paste
+                && !has_paste
+                && let Some(text) = crate::mobile_stubs::get_system_clipboard_text()
+            {
+                raw_input.events.push(egui::Event::Paste(text));
+            }
+        }
         let mut ui_actions = UiActions::default();
         let ui_t0 = Instant::now();
         let mut full_output = egui_state.egui_ctx().run_ui(raw_input, |ctx| {
@@ -582,6 +607,12 @@ impl Renderer {
             );
         });
         let ui_ms = ui_t0.elapsed().as_secs_f32() * 1000.0;
+        #[cfg(target_os = "android")]
+        for cmd in &full_output.platform_output.commands {
+            if let egui::OutputCommand::CopyText(text) = cmd {
+                crate::mobile_stubs::set_system_clipboard_text(text);
+            }
+        }
         egui_state.handle_platform_output(window, full_output.platform_output);
         {
             let mut ctx = edit_ctx!(self);

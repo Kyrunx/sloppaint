@@ -8,11 +8,13 @@ members = [
     "crates/layer_psd",
     "crates/anim_timeline",
     "crates/rulers_3d",
+    "crates/collab_proto",
+    "crates/collab_server",
     "crates/app_shell",
 ]
 
 [workspace.package]
-version = "1.1.1"
+version = "1.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Kyrunx/sloppaint"

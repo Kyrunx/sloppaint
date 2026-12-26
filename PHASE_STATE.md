@@ -1,8 +1,8 @@
 # PHASE_STATE.md
 
-- **Current Phase:** v1.1.1 Audit Bugfix Pass & Reference Board — COMPLETE
-- **Current Batch:** v1.1.1 Release
-- **Last Clean Commit:** `e646633` + v1.1.1 audit bugfixes & Reference Board (`validate_shaders.sh`, `cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace`: 313 passed / 0 failed / 1 ignored)
+- **Current Phase:** Release `v1.2.0` — Multiplayer/Collab Mode, Embedded HTML WebUI Server, `.3dslop` v3 Compression & Android Clipboard
+- **Current Batch:** `v1.2.0` (6-hex room codes, sandboxed `collab_server` + WebUI with live WS bind/URL rebind, `collab_proto`, `.3dslop` v3, top-bar cleanup, Android clipboard bridge)
+- **Last Clean Commit:** `475a6a9` → releasing `v1.2.0`
 
 ## Completed Foundation (Phases 0–7)
 - [x] **Phases 0–7:** Workspace crates (`paint_core`, `paint_pigment`, `brush_io`, `tools_engine`, `layer_psd`, `anim_timeline`, `rulers_3d`, `app_shell`), Kubelka-Munk 8-band mixer, core tools + undo, `.abr`/`.sut`/`.psd`, timeline, perspective rulers + `.obj`/`.fbx` bone posing, and 5-platform shell.
