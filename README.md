@@ -61,7 +61,7 @@
 - **Built-in artist mannequin** (`rulers_3d`): FK/IK bone posing, rotation orders + pre/post rotations, blendshapes, mesh part visibility, and auto-computed ambient occlusion (AO).
 - **3D Exports**: shaded PNG renders, UV texture maps, PNG sequences, and looping turntable GIFs.
 
-### 6. Project Launcher & PureRef-Style Reference Board
+### 6. Project Launcher & Reference Board
 - **Async launcher previews**: `.slop` (2D flattened over background/checkerboard) and `.3dslop` (3D shaded mesh render) thumbnails decode on a background thread with `mtime`-keyed caching and larger hover previews.
 - **Reference Board (`.sloppanel`)**: infinite pan/zoom pinboard with multi-image arranging, text notes, eyedropper sampling from references, and save/load support.
 - **Compact project format**: `.slop` v2 uses adaptive dry-RGBA8/wet-RGBA16F packing, empty-tile elision, deflate compression, and content-addressed asset/font deduplication.
