@@ -326,6 +326,9 @@ pub fn draw_studio_ui(
     if state.view.show_collab_window {
         draw_collab_window(&ctx, state, doc, &mut actions);
     }
+    if state.view.show_timelapse_window {
+        draw_timelapse_window(&ctx, state, &mut actions);
+    }
     if state.view.show_profiler_hud {
         draw_profiler_hud(&ctx, state, &overlay.profiler);
     }
@@ -1033,6 +1036,7 @@ fn draw_view_menu_contents(
         "Show Canvas Background",
     );
     ui.checkbox(&mut state.view.show_collab_window, "Show Collab Panel");
+    ui.checkbox(&mut state.view.show_timelapse_window, "Show Timelapse");
     ui.separator();
     let mut m_flag = compact_ui;
     if ui.checkbox(&mut m_flag, "Mobile Compact UI").changed() {
@@ -1539,6 +1543,25 @@ fn draw_top_bar(
                             .on_hover_text("Multiplayer / Collab room (6-hex code)");
                         if collab_btn.clicked() {
                             state.view.show_collab_window = !state.view.show_collab_window;
+                        }
+                        if state.timelapse.recording {
+                            let rec_btn = ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("● REC")
+                                            .small()
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(255, 92, 92)),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text(format!(
+                                    "Timelapse recording ({} frames) — click to open",
+                                    state.timelapse.frame_count
+                                ));
+                            if rec_btn.clicked() {
+                                state.view.show_timelapse_window = true;
+                            }
                         }
                         let [dw, dh] = state.readback().document_size();
                         ui.label(
@@ -3082,17 +3105,29 @@ fn draw_layers_card_contents(
         });
     });
 
-    // Active Blend Mode + Opacity row matching mockup header above layer rows.
+    // Active Blend Mode + Clip toggle + Opacity row matching mockup header above layer rows.
     if let Some(layer) = doc.find_layer(doc.active_layer) {
         let mut selected_blend = layer.blend_mode;
-        egui::ComboBox::from_id_salt("sloppaint_layer_blend")
-            .width(ui.available_width())
-            .selected_text(format!("{:?}", selected_blend))
-            .show_ui(ui, |ui| {
-                for mode in all_blend_modes() {
-                    ui.selectable_value(&mut selected_blend, mode, format!("{mode:?}"));
-                }
-            });
+        ui.horizontal(|ui| {
+            let combo_w = (ui.available_width() - 44.0).max(110.0);
+            egui::ComboBox::from_id_salt("sloppaint_layer_blend")
+                .width(combo_w)
+                .selected_text(format!("{:?}", selected_blend))
+                .show_ui(ui, |ui| {
+                    for mode in all_blend_modes() {
+                        ui.selectable_value(&mut selected_blend, mode, format!("{mode:?}"));
+                    }
+                });
+            if ui
+                .selectable_label(layer.clipping_mask, "Clip")
+                .on_hover_text("Toggle clipping mask onto the layer or group below")
+                .clicked()
+            {
+                actions
+                    .layer_commands
+                    .push(LayerCommand::ToggleClipping { id: layer.id });
+            }
+        });
         if selected_blend != layer.blend_mode {
             actions.layer_commands.push(LayerCommand::SetBlendMode {
                 id: layer.id,
@@ -3484,20 +3519,28 @@ fn draw_layer_rows(
                         drag_ui.drag_source = Some(layer.id);
                     }
 
-                    let prefix = match &layer.kind {
-                        LayerKind::Raster(_) if layer.clipping_mask => "↳ ",
+                    let clip_prefix = if layer.clipping_mask { "↳ " } else { "" };
+                    let kind_prefix = match &layer.kind {
                         LayerKind::Raster(_) => "",
                         LayerKind::Group { .. } => "[G] ",
                         LayerKind::Adjustment(_) => "[Adj] ",
                     };
                     let lock_tag = if layer.alpha_lock { " [L]" } else { "" };
+                    let blend_tag = if layer.blend_mode != BlendMode::Normal {
+                        format!(" [{}]", short_blend_tag(layer.blend_mode))
+                    } else {
+                        String::new()
+                    };
                     let count_tag = match &layer.kind {
                         LayerKind::Group { children } if is_collapsed => {
                             format!(" ({})", children.len())
                         }
                         _ => String::new(),
                     };
-                    let label = format!("{prefix}{}{count_tag}{lock_tag}", layer.name);
+                    let label = format!(
+                        "{clip_prefix}{kind_prefix}{}{count_tag}{blend_tag}{lock_tag}",
+                        layer.name
+                    );
                     if state_collab_connected(drag_ui)
                         && let Some(owner_pid) = drag_ui.collab_ownership.owner_of(layer.id.0)
                     {
@@ -4502,6 +4545,45 @@ fn draw_export_menu_popup(ctx: &egui::Context, state: &mut StudioState, actions:
                     }
                 });
             }
+            ui.separator();
+            ui.label(egui::RichText::new("Timelapse").small().color(TEXT_MUTED));
+            if ui
+                .add_sized(
+                    [ui.available_width(), 24.0],
+                    egui::Button::new("Timelapse Recorder..."),
+                )
+                .on_hover_text("Open timelapse recorder controls")
+                .clicked()
+            {
+                state.view.show_timelapse_window = true;
+                close_menu = true;
+            }
+            let has_tl_frames = state.timelapse.frame_count > 0;
+            ui.horizontal(|ui| {
+                let half_w = ((ui.available_width() - 6.0) * 0.5).max(88.0);
+                if ui
+                    .add_enabled(
+                        has_tl_frames,
+                        egui::Button::new("Timelapse MP4...").min_size(egui::vec2(half_w, 24.0)),
+                    )
+                    .on_hover_text("Export recorded timelapse as pure-Rust H.264 .mp4")
+                    .clicked()
+                {
+                    actions.save_timelapse_mp4_dialog = true;
+                    close_menu = true;
+                }
+                if ui
+                    .add_enabled(
+                        has_tl_frames,
+                        egui::Button::new("Timelapse GIF...").min_size(egui::vec2(half_w, 24.0)),
+                    )
+                    .on_hover_text("Export recorded timelapse as animated .gif")
+                    .clicked()
+                {
+                    actions.save_timelapse_gif_dialog = true;
+                    close_menu = true;
+                }
+            });
         },
     );
 
@@ -5594,6 +5676,11 @@ fn draw_brush_editor_contents(
                     .text("Deplete"),
             );
             ui.add(egui::Slider::new(&mut state.impasto_strength, 0.0..=2.0).text("Impasto"));
+            draw_impasto_lighting_controls(
+                ui,
+                &mut state.impasto_light_angle_deg,
+                &mut state.impasto_light_elevation_deg,
+            );
             ui.add(
                 egui::Slider::new(&mut state.brush_dynamics.wet_edges, 0.0..=1.0).text("Wet Edges"),
             );
@@ -5868,6 +5955,50 @@ fn draw_brush_editor_contents(
             });
         }
     }
+}
+
+fn draw_impasto_lighting_controls(ui: &mut egui::Ui, angle_deg: &mut f32, elevation_deg: &mut f32) {
+    ui.horizontal(|ui| {
+        let dial_size = 44.0;
+        let (rect, resp) = ui.allocate_exact_size(
+            egui::vec2(dial_size, dial_size),
+            egui::Sense::click_and_drag(),
+        );
+        let center = rect.center();
+        let radius = dial_size * 0.44;
+        if (resp.dragged() || resp.clicked())
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            let dx = pos.x - center.x;
+            let dy = pos.y - center.y;
+            if dx * dx + dy * dy > 4.0 {
+                *angle_deg = dy.atan2(dx).to_degrees().rem_euclid(360.0);
+            }
+        }
+        let rad = angle_deg.to_radians();
+        let tip = center + egui::vec2(rad.cos(), rad.sin()) * (radius * 0.85);
+        let p = ui.painter();
+        p.circle_filled(center, radius, BG_WELL);
+        p.circle_stroke(center, radius, egui::Stroke::new(1.0, BORDER_CARD));
+        p.line_segment([center, tip], egui::Stroke::new(1.8, ACCENT_VIOLET));
+        p.circle_filled(tip, 3.6, egui::Color32::WHITE);
+        resp.on_hover_text("Drag to adjust impasto light direction");
+
+        ui.vertical(|ui| {
+            ui.add(
+                egui::Slider::new(angle_deg, 0.0..=360.0)
+                    .fixed_decimals(0)
+                    .suffix("°")
+                    .text("Light Angle"),
+            );
+            ui.add(
+                egui::Slider::new(elevation_deg, 10.0..=85.0)
+                    .fixed_decimals(0)
+                    .suffix("°")
+                    .text("Light Pitch"),
+            );
+        });
+    });
 }
 
 fn draw_pressure_curve_editor(ui: &mut egui::Ui, curve: &mut paint_core::PressureCurve, w: f32) {
@@ -6526,6 +6657,245 @@ fn draw_brush_stroke_preview(
 
 // ── Toggleable Adjustments & Shortcuts Windows ───────────────────────────────────────────────────
 
+#[derive(Default)]
+struct CurveEditResponse {
+    started: bool,
+    changed: bool,
+    dragged: bool,
+    stopped: bool,
+}
+
+fn eval_curve_4_smooth(points: &[[f32; 2]; 4], x: f32) -> f32 {
+    let xc = x.clamp(0.0, 1.0);
+    if xc <= points[0][0] {
+        return points[0][1];
+    }
+    for win in points.windows(2) {
+        let (p0, p1) = (win[0], win[1]);
+        if xc <= p1[0] {
+            let t = ((xc - p0[0]) / (p1[0] - p0[0]).max(1e-6)).clamp(0.0, 1.0);
+            let smooth = t * t * (3.0 - 2.0 * t);
+            return p0[1] + (p1[1] - p0[1]) * smooth;
+        }
+    }
+    points[3][1]
+}
+
+fn normalize_curve_4(points: &[[f32; 2]]) -> [[f32; 2]; 4] {
+    if points.len() == 4 {
+        [points[0], points[1], points[2], points[3]]
+    } else if points.is_empty() {
+        [[0.0, 0.0], [0.33, 0.33], [0.67, 0.67], [1.0, 1.0]]
+    } else {
+        let last = points[points.len() - 1];
+        [
+            points[0],
+            points.get(1).copied().unwrap_or(last),
+            points.get(2).copied().unwrap_or(last),
+            last,
+        ]
+    }
+}
+
+fn draw_gradient_curve_editor(
+    ui: &mut egui::Ui,
+    points: &mut [[f32; 2]; 4],
+    w: f32,
+    id_salt: &str,
+) -> CurveEditResponse {
+    let mut out = CurveEditResponse::default();
+    let h = 136.0;
+    let bar_w = 10.0;
+    let pad = 8.0;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click_and_drag());
+    let plot = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + bar_w + pad, rect.top() + pad),
+        egui::pos2(rect.right() - pad, rect.bottom() - bar_w - pad),
+    );
+    let p = ui.painter();
+
+    p.rect_filled(rect, egui::CornerRadius::same(RADIUS_INNER), BG_WELL);
+    p.rect_stroke(
+        rect,
+        egui::CornerRadius::same(RADIUS_INNER),
+        egui::Stroke::new(1.0, BORDER_CARD),
+        egui::StrokeKind::Inside,
+    );
+
+    // Horizontal (input) and vertical (output) luminance gradient bars.
+    let grad_steps = 16usize;
+    let bottom_y0 = plot.bottom() + 2.0;
+    let bottom_y1 = rect.bottom() - 3.0;
+    let left_x0 = rect.left() + 3.0;
+    let left_x1 = plot.left() - 2.0;
+    for i in 0..grad_steps {
+        let f0 = i as f32 / grad_steps as f32;
+        let f1 = (i + 1) as f32 / grad_steps as f32;
+        let g = (f0 * 255.0).round() as u8;
+        let col = egui::Color32::from_gray(g);
+        let hx0 = egui::lerp(plot.left()..=plot.right(), f0);
+        let hx1 = egui::lerp(plot.left()..=plot.right(), f1);
+        p.rect_filled(
+            egui::Rect::from_min_max(egui::pos2(hx0, bottom_y0), egui::pos2(hx1, bottom_y1)),
+            0.0,
+            col,
+        );
+        let vy0 = egui::lerp(plot.bottom()..=plot.top(), f1);
+        let vy1 = egui::lerp(plot.bottom()..=plot.top(), f0);
+        p.rect_filled(
+            egui::Rect::from_min_max(egui::pos2(left_x0, vy0), egui::pos2(left_x1, vy1)),
+            0.0,
+            col,
+        );
+    }
+
+    // Subtle 4x4 grid + linear reference diagonal.
+    let grid_stroke = egui::Stroke::new(0.6, egui::Color32::from_white_alpha(22));
+    for i in 1..4 {
+        let f = i as f32 / 4.0;
+        let gx = egui::lerp(plot.left()..=plot.right(), f);
+        let gy = egui::lerp(plot.bottom()..=plot.top(), f);
+        p.line_segment(
+            [egui::pos2(gx, plot.top()), egui::pos2(gx, plot.bottom())],
+            grid_stroke,
+        );
+        p.line_segment(
+            [egui::pos2(plot.left(), gy), egui::pos2(plot.right(), gy)],
+            grid_stroke,
+        );
+    }
+    p.line_segment(
+        [plot.left_bottom(), plot.right_top()],
+        egui::Stroke::new(0.9, egui::Color32::from_white_alpha(45)),
+    );
+
+    let to_screen = |pt: [f32; 2]| {
+        egui::pos2(
+            egui::lerp(plot.left()..=plot.right(), pt[0].clamp(0.0, 1.0)),
+            egui::lerp(plot.bottom()..=plot.top(), pt[1].clamp(0.0, 1.0)),
+        )
+    };
+    let to_norm = |pos: egui::Pos2| {
+        [
+            ((pos.x - plot.left()) / plot.width().max(1.0)).clamp(0.0, 1.0),
+            ((plot.bottom() - pos.y) / plot.height().max(1.0)).clamp(0.0, 1.0),
+        ]
+    };
+
+    let drag_id = ui.scope_id().with(id_salt);
+    if resp.drag_started()
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let mut best = 0usize;
+        let mut best_d = f32::MAX;
+        for (i, &pt) in points.iter().enumerate() {
+            let d = to_screen(pt).distance(pos);
+            if d < best_d {
+                best_d = d;
+                best = i;
+            }
+        }
+        if best_d <= 28.0 {
+            ui.ctx().data_mut(|d| d.insert_temp(drag_id, best));
+            out.started = true;
+        } else {
+            ui.ctx().data_mut(|d| d.remove_temp::<usize>(drag_id));
+        }
+    }
+    if resp.dragged()
+        && let Some(pos) = resp.interact_pointer_pos()
+        && let Some(idx) = ui.ctx().data(|d| d.get_temp::<usize>(drag_id))
+    {
+        let mut np = to_norm(pos);
+        let min_gap = 0.02;
+        if idx == 0 {
+            np[0] = 0.0;
+        } else if idx == 3 {
+            np[0] = 1.0;
+        } else {
+            let lo = points[idx - 1][0] + min_gap;
+            let hi = points[idx + 1][0] - min_gap;
+            np[0] = np[0].clamp(lo, hi);
+        }
+        if (points[idx][0] - np[0]).abs() > 1e-4 || (points[idx][1] - np[1]).abs() > 1e-4 {
+            points[idx] = np;
+            out.changed = true;
+        }
+        out.dragged = true;
+    }
+    if resp.drag_stopped() {
+        let had_drag = ui.ctx().data(|d| d.get_temp::<usize>(drag_id)).is_some();
+        ui.ctx().data_mut(|d| d.remove_temp::<usize>(drag_id));
+        if had_drag {
+            out.stopped = true;
+        }
+    }
+
+    // Draw smooth evaluated curve polyline.
+    let samples: Vec<egui::Pos2> = (0..=32)
+        .map(|i| {
+            let x = i as f32 / 32.0;
+            to_screen([x, eval_curve_4_smooth(points, x)])
+        })
+        .collect();
+    p.add(egui::Shape::line(
+        samples,
+        egui::Stroke::new(2.0, ACCENT_VIOLET),
+    ));
+
+    // Draw draggable handles.
+    for (i, &pt) in points.iter().enumerate() {
+        let sp = to_screen(pt);
+        let active = ui.ctx().data(|d| d.get_temp::<usize>(drag_id)) == Some(i);
+        p.circle_filled(
+            sp,
+            if active { 6.0 } else { 4.8 },
+            if active {
+                egui::Color32::WHITE
+            } else {
+                ACCENT_VIOLET
+            },
+        );
+        p.circle_stroke(
+            sp,
+            if active { 6.0 } else { 4.8 },
+            egui::Stroke::new(1.2, egui::Color32::WHITE),
+        );
+    }
+
+    // Preset row.
+    ui.horizontal_wrapped(|ui| {
+        for (lbl, preset) in [
+            (
+                "Linear",
+                [[0.0, 0.0], [0.33, 0.33], [0.67, 0.67], [1.0, 1.0]],
+            ),
+            (
+                "S-Curve",
+                [[0.0, 0.0], [0.25, 0.14], [0.75, 0.86], [1.0, 1.0]],
+            ),
+            (
+                "Lift",
+                [[0.0, 0.12], [0.33, 0.48], [0.67, 0.80], [1.0, 1.0]],
+            ),
+            (
+                "Deepen",
+                [[0.0, 0.0], [0.33, 0.18], [0.67, 0.52], [1.0, 0.94]],
+            ),
+            (
+                "Invert",
+                [[0.0, 1.0], [0.33, 0.67], [0.67, 0.33], [1.0, 0.0]],
+            ),
+        ] {
+            if ui.small_button(lbl).clicked() {
+                *points = preset;
+                out.changed = true;
+            }
+        }
+    });
+    out
+}
+
 fn draw_adjustments_window(
     ctx: &egui::Context,
     state: &mut StudioState,
@@ -6590,6 +6960,22 @@ fn draw_adjustments_window(
                         changed = r1.changed() || r2.changed() || r3.changed();
                         dragged = r1.dragged() || r2.dragged() || r3.dragged();
                         stopped = r1.drag_stopped() || r2.drag_stopped() || r3.drag_stopped();
+                    }
+                    ValueCorrection::ToneCurve { points } => {
+                        let mut pts = normalize_curve_4(points);
+                        let resp = draw_gradient_curve_editor(
+                            ui,
+                            &mut pts,
+                            (ui.available_width() - 4.0).clamp(160.0, 248.0),
+                            "live_tone_curve_drag",
+                        );
+                        if resp.changed {
+                            *points = pts.to_vec();
+                        }
+                        started = resp.started;
+                        changed = resp.changed;
+                        dragged = resp.dragged;
+                        stopped = resp.stopped;
                     }
                     _ => {}
                 }
@@ -6672,6 +7058,32 @@ fn draw_adjustments_window(
                 }
                 if ui.button("Desaturate").clicked() {
                     actions.apply_correction = Some(ValueCorrection::GrayscaleValueMap);
+                }
+            });
+
+            ui.separator();
+            ui.label(egui::RichText::new("Gradient Curves").strong());
+            draw_gradient_curve_editor(
+                ui,
+                &mut state.adj_draft.curve_points,
+                (ui.available_width() - 4.0).clamp(160.0, 248.0),
+                "draft_tone_curve_drag",
+            );
+            ui.horizontal(|ui| {
+                if ui.button("Apply Curve").clicked() {
+                    actions.apply_correction = Some(ValueCorrection::ToneCurve {
+                        points: state.adj_draft.curve_points.to_vec(),
+                    });
+                }
+                if ui.button("+ Curve Adj").clicked() {
+                    actions
+                        .layer_commands
+                        .push(LayerCommand::AddAdjustmentLayer {
+                            name: "Curves".to_string(),
+                            correction: ValueCorrection::ToneCurve {
+                                points: state.adj_draft.curve_points.to_vec(),
+                            },
+                        });
                 }
             });
 
@@ -7124,6 +7536,11 @@ fn draw_preferences_window(
                     ui.add(
                         egui::Slider::new(&mut state.impasto_strength, 0.0..=2.0)
                             .text("Impasto Lighting"),
+                    );
+                    draw_impasto_lighting_controls(
+                        ui,
+                        &mut state.impasto_light_angle_deg,
+                        &mut state.impasto_light_elevation_deg,
                     );
                     if ui
                         .small_button("Open Canvas Background & Texture Impasto...")
@@ -7984,6 +8401,120 @@ fn draw_collab_window(
     );
 
     state.view.show_collab_window = open;
+}
+
+fn draw_timelapse_window(ctx: &egui::Context, state: &mut StudioState, actions: &mut UiActions) {
+    let mut open = state.view.show_timelapse_window;
+    let tl = &state.timelapse;
+    let recording = tl.recording;
+    let frames = tl.frame_count;
+    let (w, h) = (tl.width, tl.height);
+    let ram_mb = tl.memory_bytes as f32 / (1024.0 * 1024.0);
+    let est_secs = if state.timelapse_fps > 0 {
+        frames as f32 / state.timelapse_fps as f32
+    } else {
+        0.0
+    };
+
+    studio_window(
+        ctx,
+        StudioWindowSpec {
+            title: "Timelapse Recorder",
+            width: 280.0,
+            max_width: 340.0,
+            default_pos: Some([84.0, 96.0]),
+            resizable: false,
+            scroll_salt_and_height: None,
+        },
+        Some(&mut open),
+        |ui| {
+            ui.horizontal(|ui| {
+                let rec_label = if recording {
+                    "⏸ Pause Recording"
+                } else {
+                    "● Start Recording"
+                };
+                if draw_gradient_button(ui, rec_label, egui::vec2(142.0, 28.0), 6).clicked() {
+                    actions.timelapse_toggle_record = true;
+                }
+                if ui
+                    .button("Capture")
+                    .on_hover_text("Manually capture the current canvas frame")
+                    .clicked()
+                {
+                    actions.timelapse_capture_now = true;
+                }
+                if ui
+                    .add_enabled(frames > 0, egui::Button::new("Clear"))
+                    .on_hover_text("Discard all recorded timelapse frames")
+                    .clicked()
+                {
+                    actions.timelapse_clear = true;
+                }
+            });
+
+            ui.add_space(6.0);
+            inset_well_frame().show(ui, |ui| {
+                let dims = if w > 0 && h > 0 {
+                    format!("{w}×{h}")
+                } else {
+                    "—".to_string()
+                };
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Frames: {frames}  •  {dims}\nDuration: {est_secs:.1}s  •  RAM: {ram_mb:.2} MiB"
+                    ))
+                    .small()
+                    .color(TEXT_MUTED),
+                );
+            });
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.small("Max Res:");
+                for (sz, lbl) in [(480u32, "480p"), (720, "720p"), (1080, "1080p")] {
+                    if ui
+                        .selectable_label(state.timelapse_max_dim == sz, lbl)
+                        .clicked()
+                    {
+                        state.timelapse_max_dim = sz;
+                    }
+                }
+            });
+            ui.add(
+                egui::Slider::new(&mut state.timelapse_fps, 1..=60)
+                    .suffix(" fps")
+                    .text("Playback FPS"),
+            );
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                let half_w = ((ui.available_width() - 6.0) * 0.5).max(100.0);
+                if ui
+                    .add_enabled(
+                        frames > 0,
+                        egui::Button::new("Export MP4...").min_size(egui::vec2(half_w, 28.0)),
+                    )
+                    .on_hover_text("Export pure-Rust H.264 Baseline .mp4 (faststart)")
+                    .clicked()
+                {
+                    actions.save_timelapse_mp4_dialog = true;
+                }
+                if ui
+                    .add_enabled(
+                        frames > 0,
+                        egui::Button::new("Export GIF...").min_size(egui::vec2(half_w, 28.0)),
+                    )
+                    .on_hover_text("Export looping animated GIF89a")
+                    .clicked()
+                {
+                    actions.save_timelapse_gif_dialog = true;
+                }
+            });
+        },
+    );
+
+    state.view.show_timelapse_window = open;
 }
 
 fn draw_rulers_3d_window(
@@ -9657,6 +10188,8 @@ fn draw_file_browser_modal(ctx: &egui::Context, state: &mut StudioState, actions
             DialogKind::SaveRefPanel => actions.save_ref_panel = Some(p_str),
             DialogKind::OpenCanvasBgTexture => actions.load_canvas_bg_texture = Some(p_str),
             DialogKind::OpenFontFile => actions.load_font_file = Some(p_str),
+            DialogKind::SaveTimelapseMp4 => actions.save_timelapse_mp4 = Some(p_str),
+            DialogKind::SaveTimelapseGif => actions.save_timelapse_gif = Some(p_str),
         }
         return;
     }
@@ -9753,10 +10286,19 @@ fn draw_profiler_hud(ctx: &egui::Context, state: &mut StudioState, prof: &Profil
 /// Recent-project row: filename over a truncated path with a remove button.
 /// The full path stays reachable via the hover tooltip on the path line.
 /// Returns `(open_clicked, remove_clicked)`.
-fn draw_recent_project_row(ui: &mut egui::Ui, row_w: f32, fname: &str, path: &str) -> (bool, bool) {
+fn draw_recent_project_row(
+    ui: &mut egui::Ui,
+    row_w: f32,
+    fname: &str,
+    path: &str,
+    badge: &str,
+    preview: Option<(egui::TextureId, egui::Vec2)>,
+) -> (bool, bool) {
     let remove_w = 26.0;
+    let thumb_w = 64.0;
+    let thumb_h = 48.0;
     let (row_rect, row_resp) =
-        ui.allocate_exact_size(egui::vec2(row_w, 44.0), egui::Sense::hover());
+        ui.allocate_exact_size(egui::vec2(row_w, 60.0), egui::Sense::hover());
     if !ui.is_rect_visible(row_rect) {
         return (false, false);
     }
@@ -9780,9 +10322,61 @@ fn draw_recent_project_row(ui: &mut egui::Ui, row_w: f32, fname: &str, path: &st
         );
     }
 
+    let thumb_rect = egui::Rect::from_min_size(
+        egui::pos2(row_rect.left() + 6.0, row_rect.center().y - thumb_h * 0.5),
+        egui::vec2(thumb_w, thumb_h),
+    );
+    {
+        let p = ui.painter();
+        p.rect_filled(thumb_rect, 6.0, BG_WELL);
+        if let Some((tex_id, tex_size)) = preview {
+            let tw = tex_size.x.max(1.0);
+            let th = tex_size.y.max(1.0);
+            let scale = (thumb_w / tw).min(thumb_h / th);
+            let draw_sz = egui::vec2(tw * scale, th * scale);
+            let fit_rect = egui::Rect::from_center_size(thumb_rect.center(), draw_sz);
+            p.image(
+                tex_id,
+                fit_rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+        } else {
+            p.text(
+                thumb_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                badge,
+                egui::FontId::proportional(11.5),
+                TEXT_MUTED,
+            );
+        }
+        p.rect_stroke(
+            thumb_rect,
+            6.0,
+            egui::Stroke::new(1.0, t.border_card),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if let Some((tex_id, tex_size)) = preview {
+        let thumb_resp = ui.interact(
+            thumb_rect,
+            ui.make_persistent_id(("sloppaint_recent_thumb", path)),
+            egui::Sense::hover(),
+        );
+        thumb_resp.on_hover_ui(|ui| {
+            let tw = tex_size.x.max(1.0);
+            let th = tex_size.y.max(1.0);
+            let scale = (160.0 / tw).min(120.0 / th).min(1.0);
+            ui.image(egui::load::SizedTexture::new(
+                tex_id,
+                egui::vec2(tw * scale, th * scale),
+            ));
+        });
+    }
+
     let text_rect = egui::Rect::from_min_max(
-        row_rect.left_top() + egui::vec2(10.0, 5.0),
-        row_rect.right_bottom() - egui::vec2(remove_w + 6.0, 5.0),
+        egui::pos2(thumb_rect.right() + 10.0, row_rect.top() + 8.0),
+        row_rect.right_bottom() - egui::vec2(remove_w + 6.0, 8.0),
     );
     ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect), |ui| {
         ui.vertical(|ui| {
@@ -9801,8 +10395,12 @@ fn draw_recent_project_row(ui: &mut egui::Ui, row_w: f32, fname: &str, path: &st
             .on_hover_text(path);
         });
     });
+    let click_rect = egui::Rect::from_min_max(
+        row_rect.left_top() + egui::vec2(4.0, 4.0),
+        row_rect.right_bottom() - egui::vec2(remove_w + 6.0, 4.0),
+    );
     let open_resp = ui.interact(
-        text_rect,
+        click_rect,
         ui.make_persistent_id(("sloppaint_recent_row", path)),
         egui::Sense::click(),
     );
@@ -9859,6 +10457,9 @@ fn resolve_launcher_screen_size(ctx: &egui::Context, state: &StudioState) -> [u3
 }
 
 fn draw_home_launcher(ctx: &egui::Context, state: &mut StudioState, actions: &mut UiActions) {
+    if state.launcher_previews.poll_ready(ctx) {
+        ctx.request_repaint();
+    }
     let t = active_theme();
     let screen = ctx.content_rect();
     let [live_screen_w, live_screen_h] = resolve_launcher_screen_size(ctx, state);
@@ -10001,16 +10602,24 @@ fn draw_home_launcher(ctx: &egui::Context, state: &mut StudioState, actions: &mu
                                     .color(TEXT_MUTED),
                                 );
                             } else {
-                                for (i, path_str) in state.readback().recent_3dslop_files().iter().enumerate() {
+                                let recent_3d: Vec<String> =
+                                    state.readback().recent_3dslop_files().to_vec();
+                                for (i, path_str) in recent_3d.iter().enumerate() {
                                     let fname = std::path::Path::new(path_str)
                                         .file_name()
                                         .and_then(|s| s.to_str())
                                         .unwrap_or(path_str);
+                                    let preview = state.launcher_previews.request_or_get(
+                                        path_str,
+                                        crate::launcher_previews::PreviewKind::Slop3D,
+                                    );
                                     let (opened, removed) = draw_recent_project_row(
                                         ui,
                                         (col_w - 34.0).max(140.0),
                                         fname,
                                         path_str,
+                                        "3D",
+                                        preview,
                                     );
                                     if opened {
                                         open_3d_recent = Some(path_str.clone());
@@ -10161,16 +10770,24 @@ fn draw_home_launcher(ctx: &egui::Context, state: &mut StudioState, actions: &mu
                                 .color(TEXT_MUTED),
                             );
                         } else {
-                            for (i, path_str) in state.readback().recent_slop_files().iter().enumerate() {
+                            let recent_2d: Vec<String> =
+                                state.readback().recent_slop_files().to_vec();
+                            for (i, path_str) in recent_2d.iter().enumerate() {
                                 let fname = std::path::Path::new(path_str)
                                     .file_name()
                                     .and_then(|s| s.to_str())
                                     .unwrap_or(path_str);
+                                let preview = state.launcher_previews.request_or_get(
+                                    path_str,
+                                    crate::launcher_previews::PreviewKind::Slop2D,
+                                );
                                 let (opened, removed) = draw_recent_project_row(
                                     ui,
                                     (col_w - 34.0).max(140.0),
                                     fname,
                                     path_str,
+                                    "2D",
+                                    preview,
                                 );
                                 if opened {
                                     open_recent = Some(path_str.clone());
@@ -10340,6 +10957,30 @@ fn all_blend_modes() -> [BlendMode; 19] {
         BlendMode::Color,
         BlendMode::Luminosity,
     ]
+}
+
+fn short_blend_tag(mode: BlendMode) -> &'static str {
+    match mode {
+        BlendMode::Normal => "Nrm",
+        BlendMode::Multiply => "Mul",
+        BlendMode::Screen => "Scr",
+        BlendMode::Overlay => "Ovl",
+        BlendMode::Darken => "Drk",
+        BlendMode::Lighten => "Lgt",
+        BlendMode::ColorDodge => "CDg",
+        BlendMode::ColorBurn => "CBn",
+        BlendMode::LinearDodge => "LDg",
+        BlendMode::LinearBurn => "LBn",
+        BlendMode::SoftLight => "SLt",
+        BlendMode::HardLight => "HLt",
+        BlendMode::LinearLight => "LLt",
+        BlendMode::Difference => "Dif",
+        BlendMode::Exclusion => "Exc",
+        BlendMode::Hue => "Hue",
+        BlendMode::Saturation => "Sat",
+        BlendMode::Color => "Col",
+        BlendMode::Luminosity => "Lum",
+    }
 }
 
 fn color_edit_linear(ui: &mut egui::Ui, color: &mut LinearRgba) {

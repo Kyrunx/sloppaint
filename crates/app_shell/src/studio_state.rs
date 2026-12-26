@@ -310,6 +310,7 @@ pub struct AdjustmentDraft {
     pub hue_deg: f32,
     pub saturation: f32,
     pub lightness: f32,
+    pub curve_points: [[f32; 2]; 4],
 }
 
 impl Default for AdjustmentDraft {
@@ -323,6 +324,7 @@ impl Default for AdjustmentDraft {
             hue_deg: 0.0,
             saturation: 0.0,
             lightness: 0.0,
+            curve_points: [[0.0, 0.0], [0.33, 0.33], [0.67, 0.67], [1.0, 1.0]],
         }
     }
 }
@@ -472,6 +474,7 @@ pub struct ViewChrome {
     pub show_3d_scene_panel: bool,
     pub show_preferences_window: bool,
     pub show_collab_window: bool,
+    pub show_timelapse_window: bool,
     pub preferences_tab: PreferencesTab,
     /// When `true`, the Home Launcher's "Screen" size preset tracks live rotated screen dimensions.
     pub home_use_screen_size: bool,
@@ -516,6 +519,7 @@ impl Default for ViewChrome {
             show_3d_scene_panel: false,
             show_preferences_window: false,
             show_collab_window: false,
+            show_timelapse_window: false,
             preferences_tab: PreferencesTab::Appearance,
             home_use_screen_size: false,
             brush_import_draft: String::new(),
@@ -1251,6 +1255,16 @@ fn record_recent_entry(list: &mut Vec<String>, path: &str) {
 }
 
 /// Persistent studio state partitioned across UI chrome, palettes, renderer readback, and tool config.
+/// Read-only snapshot of the timelapse recorder shown in the Timelapse UI panel.
+#[derive(Debug, Clone, Default)]
+pub struct TimelapseUiSnapshot {
+    pub recording: bool,
+    pub frame_count: usize,
+    pub width: u32,
+    pub height: u32,
+    pub memory_bytes: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct StudioState {
     /// UI-owned toggles, tabs, dock modes, and transient chrome modals.
@@ -1271,6 +1285,12 @@ pub struct StudioState {
     pub preset_sources: Vec<Option<String>>,
     pub active_preset: Option<usize>,
     pub impasto_strength: f32,
+    pub impasto_light_angle_deg: f32,
+    pub impasto_light_elevation_deg: f32,
+    pub launcher_previews: crate::launcher_previews::LauncherPreviewCache,
+    pub timelapse: TimelapseUiSnapshot,
+    pub timelapse_max_dim: u32,
+    pub timelapse_fps: u32,
     pub adj_draft: AdjustmentDraft,
     pub export_excluded: HashSet<LayerId>,
     pub export_include_hidden: bool,
@@ -1512,6 +1532,8 @@ pub fn encode_workspace_layout(state: &StudioState) -> String {
          touch_undo_redo_gestures={}\n\
          undo_memory_limit_mb={}\n\
          impasto_strength={:.3}\n\
+         impasto_light_angle_deg={:.2}\n\
+         impasto_light_elevation_deg={:.2}\n\
          theme_accent_primary={}\n\
          theme_accent_secondary={}\n\
          theme_surface_card={}\n\
@@ -1546,6 +1568,8 @@ pub fn encode_workspace_layout(state: &StudioState) -> String {
         p.touch_undo_redo_gestures,
         p.undo_memory_limit_mb.clamp(64, 2048),
         state.impasto_strength.clamp(0.0, 2.0),
+        state.impasto_light_angle_deg.rem_euclid(360.0),
+        state.impasto_light_elevation_deg.clamp(10.0, 85.0),
         encode_rgb_triplet(t.accent_primary),
         encode_rgb_triplet(t.accent_secondary),
         encode_rgb_triplet(t.surface_card),
@@ -1721,6 +1745,20 @@ pub fn apply_workspace_layout(state: &mut StudioState, text: &str) {
                     && val.is_finite()
                 {
                     state.impasto_strength = val.clamp(0.0, 2.0);
+                }
+            }
+            "impasto_light_angle_deg" => {
+                if let Ok(val) = v.parse::<f32>()
+                    && val.is_finite()
+                {
+                    state.impasto_light_angle_deg = val.rem_euclid(360.0);
+                }
+            }
+            "impasto_light_elevation_deg" => {
+                if let Ok(val) = v.parse::<f32>()
+                    && val.is_finite()
+                {
+                    state.impasto_light_elevation_deg = val.clamp(10.0, 85.0);
                 }
             }
             "theme_accent_primary" => {
@@ -2372,6 +2410,12 @@ impl Default for StudioState {
             preset_sources,
             active_preset: Some(0),
             impasto_strength: 0.65,
+            impasto_light_angle_deg: 230.0,
+            impasto_light_elevation_deg: 38.0,
+            launcher_previews: crate::launcher_previews::LauncherPreviewCache::new(),
+            timelapse: TimelapseUiSnapshot::default(),
+            timelapse_max_dim: 720,
+            timelapse_fps: 12,
             adj_draft: AdjustmentDraft::default(),
             export_excluded: HashSet::new(),
             export_include_hidden: false,
@@ -2587,6 +2631,13 @@ pub struct UiActions {
     pub save_3d_render_png: Option<String>,
     pub save_gif_dialog: bool,
     pub save_gif: Option<String>,
+    pub timelapse_toggle_record: bool,
+    pub timelapse_capture_now: bool,
+    pub timelapse_clear: bool,
+    pub save_timelapse_mp4_dialog: bool,
+    pub save_timelapse_gif_dialog: bool,
+    pub save_timelapse_mp4: Option<String>,
+    pub save_timelapse_gif: Option<String>,
     pub export_3d_png_sequence: bool,
     pub mesh_3d_dirty: bool,
     pub compute_auto_ao: bool,
@@ -2854,6 +2905,8 @@ mod preferences_persistence_tests {
         s.preferences.theme = StudioTheme::from_preset(ThemePreset::OceanTeal);
         s.preferences.theme.card_opacity = 220;
         s.impasto_strength = 1.25;
+        s.impasto_light_angle_deg = 145.0;
+        s.impasto_light_elevation_deg = 52.0;
 
         let encoded = encode_workspace_layout(&s);
         let mut loaded = StudioState::default();
@@ -2871,5 +2924,7 @@ mod preferences_persistence_tests {
         assert_eq!(loaded.preferences.undo_memory_limit_mb, 512);
         assert_eq!(loaded.preferences.theme, s.preferences.theme);
         assert!((loaded.impasto_strength - 1.25).abs() < 1e-3);
+        assert!((loaded.impasto_light_angle_deg - 145.0).abs() < 1e-2);
+        assert!((loaded.impasto_light_elevation_deg - 52.0).abs() < 1e-2);
     }
 }

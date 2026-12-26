@@ -185,6 +185,37 @@ fn adj_hue_saturation(rgb: vec3<f32>, p0: vec4<f32>) -> vec3<f32> {
     );
 }
 
+fn eval_tone_curve_4(x: f32, p0: vec4<f32>, p1: vec4<f32>) -> f32 {
+    let xc = clamp(x, 0.0, 1.0);
+    let x0 = p0.x;
+    let y0 = p0.y;
+    let x1 = p0.z;
+    let y1 = p0.w;
+    let x2 = p1.x;
+    let y2 = p1.y;
+    let x3 = p1.z;
+    let y3 = p1.w;
+    if xc <= x0 {
+        return y0;
+    }
+    if xc <= x1 {
+        let t = clamp((xc - x0) / max(x1 - x0, 1e-6), 0.0, 1.0);
+        let s = t * t * (3.0 - 2.0 * t);
+        return mix(y0, y1, s);
+    }
+    if xc <= x2 {
+        let t = clamp((xc - x1) / max(x2 - x1, 1e-6), 0.0, 1.0);
+        let s = t * t * (3.0 - 2.0 * t);
+        return mix(y1, y2, s);
+    }
+    if xc <= x3 {
+        let t = clamp((xc - x2) / max(x3 - x2, 1e-6), 0.0, 1.0);
+        let s = t * t * (3.0 - 2.0 * t);
+        return mix(y2, y3, s);
+    }
+    return y3;
+}
+
 fn apply_adjustment_rgb(rgb: vec3<f32>, kind: u32, p0: vec4<f32>, p1: vec4<f32>) -> vec3<f32> {
     switch kind {
         // 0: BrightnessContrast (p0.x = brightness, p0.y = contrast)
@@ -213,6 +244,18 @@ fn apply_adjustment_rgb(rgb: vec3<f32>, kind: u32, p0: vec4<f32>, p1: vec4<f32>)
         // 3: HueSaturation (p0 = [hue_deg, saturation, lightness, 0])
         case 3u: {
             return adj_hue_saturation(rgb, p0);
+        }
+        // 4: ToneCurve (4 sorted control points packed as [x0, y0, x1, y1], [x2, y2, x3, y3])
+        case 4u: {
+            return clamp(
+                vec3<f32>(
+                    eval_tone_curve_4(rgb.x, p0, p1),
+                    eval_tone_curve_4(rgb.y, p0, p1),
+                    eval_tone_curve_4(rgb.z, p0, p1),
+                ),
+                vec3<f32>(0.0),
+                vec3<f32>(1.0),
+            );
         }
         default: { return rgb; }
     }

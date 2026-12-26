@@ -633,6 +633,7 @@ pub(crate) struct EditorState {
     last_3d_uv_pos: Option<Vec2>,
     model_3d_source: String,
     collab: crate::collab::CollabClient,
+    timelapse: anim_timeline::TimelapseRecorder,
 }
 
 impl EditorState {
@@ -683,6 +684,7 @@ impl EditorState {
             last_3d_uv_pos: None,
             model_3d_source: "mannequin".to_string(),
             collab: crate::collab::CollabClient::new(),
+            timelapse: anim_timeline::TimelapseRecorder::default(),
         }
     }
 
@@ -1010,6 +1012,7 @@ impl EditorState {
         if side.mutated {
             self.autosave_dirty = true;
             self.broadcast_layer_tiles(layer_id, &coords);
+            self.maybe_capture_timelapse();
         }
         self.sync_text_ui_state();
     }
@@ -1572,6 +1575,7 @@ impl EditorState {
                         if side.mutated {
                             self.autosave_dirty = true;
                             self.broadcast_layer_tiles(stroke_layer, &stroke_coords);
+                            self.maybe_capture_timelapse();
                         }
                     }
                     Err(err) => {
@@ -1601,6 +1605,7 @@ impl EditorState {
             if outcome.mutated {
                 self.autosave_dirty = true;
                 self.broadcast_layer_tiles(layer_id, &outcome.touched_tiles);
+                self.maybe_capture_timelapse();
             }
         }
     }
@@ -1754,6 +1759,7 @@ impl EditorState {
             if !outcome.recomposite_all {
                 self.broadcast_layer_tiles(active_id, &outcome.touched_tiles);
             }
+            self.maybe_capture_timelapse();
         }
     }
 
@@ -1768,6 +1774,7 @@ impl EditorState {
             if !outcome.recomposite_all {
                 self.broadcast_layer_tiles(active_id, &outcome.touched_tiles);
             }
+            self.maybe_capture_timelapse();
         }
     }
 
@@ -1812,6 +1819,7 @@ impl EditorState {
         if commit_entry_on_target(&mut target, &mut self.history, Some(entry), &touched).mutated {
             self.autosave_dirty = true;
             self.broadcast_layer_tiles(active_id, &touched);
+            self.maybe_capture_timelapse();
         }
     }
 
@@ -1945,6 +1953,7 @@ impl EditorState {
                 .readback_mut()
                 .set_active_tool(ToolKind::Transform);
             self.recomposite_tiles(Some(&touched), ctx);
+            self.broadcast_layer_tiles(target_layer_id, &touched);
             self.set_status("Pasted pixels (drag to position, Enter to commit).".to_string());
         }
     }
@@ -1965,6 +1974,7 @@ impl EditorState {
         if commit_entry_on_target(&mut target, &mut self.history, Some(entry), &touched).mutated {
             self.autosave_dirty = true;
             self.broadcast_layer_tiles(layer_id, &touched);
+            self.maybe_capture_timelapse();
         }
     }
 
@@ -2075,6 +2085,10 @@ impl EditorState {
         }
         if self.studio.view.show_adjustments_window {
             self.studio.view.show_adjustments_window = false;
+            return true;
+        }
+        if self.studio.view.show_timelapse_window {
+            self.studio.view.show_timelapse_window = false;
             return true;
         }
         if self.studio.view.show_brush_editor {
@@ -2601,6 +2615,7 @@ impl EditorState {
         }
         if let Some(corr) = actions.apply_correction {
             let active_id = self.doc.active_layer;
+            let mut corrected_coords = Vec::new();
             if let Some(layer) = self.doc.find_layer_mut(active_id)
                 && let LayerKind::Raster(grid) = &mut layer.kind
             {
@@ -2609,10 +2624,15 @@ impl EditorState {
                 builder.snapshot_many(grid, &existing);
                 apply_correction_to_grid(&corr, grid);
                 self.history.push(builder.finish(grid));
+                corrected_coords = existing;
                 need_recomposite = true;
                 self.set_status("Applied value correction.".to_string());
             } else {
                 self.set_status("Select a raster layer to apply value correction.".to_string());
+            }
+            if !corrected_coords.is_empty() {
+                self.broadcast_layer_tiles(active_id, &corrected_coords);
+                self.maybe_capture_timelapse();
             }
         }
         if let Some(path) = actions.save_psd {
@@ -2779,6 +2799,48 @@ impl EditorState {
         if actions.save_gif_dialog && self.pending_dialog.is_none() {
             let p = self.studio.readback().gif_path().to_string();
             self.open_file_dialog_or_browser(DialogKind::SaveGif, &p);
+        }
+        if actions.timelapse_toggle_record {
+            self.timelapse.config.enabled = !self.timelapse.config.enabled;
+            self.timelapse.config.max_dim = self.studio.timelapse_max_dim.clamp(128, 1920);
+            self.timelapse.config.fps = self.studio.timelapse_fps.clamp(1, 60);
+            if self.timelapse.config.enabled {
+                let _ = self.timelapse.capture_document(&self.doc);
+                self.set_status("Timelapse recording started.".to_string());
+            } else {
+                self.set_status("Timelapse recording paused.".to_string());
+            }
+            self.sync_timelapse_snapshot();
+        }
+        if actions.timelapse_capture_now {
+            self.timelapse.config.max_dim = self.studio.timelapse_max_dim.clamp(128, 1920);
+            self.timelapse.config.fps = self.studio.timelapse_fps.clamp(1, 60);
+            if self.timelapse.capture_document(&self.doc) {
+                self.set_status(format!(
+                    "Captured timelapse frame #{}.",
+                    self.timelapse.frame_count()
+                ));
+            } else {
+                self.set_status("Canvas unchanged since last timelapse frame.".to_string());
+            }
+            self.sync_timelapse_snapshot();
+        }
+        if actions.timelapse_clear {
+            self.timelapse.clear();
+            self.sync_timelapse_snapshot();
+            self.set_status("Cleared recorded timelapse frames.".to_string());
+        }
+        if actions.save_timelapse_mp4_dialog && self.pending_dialog.is_none() {
+            self.open_file_dialog_or_browser(DialogKind::SaveTimelapseMp4, "timelapse.mp4");
+        }
+        if actions.save_timelapse_gif_dialog && self.pending_dialog.is_none() {
+            self.open_file_dialog_or_browser(DialogKind::SaveTimelapseGif, "timelapse.gif");
+        }
+        if let Some(path) = actions.save_timelapse_mp4 {
+            self.save_timelapse_mp4_path(std::path::Path::new(&path));
+        }
+        if let Some(path) = actions.save_timelapse_gif {
+            self.save_timelapse_gif_path(std::path::Path::new(&path));
         }
         if actions.export_layers_zip_dialog && self.pending_dialog.is_none() {
             let p = self.studio.readback().export_zip_path().to_string();
@@ -3776,6 +3838,8 @@ impl EditorState {
             DialogKind::Open3dSlop => self.load_3dslop_path(path, ctx),
             DialogKind::Save3dSlop => self.save_3dslop_path(path),
             DialogKind::SaveGif => self.save_3d_turntable_gif_path(path),
+            DialogKind::SaveTimelapseMp4 => self.save_timelapse_mp4_path(path),
+            DialogKind::SaveTimelapseGif => self.save_timelapse_gif_path(path),
             DialogKind::Save3dRenderPng => self.save_3d_render_png_path(path),
             DialogKind::PickAnimDir => {
                 self.studio.anim_export_dir = path.display().to_string();
@@ -3906,6 +3970,13 @@ impl EditorState {
         if self.studio.preferences.auto_fit_on_open {
             self.fit_camera_to_viewport(ctx.viewport);
         }
+        self.timelapse.clear();
+        if self.timelapse.config.enabled {
+            self.timelapse.config.max_dim = self.studio.timelapse_max_dim.clamp(128, 1920);
+            self.timelapse.config.fps = self.studio.timelapse_fps.clamp(1, 60);
+            let _ = self.timelapse.capture_document(&self.doc);
+        }
+        self.sync_timelapse_snapshot();
     }
 
     pub fn switch_anim_frame(&mut self, target_frame: u32, ctx: &mut EditorGpuCtx<'_>) {
@@ -5715,6 +5786,37 @@ fn tool_kind_to_wire(tool: ToolKind) -> u8 {
     }
 }
 
+/// Splits tile patches into bounded chunks so multi-tile strokes and fills never exceed
+/// `collab_proto::MAX_OP_BYTES`. Always emits at least 1 patch per chunk even if a single
+/// wet/impasto tile exceeds `max_payload_bytes`.
+fn chunk_tile_patches(
+    patches: Vec<collab_proto::TilePatchWire>,
+    max_payload_bytes: usize,
+    max_patches: usize,
+) -> Vec<Vec<collab_proto::TilePatchWire>> {
+    let max_patches = max_patches.max(1);
+    let mut chunks = Vec::new();
+    let mut current = Vec::new();
+    let mut current_bytes = 0usize;
+
+    for patch in patches {
+        let patch_bytes = 16usize.saturating_add(patch.deflated_payload.len());
+        if !current.is_empty()
+            && (current.len() >= max_patches
+                || current_bytes.saturating_add(patch_bytes) > max_payload_bytes)
+        {
+            chunks.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+        current_bytes = current_bytes.saturating_add(patch_bytes);
+        current.push(patch);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
 fn collect_layer_ids(layers: &[layer_psd::Layer], out: &mut Vec<u64>) {
     for layer in layers {
         out.push(layer.id.0);
@@ -5725,6 +5827,78 @@ fn collect_layer_ids(layers: &[layer_psd::Layer], out: &mut Vec<u64>) {
 }
 
 impl EditorState {
+    fn sync_timelapse_snapshot(&mut self) {
+        let (width, height) = self.timelapse.dimensions();
+        self.studio.timelapse = crate::studio_state::TimelapseUiSnapshot {
+            recording: self.timelapse.config.enabled,
+            frame_count: self.timelapse.frame_count(),
+            width,
+            height,
+            memory_bytes: self.timelapse.memory_bytes(),
+        };
+    }
+
+    fn maybe_capture_timelapse(&mut self) {
+        if !self.timelapse.config.enabled {
+            return;
+        }
+        self.timelapse.config.max_dim = self.studio.timelapse_max_dim.clamp(128, 1920);
+        self.timelapse.config.fps = self.studio.timelapse_fps.clamp(1, 60);
+        if self.timelapse.capture_document(&self.doc) {
+            self.sync_timelapse_snapshot();
+        }
+    }
+
+    fn save_timelapse_mp4_path(&mut self, path: &std::path::Path) {
+        let target = if path.extension().is_none() {
+            path.with_extension("mp4")
+        } else {
+            path.to_path_buf()
+        };
+        self.timelapse.config.fps = self.studio.timelapse_fps.clamp(1, 60);
+        let n_frames = self.timelapse.frame_count();
+        match self.timelapse.export_mp4(&target) {
+            Ok(()) => match crate::mobile_stubs::sync_android_saved_file(&target) {
+                Ok(true) => self.set_status(format!(
+                    "Exported {n_frames}-frame timelapse MP4 to Android storage"
+                )),
+                Ok(false) => self.set_status(format!(
+                    "Exported {n_frames}-frame timelapse MP4 {}",
+                    target.display()
+                )),
+                Err(err) => {
+                    self.set_status(format!("MP4 saved locally, Android sync error: {err}"))
+                }
+            },
+            Err(err) => self.set_status(format!("Timelapse MP4 export error: {err}")),
+        }
+    }
+
+    fn save_timelapse_gif_path(&mut self, path: &std::path::Path) {
+        let target = if path.extension().is_none() {
+            path.with_extension("gif")
+        } else {
+            path.to_path_buf()
+        };
+        self.timelapse.config.fps = self.studio.timelapse_fps.clamp(1, 60);
+        let n_frames = self.timelapse.frame_count();
+        match self.timelapse.export_gif(&target) {
+            Ok(()) => match crate::mobile_stubs::sync_android_saved_file(&target) {
+                Ok(true) => self.set_status(format!(
+                    "Exported {n_frames}-frame timelapse GIF to Android storage"
+                )),
+                Ok(false) => self.set_status(format!(
+                    "Exported {n_frames}-frame timelapse GIF {}",
+                    target.display()
+                )),
+                Err(err) => {
+                    self.set_status(format!("GIF saved locally, Android sync error: {err}"))
+                }
+            },
+            Err(err) => self.set_status(format!("Timelapse GIF export error: {err}")),
+        }
+    }
+
     fn encode_collab_snapshot(&mut self) -> Result<(collab_proto::CollabMode, Vec<u8>), String> {
         match self.studio.studio_mode {
             StudioMode::TexturePaint3D => {
@@ -5843,11 +6017,14 @@ impl EditorState {
                 patches.push(patch);
             }
         }
-        if !patches.is_empty() {
+        if patches.is_empty() {
+            return;
+        }
+        for chunk in chunk_tile_patches(patches, 384 * 1024, 64) {
             self.collab.send_op(collab_proto::CollabOp::TileDelta {
                 frame: self.active_anim_frame,
                 layer_id: layer_id.0,
-                patches,
+                patches: chunk,
             });
         }
     }
@@ -5896,45 +6073,64 @@ impl EditorState {
                         } => {
                             match mode {
                                 collab_proto::CollabMode::Canvas2D => {
-                                    if let Ok(proj) =
-                                        anim_timeline::decode_slop_project(snapshot_bytes)
-                                    {
-                                        let mut frame_docs = proj.frame_docs;
-                                        let doc =
-                                            frame_docs.remove(active_frame).unwrap_or_else(|| {
-                                                Document::new_clamped(proj.width, proj.height)
-                                            });
-                                        self.studio.studio_mode = StudioMode::Canvas2D;
-                                        self.install_document_state(
-                                            doc,
-                                            proj.timeline,
-                                            *active_frame,
-                                            frame_docs,
-                                            proj.fonts,
-                                            ctx,
-                                        );
+                                    match anim_timeline::decode_slop_project(snapshot_bytes) {
+                                        Ok(proj) => {
+                                            let mut frame_docs = proj.frame_docs;
+                                            let doc = frame_docs
+                                                .remove(active_frame)
+                                                .unwrap_or_else(|| {
+                                                    Document::new_clamped(proj.width, proj.height)
+                                                });
+                                            self.studio.studio_mode = StudioMode::Canvas2D;
+                                            self.install_document_state(
+                                                doc,
+                                                proj.timeline,
+                                                *active_frame,
+                                                frame_docs,
+                                                proj.fonts,
+                                                ctx,
+                                            );
+                                        }
+                                        Err(err) => {
+                                            log::warn!(
+                                                "Failed decoding collab 2D snapshot ({} bytes): {err}",
+                                                snapshot_bytes.len()
+                                            );
+                                            self.set_status(format!(
+                                                "Collab canvas snapshot failed to load: {err}"
+                                            ));
+                                        }
                                     }
                                 }
                                 collab_proto::CollabMode::Paint3D => {
-                                    if let Ok(proj) =
-                                        anim_timeline::decode_slop3d_project(snapshot_bytes)
-                                    {
-                                        self.studio.studio_mode = StudioMode::TexturePaint3D;
-                                        self.mesh_3d = proj.mesh;
-                                        self.model_3d_source = proj.model_source;
-                                        if let Some(r3d) = ctx.ref_3d_gpu.as_deref_mut() {
-                                            r3d.upload_mesh(ctx.device, &self.mesh_3d);
+                                    match anim_timeline::decode_slop3d_project(snapshot_bytes) {
+                                        Ok(proj) => {
+                                            self.studio.studio_mode = StudioMode::TexturePaint3D;
+                                            self.mesh_3d = proj.mesh;
+                                            self.model_3d_source = proj.model_source;
+                                            if let Some(r3d) = ctx.ref_3d_gpu.as_deref_mut() {
+                                                r3d.upload_mesh(ctx.device, &self.mesh_3d);
+                                            }
+                                            let tl = Timeline::new_clamped(1, 12.0);
+                                            self.install_document_state(
+                                                proj.document,
+                                                tl,
+                                                0,
+                                                BTreeMap::new(),
+                                                BTreeMap::new(),
+                                                ctx,
+                                            );
+                                            self.tex_3d_paint_dirty = true;
                                         }
-                                        let tl = Timeline::new_clamped(1, 12.0);
-                                        self.install_document_state(
-                                            proj.document,
-                                            tl,
-                                            0,
-                                            BTreeMap::new(),
-                                            BTreeMap::new(),
-                                            ctx,
-                                        );
-                                        self.tex_3d_paint_dirty = true;
+                                        Err(err) => {
+                                            log::warn!(
+                                                "Failed decoding collab 3D snapshot ({} bytes): {err}",
+                                                snapshot_bytes.len()
+                                            );
+                                            self.set_status(format!(
+                                                "Collab 3D snapshot failed to load: {err}"
+                                            ));
+                                        }
                                     }
                                 }
                             }
@@ -5999,6 +6195,19 @@ impl EditorState {
                 } else {
                     return;
                 };
+                if target_doc.find_layer(LayerId(*layer_id)).is_none() {
+                    let inferred_name = self
+                        .collab
+                        .ownership
+                        .owner_of(*layer_id)
+                        .and_then(|pid| self.collab.peers.iter().find(|p| p.id == pid))
+                        .map(|p| format!("{}'s Layer", p.name))
+                        .unwrap_or_else(|| "Peer Layer".to_string());
+                    target_doc.layers.push(layer_psd::Layer::new_raster(
+                        LayerId(*layer_id),
+                        inferred_name,
+                    ));
+                }
                 let Some(layer) = target_doc.find_layer_mut(LayerId(*layer_id)) else {
                     return;
                 };
@@ -7359,5 +7568,26 @@ mod tests {
             &mut ctx,
         );
         assert!(editor.doc.find_layer(merged_id).is_some());
+    }
+
+    #[test]
+    fn chunk_tile_patches_splits_by_bytes_and_count_and_keeps_oversized_single_patch() {
+        let mk = |x: i32, len: usize| collab_proto::TilePatchWire {
+            coord: TileCoord { x, y: 0 },
+            kind: 1,
+            deflated_payload: vec![0u8; len],
+        };
+        let patches = vec![mk(0, 100), mk(1, 100), mk(2, 500), mk(3, 50), mk(4, 50)];
+        let chunks = chunk_tile_patches(patches, 260, 2);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].len(), 2);
+        assert_eq!(chunks[1].len(), 1);
+        assert_eq!(chunks[1][0].deflated_payload.len(), 500);
+        assert_eq!(chunks[2].len(), 2);
+
+        let by_count = chunk_tile_patches(vec![mk(0, 4), mk(1, 4), mk(2, 4)], 1024, 2);
+        assert_eq!(by_count.len(), 2);
+        assert_eq!(by_count[0].len(), 2);
+        assert_eq!(by_count[1].len(), 1);
     }
 }

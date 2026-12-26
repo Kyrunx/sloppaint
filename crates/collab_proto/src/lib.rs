@@ -22,10 +22,10 @@ use thiserror::Error;
 
 /// Current binary protocol version.
 pub const PROTOCOL_VERSION: u16 = 1;
-/// Maximum allowed `.slop`/`.3dslop` room snapshot size (16 MiB).
-pub const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum allowed live op/message size (512 KiB).
-pub const MAX_OP_BYTES: usize = 512 * 1024;
+/// Maximum allowed `.slop`/`.3dslop` room snapshot size (64 MiB).
+pub const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum allowed live op/message size (4 MiB).
+pub const MAX_OP_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum peers accepted in a single room.
 pub const MAX_PEERS: usize = 32;
 /// Maximum UTF-8 bytes in a display name, layer name, or error message.

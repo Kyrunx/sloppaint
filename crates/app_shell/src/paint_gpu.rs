@@ -175,7 +175,16 @@ pub struct CompositeParams {
     pub adj_p1: [f32; 4],
 }
 
-/// Uniform block for `canvas_compose.wgsl` (96 bytes).
+/// Converts impasto lighting azimuth (`0..360` deg) and elevation (`5..89` deg) into a unit direction vector.
+#[must_use]
+pub fn impasto_light_dir_from_angles(azimuth_deg: f32, elevation_deg: f32) -> [f32; 3] {
+    let az = azimuth_deg.to_radians();
+    let el = elevation_deg.clamp(5.0, 89.0).to_radians();
+    let cos_el = el.cos();
+    [cos_el * az.cos(), cos_el * az.sin(), el.sin()]
+}
+
+/// Uniform block for `canvas_compose.wgsl` (112 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct CanvasUniforms {
@@ -190,7 +199,7 @@ pub struct CanvasUniforms {
     pub camera_cos_rot: f32,
     pub camera_sin_rot: f32,
     // Phase C.2 canvas background; field order mirrors the WGSL struct so the
-    // 96-byte block stays layout-identical (see `gpu_uniform_layouts_match_wgsl`).
+    // 112-byte block stays layout-identical (see `gpu_uniform_layouts_match_wgsl`).
     pub bg_mode: u32,
     pub bg_tile_scale: f32,
     pub bg_paper_tooth: f32,
@@ -198,6 +207,8 @@ pub struct CanvasUniforms {
     pub bg_tint: [f32; 4],
     pub bg_tex_size: [f32; 2],
     pub desk_gb: [f32; 2],
+    pub impasto_light_dir: [f32; 3],
+    pub _pad_light: f32,
 }
 
 /// Background parameters filled from `layer_psd::Document::background` and
@@ -265,6 +276,63 @@ pub enum ReadbackError {
 }
 
 /// Owns all GPU compute and render pipelines for tiled multi-layer wet painting.
+struct ScratchTileBuffers {
+    pixel_buf: wgpu::Buffer,
+    medium_buf: wgpu::Buffer,
+}
+
+fn create_scratch_tile_pair(device: &wgpu::Device, depth: usize) -> ScratchTileBuffers {
+    let usage =
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
+    ScratchTileBuffers {
+        pixel_buf: device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("scratch_stack_{depth}_px")),
+            size: TILE_BUFFER_BYTES,
+            usage,
+            mapped_at_creation: false,
+        }),
+        medium_buf: device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("scratch_stack_{depth}_med")),
+            size: TILE_BUFFER_BYTES,
+            usage,
+            mapped_at_creation: false,
+        }),
+    }
+}
+
+/// Computes the maximum number of simultaneous scratch tile buffer pairs needed to
+/// composite `layers` with arbitrary group nesting and clipping-mask stacks.
+fn max_composite_scratch_depth(layers: &[Layer]) -> usize {
+    let mut max_needed = 0usize;
+    let mut i = 0;
+    while i < layers.len() {
+        let base = &layers[i];
+        let mut clip_end = i + 1;
+        while clip_end < layers.len() && layers[clip_end].clipping_mask {
+            clip_end += 1;
+        }
+        let has_clips = clip_end > i + 1;
+        let base_is_group = matches!(base.kind, LayerKind::Group { .. });
+        let base_uses_scratch = has_clips || base_is_group;
+
+        if let LayerKind::Group { children } = &base.kind {
+            max_needed = max_needed.max(1 + max_composite_scratch_depth(children));
+        } else if has_clips {
+            max_needed = max_needed.max(1);
+        }
+
+        if base_uses_scratch {
+            for clipped in &layers[(i + 1)..clip_end] {
+                if let LayerKind::Group { children } = &clipped.kind {
+                    max_needed = max_needed.max(2 + max_composite_scratch_depth(children));
+                }
+            }
+        }
+        i = clip_end;
+    }
+    max_needed
+}
+
 pub struct PaintGpuPipeline {
     compute_pipeline: wgpu::ComputePipeline,
     compute_bgl: wgpu::BindGroupLayout,
@@ -284,10 +352,7 @@ pub struct PaintGpuPipeline {
     desk_color: [f32; 3],
     layer_tiles: HashMap<(LayerId, TileCoord), LayerTileBuffers>,
     composed_tiles: HashMap<TileCoord, ComposedTile>,
-    scratch_px: wgpu::Buffer,
-    scratch_med: wgpu::Buffer,
-    group_px: wgpu::Buffer,
-    group_med: wgpu::Buffer,
+    scratch_stack: Vec<ScratchTileBuffers>,
     dummy_zero_buf: wgpu::Buffer,
     tip_mask_buf: wgpu::Buffer,
     tip_width: u32,
@@ -576,6 +641,8 @@ impl PaintGpuPipeline {
             bg_tint: [1.0, 1.0, 1.0, 1.0],
             bg_tex_size: [1.0, 1.0],
             desk_gb: [default_desk[1], default_desk[2]],
+            impasto_light_dir: impasto_light_dir_from_angles(230.0, 38.0),
+            _pad_light: 0.0,
         };
 
         let canvas_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -651,10 +718,10 @@ impl PaintGpuPipeline {
             desk_color: default_desk,
             layer_tiles: HashMap::new(),
             composed_tiles: HashMap::new(),
-            scratch_px: make_scratch("scratch_px"),
-            scratch_med: make_scratch("scratch_med"),
-            group_px: make_scratch("group_px"),
-            group_med: make_scratch("group_med"),
+            scratch_stack: vec![
+                create_scratch_tile_pair(device, 0),
+                create_scratch_tile_pair(device, 1),
+            ],
             dummy_zero_buf: make_scratch("dummy_zero"),
             tip_mask_buf,
             tip_width: 0,
@@ -675,6 +742,7 @@ impl PaintGpuPipeline {
         camera: Camera2D,
         doc_size: [u32; 2],
         impasto_strength: f32,
+        impasto_light_dir: [f32; 3],
     ) {
         let (sin_rot, cos_rot) = camera.rotation_rad.sin_cos();
         let uniforms = CanvasUniforms {
@@ -698,6 +766,8 @@ impl PaintGpuPipeline {
             bg_tint: self.bg_params.tint,
             bg_tex_size: self.bg_params.tex_size,
             desk_gb: [self.desk_color[1], self.desk_color[2]],
+            impasto_light_dir,
+            _pad_light: 0.0,
         };
         queue.write_buffer(&self.canvas_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
     }
@@ -1428,6 +1498,13 @@ impl PaintGpuPipeline {
             return;
         }
 
+        let needed_scratch = max_composite_scratch_depth(&doc.layers).max(2);
+        while self.scratch_stack.len() < needed_scratch {
+            let next_idx = self.scratch_stack.len();
+            self.scratch_stack
+                .push(create_scratch_tile_pair(device, next_idx));
+        }
+
         for &coord in &target_coords {
             self.ensure_composed_tile(device, coord);
         }
@@ -1471,7 +1548,7 @@ impl PaintGpuPipeline {
                 coord,
                 &composed.pixel_buf,
                 &composed.medium_buf,
-                false,
+                0,
             );
 
             if !onion_behind_current {
@@ -1573,7 +1650,7 @@ impl PaintGpuPipeline {
         coord: TileCoord,
         target_px: &wgpu::Buffer,
         target_med: &wgpu::Buffer,
-        is_nested_group: bool,
+        depth: usize,
     ) {
         let mut i = 0;
         while i < layers.len() {
@@ -1604,7 +1681,7 @@ impl PaintGpuPipeline {
                 }
                 LayerKind::Raster(_) | LayerKind::Group { .. } => {
                     let has_clips = clip_end > i + 1;
-                    if !has_clips && let LayerKind::Raster(_) = &base.kind {
+                    if !has_clips && matches!(base.kind, LayerKind::Raster(_)) {
                         if let Some(lt) = self.layer_tiles.get(&(base.id, coord)) {
                             self.dispatch_composite_pass(
                                 device,
@@ -1623,10 +1700,9 @@ impl PaintGpuPipeline {
                                 },
                             );
                         }
-                    } else if !is_nested_group {
-                        // Use `scratch_px`/`scratch_med` for base + clipped layers (or group).
-                        encoder.clear_buffer(&self.scratch_px, 0, None);
-                        encoder.clear_buffer(&self.scratch_med, 0, None);
+                    } else if let Some(base_scratch) = self.scratch_stack.get(depth) {
+                        encoder.clear_buffer(&base_scratch.pixel_buf, 0, None);
+                        encoder.clear_buffer(&base_scratch.medium_buf, 0, None);
 
                         match &base.kind {
                             LayerKind::Raster(_) => {
@@ -1634,14 +1710,14 @@ impl PaintGpuPipeline {
                                     encoder.copy_buffer_to_buffer(
                                         &lt.pixel_buf,
                                         0,
-                                        &self.scratch_px,
+                                        &base_scratch.pixel_buf,
                                         0,
                                         TILE_BUFFER_BYTES,
                                     );
                                     encoder.copy_buffer_to_buffer(
                                         &lt.medium_buf,
                                         0,
-                                        &self.scratch_med,
+                                        &base_scratch.medium_buf,
                                         0,
                                         TILE_BUFFER_BYTES,
                                     );
@@ -1653,9 +1729,9 @@ impl PaintGpuPipeline {
                                     encoder,
                                     children,
                                     coord,
-                                    &self.scratch_px,
-                                    &self.scratch_med,
-                                    true,
+                                    &base_scratch.pixel_buf,
+                                    &base_scratch.medium_buf,
+                                    depth + 1,
                                 );
                             }
                             LayerKind::Adjustment(_) => {}
@@ -1671,8 +1747,8 @@ impl PaintGpuPipeline {
                                         self.dispatch_composite_pass(
                                             device,
                                             encoder,
-                                            &self.scratch_px,
-                                            &self.scratch_med,
+                                            &base_scratch.pixel_buf,
+                                            &base_scratch.medium_buf,
                                             &lt.pixel_buf,
                                             &lt.medium_buf,
                                             CompositeParams {
@@ -1693,8 +1769,8 @@ impl PaintGpuPipeline {
                                         self.dispatch_composite_pass(
                                             device,
                                             encoder,
-                                            &self.scratch_px,
-                                            &self.scratch_med,
+                                            &base_scratch.pixel_buf,
+                                            &base_scratch.medium_buf,
                                             &self.dummy_zero_buf,
                                             &self.dummy_zero_buf,
                                             params,
@@ -1702,33 +1778,35 @@ impl PaintGpuPipeline {
                                     }
                                 }
                                 LayerKind::Group { children } => {
-                                    encoder.clear_buffer(&self.group_px, 0, None);
-                                    encoder.clear_buffer(&self.group_med, 0, None);
-                                    self.encode_stack_for_tile(
-                                        device,
-                                        encoder,
-                                        children,
-                                        coord,
-                                        &self.group_px,
-                                        &self.group_med,
-                                        true,
-                                    );
-                                    self.dispatch_composite_pass(
-                                        device,
-                                        encoder,
-                                        &self.scratch_px,
-                                        &self.scratch_med,
-                                        &self.group_px,
-                                        &self.group_med,
-                                        CompositeParams {
-                                            blend_mode: blend_mode_index(clipped.blend_mode),
-                                            opacity: clipped.opacity.clamp(0.0, 1.0),
-                                            flags: 2,
-                                            adj_kind: 0,
-                                            adj_p0: [0.0; 4],
-                                            adj_p1: [0.0; 4],
-                                        },
-                                    );
+                                    if let Some(child_scratch) = self.scratch_stack.get(depth + 1) {
+                                        encoder.clear_buffer(&child_scratch.pixel_buf, 0, None);
+                                        encoder.clear_buffer(&child_scratch.medium_buf, 0, None);
+                                        self.encode_stack_for_tile(
+                                            device,
+                                            encoder,
+                                            children,
+                                            coord,
+                                            &child_scratch.pixel_buf,
+                                            &child_scratch.medium_buf,
+                                            depth + 2,
+                                        );
+                                        self.dispatch_composite_pass(
+                                            device,
+                                            encoder,
+                                            &base_scratch.pixel_buf,
+                                            &base_scratch.medium_buf,
+                                            &child_scratch.pixel_buf,
+                                            &child_scratch.medium_buf,
+                                            CompositeParams {
+                                                blend_mode: blend_mode_index(clipped.blend_mode),
+                                                opacity: clipped.opacity.clamp(0.0, 1.0),
+                                                flags: 2,
+                                                adj_kind: 0,
+                                                adj_p0: [0.0; 4],
+                                                adj_p1: [0.0; 4],
+                                            },
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -1738,36 +1816,8 @@ impl PaintGpuPipeline {
                             encoder,
                             target_px,
                             target_med,
-                            &self.scratch_px,
-                            &self.scratch_med,
-                            CompositeParams {
-                                blend_mode: blend_mode_index(base.blend_mode),
-                                opacity: base.opacity.clamp(0.0, 1.0),
-                                flags: 0,
-                                adj_kind: 0,
-                                adj_p0: [0.0; 4],
-                                adj_p1: [0.0; 4],
-                            },
-                        );
-                    } else if let LayerKind::Group { children } = &base.kind {
-                        encoder.clear_buffer(&self.group_px, 0, None);
-                        encoder.clear_buffer(&self.group_med, 0, None);
-                        self.encode_stack_for_tile(
-                            device,
-                            encoder,
-                            children,
-                            coord,
-                            &self.group_px,
-                            &self.group_med,
-                            true,
-                        );
-                        self.dispatch_composite_pass(
-                            device,
-                            encoder,
-                            target_px,
-                            target_med,
-                            &self.group_px,
-                            &self.group_med,
+                            &base_scratch.pixel_buf,
+                            &base_scratch.medium_buf,
                             CompositeParams {
                                 blend_mode: blend_mode_index(base.blend_mode),
                                 opacity: base.opacity.clamp(0.0, 1.0),
@@ -2131,6 +2181,46 @@ fn adjustment_to_params(corr: &ValueCorrection, opacity: f32) -> Option<Composit
             adj_p0: [*hue_deg, *saturation, *lightness, 0.0],
             adj_p1: [0.0; 4],
         }),
+        ValueCorrection::ToneCurve { points } => {
+            let pts: [[f32; 2]; 4] = if points.len() == 4 {
+                [points[0], points[1], points[2], points[3]]
+            } else if points.is_empty() {
+                [[0.0, 0.0], [0.33, 0.33], [0.67, 0.67], [1.0, 1.0]]
+            } else if points.len() < 4 {
+                let last = points[points.len() - 1];
+                [
+                    points[0],
+                    points.get(1).copied().unwrap_or(last),
+                    points.get(2).copied().unwrap_or(last),
+                    last,
+                ]
+            } else {
+                // Sample arbitrary curves at 4 evenly spaced inputs to match GPU fixed uniform block.
+                core::array::from_fn(|i| {
+                    let x = i as f32 / 3.0;
+                    let y = layer_psd::apply_correction(corr, [x, x, x, 1.0])[0];
+                    [x, y]
+                })
+            };
+            Some(CompositeParams {
+                blend_mode: 0,
+                opacity: op,
+                flags: 4,
+                adj_kind: 4,
+                adj_p0: [
+                    pts[0][0].clamp(0.0, 1.0),
+                    pts[0][1].clamp(0.0, 1.0),
+                    pts[1][0].clamp(0.0, 1.0),
+                    pts[1][1].clamp(0.0, 1.0),
+                ],
+                adj_p1: [
+                    pts[2][0].clamp(0.0, 1.0),
+                    pts[2][1].clamp(0.0, 1.0),
+                    pts[3][0].clamp(0.0, 1.0),
+                    pts[3][1].clamp(0.0, 1.0),
+                ],
+            })
+        }
         _ => None,
     }
 }
@@ -2336,7 +2426,7 @@ pub(crate) mod tests {
             ]
         );
 
-        assert_eq!(std::mem::size_of::<CanvasUniforms>(), 96);
+        assert_eq!(std::mem::size_of::<CanvasUniforms>(), 112);
         assert_eq!(std::mem::offset_of!(CanvasUniforms, viewport_size), 0);
         assert_eq!(std::mem::offset_of!(CanvasUniforms, camera_pan), 8);
         assert_eq!(std::mem::offset_of!(CanvasUniforms, camera_zoom), 16);
@@ -2354,6 +2444,8 @@ pub(crate) mod tests {
         assert_eq!(std::mem::offset_of!(CanvasUniforms, bg_tint), 64);
         assert_eq!(std::mem::offset_of!(CanvasUniforms, bg_tex_size), 80);
         assert_eq!(std::mem::offset_of!(CanvasUniforms, desk_gb), 88);
+        assert_eq!(std::mem::offset_of!(CanvasUniforms, impasto_light_dir), 96);
+        assert_eq!(std::mem::offset_of!(CanvasUniforms, _pad_light), 108);
         assert_eq!(
             parse_wgsl_struct_fields(CANVAS_COMPOSE_SHADER, "CanvasUniforms"),
             [
@@ -2374,6 +2466,8 @@ pub(crate) mod tests {
                 "bg_tint",
                 "bg_tex_size",
                 "desk_gb",
+                "impasto_light_dir",
+                "_pad_light",
             ]
         );
 
@@ -2566,6 +2660,7 @@ pub(crate) mod tests {
             },
             [256, 256],
             0.0,
+            impasto_light_dir_from_angles(230.0, 38.0),
         );
         let mut grid = TileGrid::new();
         for x in [40.0f32, 100.0, 160.0] {
@@ -2775,6 +2870,7 @@ pub(crate) mod tests {
             },
             [256, 256],
             0.0,
+            impasto_light_dir_from_angles(230.0, 38.0),
         );
 
         let (staging, rx) = render_canvas_to_rgba8(&device, &queue, &pipe);
@@ -2834,6 +2930,7 @@ pub(crate) mod tests {
             },
             [256, 256],
             0.0,
+            impasto_light_dir_from_angles(230.0, 38.0),
         );
 
         let (staging, rx) = render_canvas_to_rgba8(&device, &queue, &pipe);
@@ -2911,7 +3008,14 @@ pub(crate) mod tests {
             },
             Some((&bg_rgba, 16, 16)),
         );
-        pipe.update_uniforms(&queue, [256, 256], cam, [64, 64], 0.65);
+        pipe.update_uniforms(
+            &queue,
+            [256, 256],
+            cam,
+            [64, 64],
+            0.65,
+            impasto_light_dir_from_angles(230.0, 38.0),
+        );
         let (staging0, rx0) = render_canvas_to_rgba8(&device, &queue, &pipe);
         assert!(matches!(rx0.recv(), Ok(Ok(()))));
         let view0 = staging0.slice(..).get_mapped_range().unwrap();
@@ -2929,7 +3033,14 @@ pub(crate) mod tests {
             tint: [1.0, 1.0, 1.0, 1.0],
             tex_size: [16.0, 16.0],
         });
-        pipe.update_uniforms(&queue, [256, 256], cam, [64, 64], 0.65);
+        pipe.update_uniforms(
+            &queue,
+            [256, 256],
+            cam,
+            [64, 64],
+            0.65,
+            impasto_light_dir_from_angles(230.0, 38.0),
+        );
         let (staging1, rx1) = render_canvas_to_rgba8(&device, &queue, &pipe);
         assert!(matches!(rx1.recv(), Ok(Ok(()))));
         let view1 = staging1.slice(..).get_mapped_range().unwrap();
@@ -4121,5 +4232,186 @@ pub(crate) mod tests {
             corner_rot[3] > 0.9,
             "rotated square tip corner clipped: {corner_rot:?}"
         );
+    }
+
+    #[test]
+    fn group_blend_mode_clipping_nested_and_clipped_child_match_cpu() {
+        let Some((_guard, device, queue)) = create_headless_gpu() else {
+            eprintln!("skipping headless GPU test: no adapter");
+            return;
+        };
+        let mut pipe = PaintGpuPipeline::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            256,
+            256,
+            256,
+            256,
+        );
+
+        let coord = TileCoord { x: 0, y: 0 };
+        let fill_rect =
+            |grid: &mut TileGrid, x0: i32, y0: i32, x1: i32, y1: i32, rgba: [f32; 4]| {
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        grid.set_pixel(x, y, rgba);
+                    }
+                }
+            };
+
+        // Backdrop raster layer (solid light gray-blue).
+        let mut bg_grid = TileGrid::new();
+        fill_rect(&mut bg_grid, 0, 0, 128, 128, [0.8, 0.7, 0.6, 1.0]);
+        let mut bg = Layer::new_raster(LayerId(1), "BG");
+        bg.kind = LayerKind::Raster(bg_grid);
+
+        // Nested group inside outer group: tests depth >= 2 AND clipping INSIDE a group.
+        let mut inner_base_grid = TileGrid::new();
+        fill_rect(&mut inner_base_grid, 0, 0, 80, 80, [0.9, 0.4, 0.2, 1.0]);
+        let mut inner_base = Layer::new_raster(LayerId(2), "InnerBase");
+        inner_base.kind = LayerKind::Raster(inner_base_grid);
+
+        let mut inner_clip_grid = TileGrid::new();
+        fill_rect(&mut inner_clip_grid, 40, 0, 120, 80, [0.2, 0.8, 0.3, 1.0]);
+        let mut inner_clip = Layer::new_raster(LayerId(3), "InnerClip");
+        inner_clip.clipping_mask = true;
+        inner_clip.blend_mode = BlendMode::Normal;
+        inner_clip.opacity = 0.7;
+        inner_clip.kind = LayerKind::Raster(inner_clip_grid);
+
+        let inner_group = Layer::new_group(LayerId(4), "InnerGroup", vec![inner_base, inner_clip]);
+
+        let mut outer_group = Layer::new_group(LayerId(5), "OuterGroup", vec![inner_group]);
+        outer_group.blend_mode = BlendMode::Multiply;
+        outer_group.opacity = 0.8;
+
+        // Layer clipped onto the OUTER group.
+        let mut grp_clip_grid = TileGrid::new();
+        fill_rect(&mut grp_clip_grid, 0, 40, 128, 120, [0.1, 0.2, 0.9, 1.0]);
+        let mut grp_clip = Layer::new_raster(LayerId(6), "ClipOnGroup");
+        grp_clip.clipping_mask = true;
+        grp_clip.blend_mode = BlendMode::Screen;
+        grp_clip.opacity = 0.6;
+        grp_clip.kind = LayerKind::Raster(grp_clip_grid);
+
+        let mut doc = Document::new(256, 256).unwrap();
+        doc.layers = vec![bg, outer_group, grp_clip];
+        assert!(max_composite_scratch_depth(&doc.layers) >= 2);
+
+        let cpu_rgba = doc.flatten_rgba();
+        pipe.recomposite_document(&device, &queue, &mut doc, Some(&[coord]));
+
+        let composed = pipe.composed_tiles.get(&coord).unwrap();
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("grp_test_readback"),
+            size: TILE_BUFFER_BYTES,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        enc.copy_buffer_to_buffer(&composed.pixel_buf, 0, &readback, 0, TILE_BUFFER_BYTES);
+        queue.submit([enc.finish()]);
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let gpu_px: &[[f32; 4]] = bytemuck::cast_slice(&data);
+
+        // Check 4 quadrants:
+        // (10,10): InnerBase multiplied onto BG
+        // (50,10): InnerClip over InnerBase inside nested group, multiplied onto BG
+        // (50,50): ClipOnGroup screened onto nested group, multiplied onto BG
+        // (100,100): BG untouched outside group bounds
+        for &(x, y, label) in &[
+            (10usize, 10usize, "inner_base"),
+            (50, 10, "inner_clip_inside_group"),
+            (50, 50, "clip_on_outer_group"),
+            (100, 100, "outside_group"),
+        ] {
+            let g = gpu_px[y * TILE_SIZE as usize + x];
+            let c = cpu_rgba[y * 256 + x];
+            for ch in 0..4 {
+                assert!(
+                    (g[ch] - c[ch]).abs() < 0.02,
+                    "{label} ch {ch} mismatch: gpu={g:?} cpu={c:?}"
+                );
+            }
+        }
+        drop(data);
+        readback.unmap();
+    }
+
+    #[test]
+    fn tone_curve_adjustment_matches_cpu_on_gpu() {
+        let Some((_guard, device, queue)) = create_headless_gpu() else {
+            eprintln!("skipping headless GPU test: no adapter");
+            return;
+        };
+        let mut pipe = PaintGpuPipeline::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            256,
+            256,
+            256,
+            256,
+        );
+        let coord = TileCoord { x: 0, y: 0 };
+        let mut base_grid = TileGrid::new();
+        for x in 0..16i32 {
+            let v = x as f32 / 15.0;
+            base_grid.set_pixel(x, 0, [v, (1.0 - v) * 0.8, 0.25 + v * 0.5, 1.0]);
+        }
+        let mut base = Layer::new_raster(LayerId(1), "Base");
+        base.kind = LayerKind::Raster(base_grid);
+
+        let curve = ValueCorrection::ToneCurve {
+            points: vec![[0.0, 0.05], [0.3, 0.12], [0.7, 0.88], [1.0, 0.96]],
+        };
+        let mut adj = Layer::new_adjustment(LayerId(2), "Curves", curve);
+        adj.opacity = 0.85;
+
+        let mut doc = Document::new(256, 256).unwrap();
+        doc.layers = vec![base, adj];
+        let cpu_rgba = doc.flatten_rgba();
+        pipe.recomposite_document(&device, &queue, &mut doc, Some(&[coord]));
+
+        let composed = pipe.composed_tiles.get(&coord).unwrap();
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("curve_test_readback"),
+            size: TILE_BUFFER_BYTES,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        enc.copy_buffer_to_buffer(&composed.pixel_buf, 0, &readback, 0, TILE_BUFFER_BYTES);
+        queue.submit([enc.finish()]);
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let gpu_px: &[[f32; 4]] = bytemuck::cast_slice(&data);
+
+        for x in 0..16usize {
+            let g = gpu_px[x];
+            let c = cpu_rgba[x];
+            for ch in 0..4 {
+                assert!(
+                    (g[ch] - c[ch]).abs() < 0.02,
+                    "tone_curve x={x} ch={ch} mismatch: gpu={g:?} cpu={c:?}"
+                );
+            }
+        }
+        drop(data);
+        readback.unmap();
     }
 }

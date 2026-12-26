@@ -463,22 +463,32 @@ impl CollabClient {
                 let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(20)));
             }
 
-            if let Ok(bytes) = encode_client_msg(&init_msg) {
-                let _ = ws.send(Message::Binary(bytes.into()));
+            match encode_client_msg(&init_msg) {
+                Ok(bytes) => {
+                    let _ = ws.send(Message::Binary(bytes.into()));
+                }
+                Err(err) => {
+                    log::warn!("Collab initial message encode failed: {err}");
+                }
             }
 
             let mut running = true;
             while running {
                 while let Ok(cmd) = cmd_rx.try_recv() {
                     match cmd {
-                        WorkerCmd::Send(msg) => {
-                            if let Ok(bytes) = encode_client_msg(&msg)
-                                && ws.send(Message::Binary(bytes.into())).is_err()
-                            {
-                                running = false;
-                                break;
+                        WorkerCmd::Send(msg) => match encode_client_msg(&msg) {
+                            Ok(bytes) => {
+                                if ws.send(Message::Binary(bytes.into())).is_err() {
+                                    running = false;
+                                    break;
+                                }
                             }
-                        }
+                            Err(err) => {
+                                log::warn!(
+                                    "Collab outbound message dropped (encode failed): {err}"
+                                );
+                            }
+                        },
                         WorkerCmd::Stop => {
                             let _ = ws.close(None);
                             running = false;
@@ -491,13 +501,16 @@ impl CollabClient {
                 }
 
                 match ws.read() {
-                    Ok(Message::Binary(data)) => {
-                        if let Ok(srv) = decode_server_msg(&data)
-                            && ev_tx.send(CollabEvent::Server(srv)).is_err()
-                        {
-                            break;
+                    Ok(Message::Binary(data)) => match decode_server_msg(&data) {
+                        Ok(srv) => {
+                            if ev_tx.send(CollabEvent::Server(srv)).is_err() {
+                                break;
+                            }
                         }
-                    }
+                        Err(err) => {
+                            log::warn!("Collab inbound message dropped (decode failed): {err}");
+                        }
+                    },
                     Ok(Message::Close(_)) => {
                         let _ = ev_tx.send(CollabEvent::Disconnected {
                             reason: "Server closed connection".to_string(),

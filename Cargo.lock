@@ -98,7 +98,7 @@ dependencies = [
 
 [[package]]
 name = "anim_timeline"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "flate2",
  "layer_psd",
@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "app_shell"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anim_timeline",
  "brush_io",
@@ -304,7 +304,7 @@ dependencies = [
 
 [[package]]
 name = "brush_io"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "flate2",
  "image",
@@ -447,7 +447,7 @@ dependencies = [
 
 [[package]]
 name = "collab_proto"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anim_timeline",
  "flate2",
@@ -458,7 +458,7 @@ dependencies = [
 
 [[package]]
 name = "collab_server"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "collab_proto",
  "env_logger",
@@ -1513,7 +1513,7 @@ dependencies = [
 
 [[package]]
 name = "layer_psd"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "bytemuck",
  "glam",
@@ -2134,7 +2134,7 @@ dependencies = [
 
 [[package]]
 name = "paint_core"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "bytemuck",
  "glam",
@@ -2144,7 +2144,7 @@ dependencies = [
 
 [[package]]
 name = "paint_pigment"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "bytemuck",
 ]
@@ -2532,7 +2532,7 @@ dependencies = [
 
 [[package]]
 name = "rulers_3d"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "bytemuck",
  "flate2",
@@ -3118,7 +3118,7 @@ dependencies = [
 
 [[package]]
 name = "tools_engine"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "fontdue",
  "glam",

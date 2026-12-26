@@ -15,7 +15,7 @@ struct CanvasUniforms {
     is_srgb_surface: u32,
     camera_cos_rot: f32,
     camera_sin_rot: f32,
-    // Phase C.2 canvas background (96-byte block; matches app_shell's
+    // Phase C.2 canvas background (112-byte block; matches app_shell's
     // `CanvasUniforms` repr(C) layout exactly).
     bg_mode: u32,        // 0 = checkerboard paper, 1 = solid tint, 2 = tiled texture
     bg_tile_scale: f32,  // canvas pixels per texture repeat (tiled mode)
@@ -23,7 +23,9 @@ struct CanvasUniforms {
     desk_r: f32,         // workspace desk linear red channel (aligns bg_tint to 16B)
     bg_tint: vec4<f32>,  // linear-RGBA solid tint / texture tint
     bg_tex_size: vec2<f32>, // tiled texture pixel dimensions
-    desk_gb: vec2<f32>,  // workspace desk linear green/blue channels (rounds block to 96B)
+    desk_gb: vec2<f32>,  // workspace desk linear green/blue channels (96B)
+    impasto_light_dir: vec3<f32>, // unit directional light vector for impasto & paper tooth
+    _pad_light: f32,     // rounds block to 112B
 }
 
 @group(0) @binding(0) var<uniform> uniforms: CanvasUniforms;
@@ -191,6 +193,7 @@ fn fs_tile(in: TileVertexOut) -> @location(0) vec4<f32> {
         uniforms.bg_mode == 2u
     );
     if uniforms.impasto_strength > 0.0 || bg_strength > 0.0 {
+        let light_dir = normalize(uniforms.impasto_light_dir);
         let right = clamp(coord + vec2<i32>(1, 0), vec2<i32>(0), vec2<i32>(ts - 1));
         let down = clamp(coord + vec2<i32>(0, 1), vec2<i32>(0), vec2<i32>(ts - 1));
         let h_c = textureLoad(tile_medium, coord, 0).y;
@@ -214,12 +217,11 @@ fn fs_tile(in: TileVertexOut) -> @location(0) vec4<f32> {
             dh_dx = dh_dx + gx * bg_gain;
             dh_dy = dh_dy + gy * bg_gain;
             let bg_n = normalize(vec3<f32>(gx * 4.0, gy * 4.0, 1.0));
-            let slope_light = (bg_n.x * -0.51 + bg_n.y * -0.61) * 0.24 * min(bg_strength, 2.0);
+            let slope_light = (bg_n.x * light_dir.x + bg_n.y * light_dir.y) * 0.24 * min(bg_strength, 2.0);
             let cavity = (b_c - 0.5) * 0.14 * min(bg_strength, 1.6);
             bg_relief = (slope_light + cavity) * cushion;
         }
         let normal = normalize(vec3<f32>(dh_dx, dh_dy, 1.0));
-        let light_dir = normalize(vec3<f32>(-0.5, -0.6, 0.62));
         let shade = clamp(0.85 + dot(normal, light_dir) * 0.25 + bg_relief, 0.52, 1.42);
         rgb = rgb * shade;
     }

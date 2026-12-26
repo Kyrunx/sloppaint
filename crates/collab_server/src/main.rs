@@ -125,7 +125,10 @@ fn parse_args() -> CliArgs {
 }
 
 async fn handle_client(stream: TcpStream, addr: SocketAddr, registry: Arc<Mutex<RoomRegistry>>) {
-    let ws = match tokio_tungstenite::accept_async(stream).await {
+    let mut ws_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+    ws_config.max_message_size = Some(collab_proto::MAX_SNAPSHOT_BYTES);
+    ws_config.max_frame_size = Some(collab_proto::MAX_SNAPSHOT_BYTES);
+    let ws = match tokio_tungstenite::accept_async_with_config(stream, Some(ws_config)).await {
         Ok(ws) => ws,
         Err(err) => {
             log::debug!("WebSocket handshake failed from {addr}: {err}");

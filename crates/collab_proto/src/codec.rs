@@ -30,7 +30,7 @@ pub fn encode_client_msg(msg: &ClientMsg) -> Result<Vec<u8>, CollabProtoError> {
             snapshot_bytes,
         } => {
             if snapshot_bytes.len() > MAX_SNAPSHOT_BYTES {
-                return Err(CollabProtoError::PayloadTooLarge("snapshot exceeds 16 MiB"));
+                return Err(CollabProtoError::PayloadTooLarge("snapshot exceeds 64 MiB"));
             }
             w.push(1);
             write_str(&mut w, display_name)?;
@@ -52,7 +52,7 @@ pub fn encode_client_msg(msg: &ClientMsg) -> Result<Vec<u8>, CollabProtoError> {
             let mut body = Vec::new();
             encode_op(&mut body, op)?;
             if body.len() > MAX_OP_BYTES {
-                return Err(CollabProtoError::PayloadTooLarge("op exceeds 512 KiB"));
+                return Err(CollabProtoError::PayloadTooLarge("op exceeds 4 MiB"));
             }
             w.extend_from_slice(&body);
         }
@@ -208,7 +208,7 @@ pub fn encode_server_msg(msg: &ServerMsg) -> Result<Vec<u8>, CollabProtoError> {
             snapshot_bytes,
         } => {
             if snapshot_bytes.len() > MAX_SNAPSHOT_BYTES {
-                return Err(CollabProtoError::PayloadTooLarge("snapshot exceeds 16 MiB"));
+                return Err(CollabProtoError::PayloadTooLarge("snapshot exceeds 64 MiB"));
             }
             w.push(2);
             w.extend_from_slice(&code.0);
@@ -1125,5 +1125,25 @@ mod tests {
         };
         let sbytes = encode_server_msg(&srv).unwrap();
         assert_eq!(decode_server_msg(&sbytes).unwrap(), srv);
+    }
+
+    #[test]
+    fn large_tile_delta_above_512k_round_trips() {
+        let big_payload = vec![0xABu8; 700 * 1024];
+        let msg = ClientMsg::SubmitOp {
+            op: CollabOp::TileDelta {
+                frame: 0,
+                layer_id: 42,
+                patches: vec![TilePatchWire {
+                    coord: TileCoord { x: 1, y: -2 },
+                    kind: 2,
+                    deflated_payload: big_payload,
+                }],
+            },
+        };
+        let encoded = encode_client_msg(&msg).unwrap();
+        assert!(encoded.len() > 512 * 1024);
+        let decoded = decode_client_msg(&encoded).unwrap();
+        assert_eq!(decoded, msg);
     }
 }

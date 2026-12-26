@@ -9,10 +9,12 @@ pub(crate) mod binio;
 pub mod error;
 pub mod export;
 pub mod gif;
+pub mod mp4;
 pub mod onion_skin;
 pub mod project;
 pub mod project_3d;
 pub(crate) mod project_v2;
+pub mod timelapse;
 pub mod timeline;
 
 pub use aseprite::{ImportedAseprite, load_aseprite_file};
@@ -24,6 +26,7 @@ pub use export::{
     encode_rgba8_png, export_3d_png_sequence, export_3d_turntable_gif, export_layers_zip,
     export_png_sequence, render_per_frame_animation_frames,
 };
+pub use mp4::{encode_mp4_h264, export_mp4_file};
 pub use onion_skin::{
     OnionSkinConfig, OnionSlice, OnionStepMode, compute_onion_slices, render_clean_frame_rgba,
     render_frame_with_onion_skin,
@@ -36,6 +39,7 @@ pub use project_3d::{
     Slop3dProject, decode_slop3d_project, encode_slop3d_project, load_slop3d_project,
     save_slop3d_project,
 };
+pub use timelapse::{TimelapseConfig, TimelapseRecorder};
 pub use timeline::{
     AnimCel, AnimTrack, AudioCueMarker, FrameTag, PlaybackLoopMode, PlaybackState, Timeline,
 };

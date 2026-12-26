@@ -63,10 +63,14 @@ pub enum DialogKind {
     OpenRefPanel,
     /// Save a `.sloppanel` PureRef-style reference board.
     SaveRefPanel,
+    /// Save a recorded timelapse as a pure-Rust H.264 `.mp4`.
+    SaveTimelapseMp4,
+    /// Save a recorded timelapse as an animated `.gif`.
+    SaveTimelapseGif,
 }
 
 /// Complete list of every [`DialogKind`] variant for exhaustive parity checks and spec lookup.
-pub const ALL_DIALOG_KINDS: [DialogKind; 26] = [
+pub const ALL_DIALOG_KINDS: [DialogKind; 28] = [
     DialogKind::OpenBrush,
     DialogKind::PickBrushDir,
     DialogKind::OpenPsd,
@@ -93,6 +97,8 @@ pub const ALL_DIALOG_KINDS: [DialogKind; 26] = [
     DialogKind::SaveBrushPack,
     DialogKind::OpenRefPanel,
     DialogKind::SaveRefPanel,
+    DialogKind::SaveTimelapseMp4,
+    DialogKind::SaveTimelapseGif,
 ];
 
 /// Picker interaction mode encoded in [`DialogSpec`].
@@ -130,6 +136,7 @@ const EXT_ZIP: &[&str] = &["zip"];
 const EXT_MODEL_3D: &[&str] = &["obj", "fbx"];
 const EXT_3DSLOP: &[&str] = &["3dslop"];
 const EXT_GIF: &[&str] = &["gif"];
+const EXT_MP4: &[&str] = &["mp4"];
 const EXT_FONT: &[&str] = &["ttf", "otf", "ttc", "otc"];
 const EXT_NONE: &[&str] = &[];
 
@@ -393,6 +400,26 @@ const SPEC_SAVE_REF_PANEL: DialogSpec = DialogSpec {
     android_id: 25,
     java_const: "KIND_SAVE_REF_PANEL",
 };
+const SPEC_SAVE_TIMELAPSE_MP4: DialogSpec = DialogSpec {
+    kind: DialogKind::SaveTimelapseMp4,
+    mode: DialogMode::SaveFile,
+    title: "Export Timelapse MP4",
+    filter_label: "MP4 Video",
+    extensions: EXT_MP4,
+    default_name: "timelapse.mp4",
+    android_id: 26,
+    java_const: "KIND_SAVE_TIMELAPSE_MP4",
+};
+const SPEC_SAVE_TIMELAPSE_GIF: DialogSpec = DialogSpec {
+    kind: DialogKind::SaveTimelapseGif,
+    mode: DialogMode::SaveFile,
+    title: "Export Timelapse GIF",
+    filter_label: "GIF Animation",
+    extensions: EXT_GIF,
+    default_name: "timelapse.gif",
+    android_id: 27,
+    java_const: "KIND_SAVE_TIMELAPSE_GIF",
+};
 
 /// Validation error returned when a picked file/directory fails the [`DialogSpec`] contract.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -471,6 +498,8 @@ impl DialogKind {
             Self::SaveBrushPack => &SPEC_SAVE_BRUSH_PACK,
             Self::OpenRefPanel => &SPEC_OPEN_REF_PANEL,
             Self::SaveRefPanel => &SPEC_SAVE_REF_PANEL,
+            Self::SaveTimelapseMp4 => &SPEC_SAVE_TIMELAPSE_MP4,
+            Self::SaveTimelapseGif => &SPEC_SAVE_TIMELAPSE_GIF,
         }
     }
 
@@ -1121,9 +1150,14 @@ mod tests {
             .map(|k| k.spec().android_id)
             .max()
             .unwrap_or(0);
+        let max_expected_name = ALL_DIALOG_KINDS
+            .iter()
+            .find(|k| k.spec().android_id == max_expected)
+            .map(|k| k.spec().java_const)
+            .unwrap_or("");
         assert!(
             java_src.contains(&format!("MAX_DIALOG_KIND = {max_expected}"))
-                || java_src.contains("MAX_DIALOG_KIND = KIND_SAVE_REF_PANEL"),
+                || java_src.contains(&format!("MAX_DIALOG_KIND = {max_expected_name}")),
             "SlopPaintActivity.java MAX_DIALOG_KIND must match max android_id ({max_expected})"
         );
 

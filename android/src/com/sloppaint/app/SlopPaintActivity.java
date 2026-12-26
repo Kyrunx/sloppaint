@@ -41,7 +41,9 @@ public class SlopPaintActivity extends NativeActivity {
     private static final int KIND_SAVE_BRUSH_PACK = 23;
     private static final int KIND_OPEN_REF_PANEL = 24;
     private static final int KIND_SAVE_REF_PANEL = 25;
-    private static final int MAX_DIALOG_KIND = KIND_SAVE_REF_PANEL;
+    private static final int KIND_SAVE_TIMELAPSE_MP4 = 26;
+    private static final int KIND_SAVE_TIMELAPSE_GIF = 27;
+    private static final int MAX_DIALOG_KIND = KIND_SAVE_TIMELAPSE_GIF;
     private static final int KIND_PICK_BRUSH_DIR = 1;
     private static final int KIND_OPEN_PSD = 2;
     private static final int KIND_SAVE_PSD = 3;
@@ -268,10 +270,18 @@ public class SlopPaintActivity extends NativeActivity {
                 i.putExtra(Intent.EXTRA_TITLE, title);
                 return i;
             }
-            case KIND_SAVE_GIF: {
+            case KIND_SAVE_GIF:
+            case KIND_SAVE_TIMELAPSE_GIF: {
                 Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
                 i.addCategory(Intent.CATEGORY_OPENABLE);
                 i.setType("image/gif");
+                i.putExtra(Intent.EXTRA_TITLE, title);
+                return i;
+            }
+            case KIND_SAVE_TIMELAPSE_MP4: {
+                Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                i.addCategory(Intent.CATEGORY_OPENABLE);
+                i.setType("video/mp4");
                 i.putExtra(Intent.EXTRA_TITLE, title);
                 return i;
             }
@@ -381,7 +391,9 @@ public class SlopPaintActivity extends NativeActivity {
                 || kindId == KIND_SAVE_GIF
                 || kindId == KIND_SAVE_BRUSH
                 || kindId == KIND_SAVE_BRUSH_PACK
-                || kindId == KIND_SAVE_REF_PANEL) {
+                || kindId == KIND_SAVE_REF_PANEL
+                || kindId == KIND_SAVE_TIMELAPSE_MP4
+                || kindId == KIND_SAVE_TIMELAPSE_GIF) {
                 int id = importSeq.getAndIncrement();
                 File exportDir = new File(getCacheDir(), "saf_export/" + id);
                 if (!exportDir.mkdirs() && !exportDir.isDirectory()) {
@@ -629,7 +641,10 @@ public class SlopPaintActivity extends NativeActivity {
             case KIND_SAVE_3D_RENDER_PNG:
                 return name + ".png";
             case KIND_SAVE_GIF:
+            case KIND_SAVE_TIMELAPSE_GIF:
                 return name + ".gif";
+            case KIND_SAVE_TIMELAPSE_MP4:
+                return name + ".mp4";
             case KIND_OPEN_ASEPRITE:
                 return name + ".aseprite";
             case KIND_OPEN_3DSLOP:
@@ -677,6 +692,10 @@ public class SlopPaintActivity extends NativeActivity {
                 return "artwork.png";
             case KIND_SAVE_GIF:
                 return "turntable.gif";
+            case KIND_SAVE_TIMELAPSE_MP4:
+                return "timelapse.mp4";
+            case KIND_SAVE_TIMELAPSE_GIF:
+                return "timelapse.gif";
             case KIND_OPEN_ASEPRITE:
                 return "sprite.aseprite";
             case KIND_OPEN_MODEL_3D:

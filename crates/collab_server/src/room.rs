@@ -420,12 +420,30 @@ impl RoomRegistry {
                         tx: tx.clone(),
                     },
                 );
+                let active_frame = room.active_frame;
+                let mode = room.mode;
+                // Snapshot prior ops BEFORE recording this guest's own AddRaster so the joining
+                // guest doesn't receive a redundant self-AddRaster after RoomJoined.
+                let pending_ops = room.ops_since_snapshot_log.clone();
+                let seq = room.seq;
+                // Record the guest's layer creation in the replay log so later-joining guests
+                // create this layer before replaying any TileDelta ops painted on it.
+                room.seq = room.seq.saturating_add(1);
+                let add_layer_op = CollabOp::Layer {
+                    frame: active_frame,
+                    cmd: CollabLayerCmd::AddRaster {
+                        id: assigned_layer,
+                        name: format!("{clean_name}'s Layer"),
+                    },
+                };
+                if room.ops_since_snapshot_log.len() >= 1024 {
+                    room.ops_since_snapshot_log.remove(0);
+                }
+                room.ops_since_snapshot_log
+                    .push((room.seq, pid, add_layer_op));
                 let peers_snapshot = room.peer_list();
                 let ownership_snapshot = room.ownership.clone();
                 let snapshot_bytes = room.snapshot_bytes.clone();
-                let active_frame = room.active_frame;
-                let seq = room.seq;
-                let mode = room.mode;
 
                 room.broadcast(
                     &ServerMsg::PeerJoined {
@@ -436,7 +454,6 @@ impl RoomRegistry {
                 );
                 room.send_to(room.host_id(), ServerMsg::RequestSnapshot);
 
-                let pending_ops = room.ops_since_snapshot_log.clone();
                 let _ = tx.send(ServerMsg::RoomJoined {
                     code: room.code,
                     peer_id: pid,
@@ -482,7 +499,7 @@ impl RoomRegistry {
                 room.ops_since_snapshot = room.ops_since_snapshot.saturating_add(1);
                 room.last_activity = now;
                 self.stats.record_op(now);
-                if room.ops_since_snapshot_log.len() >= 256 {
+                if room.ops_since_snapshot_log.len() >= 1024 {
                     room.ops_since_snapshot_log.remove(0);
                 }
                 room.ops_since_snapshot_log
@@ -773,7 +790,7 @@ mod tests {
         );
         assert!(matches!(
             host_rx.try_recv().unwrap(),
-            ServerMsg::OpBroadcast { seq: 1, .. }
+            ServerMsg::OpBroadcast { seq: 2, .. }
         ));
 
         // Late-joining guest receives pending ops recorded since the last snapshot.
@@ -791,11 +808,15 @@ mod tests {
         );
         assert!(matches!(
             late_rx.try_recv().unwrap(),
-            ServerMsg::RoomJoined { seq: 1, .. }
+            ServerMsg::RoomJoined { seq: 2, .. }
         ));
         assert!(matches!(
             late_rx.try_recv().unwrap(),
             ServerMsg::OpBroadcast { seq: 1, .. }
+        ));
+        assert!(matches!(
+            late_rx.try_recv().unwrap(),
+            ServerMsg::OpBroadcast { seq: 2, .. }
         ));
     }
 
@@ -910,5 +931,107 @@ mod tests {
         assert!(reg.limiter.is_limited(ip, now));
         reg.clear_rate_limits();
         assert!(!reg.limiter.is_limited(ip, now));
+    }
+
+    #[test]
+    fn late_joining_guest_receives_prior_guest_layer_before_tile_delta() {
+        let mut reg = RoomRegistry::new(ServerConfig::default());
+        let now = Instant::now();
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+
+        let (host_tx, mut host_rx) = mpsc::unbounded_channel();
+        let mut host_mem = None;
+        reg.handle_message(
+            ClientMsg::CreateRoom {
+                display_name: "Host".to_string(),
+                mode: CollabMode::Canvas2D,
+                active_frame: 0,
+                existing_layer_ids: vec![1],
+                snapshot_bytes: vec![1, 2, 3],
+            },
+            &mut host_mem,
+            &host_tx,
+            ip,
+            now,
+        );
+        let code = match host_rx.try_recv().unwrap() {
+            ServerMsg::RoomCreated { code, .. } => code,
+            other => panic!("expected RoomCreated, got {other:?}"),
+        };
+
+        // Guest A joins and paints on their assigned layer.
+        let (ga_tx, mut ga_rx) = mpsc::unbounded_channel();
+        let mut ga_mem = None;
+        reg.handle_message(
+            ClientMsg::JoinRoom {
+                code,
+                display_name: "Alice".to_string(),
+            },
+            &mut ga_mem,
+            &ga_tx,
+            ip,
+            now,
+        );
+        let ga_layer = match ga_rx.try_recv().unwrap() {
+            ServerMsg::RoomJoined {
+                assigned_layer_id, ..
+            } => assigned_layer_id.unwrap(),
+            other => panic!("expected RoomJoined, got {other:?}"),
+        };
+        reg.handle_message(
+            ClientMsg::SubmitOp {
+                op: CollabOp::TileDelta {
+                    frame: 0,
+                    layer_id: ga_layer,
+                    patches: Vec::new(),
+                },
+            },
+            &mut ga_mem,
+            &ga_tx,
+            ip,
+            now,
+        );
+
+        // Guest B joins before host refreshes snapshot.
+        let (gb_tx, mut gb_rx) = mpsc::unbounded_channel();
+        let mut gb_mem = None;
+        reg.handle_message(
+            ClientMsg::JoinRoom {
+                code,
+                display_name: "Bob".to_string(),
+            },
+            &mut gb_mem,
+            &gb_tx,
+            ip,
+            now,
+        );
+        assert!(matches!(
+            gb_rx.try_recv().unwrap(),
+            ServerMsg::RoomJoined { .. }
+        ));
+        let mut saw_add = false;
+        let mut saw_delta_after_add = false;
+        while let Ok(msg) = gb_rx.try_recv() {
+            if let ServerMsg::OpBroadcast { op, .. } = msg {
+                match op {
+                    CollabOp::Layer {
+                        cmd: CollabLayerCmd::AddRaster { id, .. },
+                        ..
+                    } if id == ga_layer => saw_add = true,
+                    CollabOp::TileDelta { layer_id, .. } if layer_id == ga_layer && saw_add => {
+                        saw_delta_after_add = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            saw_add,
+            "late joiner must receive AddRaster for prior guest"
+        );
+        assert!(
+            saw_delta_after_add,
+            "TileDelta must replay after AddRaster for prior guest layer"
+        );
     }
 }

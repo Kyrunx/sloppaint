@@ -1,8 +1,8 @@
 # PHASE_STATE.md
 
-- **Current Phase:** Release `v1.2.0` — Multiplayer/Collab Mode, Embedded HTML WebUI Server, `.3dslop` v3 Compression & Android Clipboard
-- **Current Batch:** `v1.2.0` (6-hex room codes, sandboxed `collab_server` + WebUI with live WS bind/URL rebind, `collab_proto`, `.3dslop` v3, top-bar cleanup, Android clipboard bridge)
-- **Last Clean Commit:** `475a6a9` → releasing `v1.2.0`
+- **Current Phase:** Release `v1.2.1` — Timelapse MP4/GIF, Group Blend/Clip, Gradient Curves, Impasto Light Angle, Launcher Previews & Collab Sync Fixes
+- **Current Batch:** `v1.2.1` (pure-Rust H.264 MP4 + GIF timelapse, group blending/clipping stack, ToneCurve gradient curves, adjustable impasto lighting, async `.slop`/`.3dslop` launcher previews, chunked collab sync, `README.md`)
+- **Last Clean Commit:** `903d3b7` → releasing `v1.2.1`
 
 ## Completed Foundation (Phases 0–7)
 - [x] **Phases 0–7:** Workspace crates (`paint_core`, `paint_pigment`, `brush_io`, `tools_engine`, `layer_psd`, `anim_timeline`, `rulers_3d`, `app_shell`), Kubelka-Munk 8-band mixer, core tools + undo, `.abr`/`.sut`/`.psd`, timeline, perspective rulers + `.obj`/`.fbx` bone posing, and 5-platform shell.
@@ -59,7 +59,9 @@
 
 ## Active Blockers & Next Action
 - **Blockers:** None.
-- **Next command / batch:** Studio Feature Pass verified clean (`./scripts/validate_shaders.sh`, `cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace`: 292 passed / 0 failed / 1 ignored).
+- **Next command / batch:** Timelapse Mode (pure-Rust H.264 MP4 + GIF export) verified clean (`cargo fmt --all`, `clippy -D warnings`, `cargo test --workspace`: 342 passed / 0 failed / 1 ignored, `ffprobe`/`ffmpeg` decode clean).
+- **Note:** Timelapse pass locked contracts: `anim_timeline::{mp4::{encode_mp4_h264, export_mp4_file}, timelapse::{TimelapseConfig, TimelapseRecorder}}`; `DialogKind::{SaveTimelapseMp4, SaveTimelapseGif}` (`ALL_DIALOG_KINDS` len 28, Android SAF `KIND_SAVE_TIMELAPSE_MP4 = 26` / `KIND_SAVE_TIMELAPSE_GIF = 27`); `app_shell::studio_state::{TimelapseUiSnapshot, ViewChrome::show_timelapse_window}`.
+- **Note:** Collab/Groups/Curves/Impasto/Previews pass locked contracts: `collab_proto::{MAX_OP_BYTES (4 MiB), MAX_SNAPSHOT_BYTES (64 MiB)}`; `collab_server` 64 MiB WS limits + 1024-op replay log recording guest `AddRaster` prior to `pending_ops`; `app_shell::editor_state::chunk_tile_patches`; `app_shell::paint_gpu::{ScratchTileBuffers, max_composite_scratch_depth, impasto_light_dir_from_angles}` (`CanvasUniforms` 112 B w/ `impasto_light_dir` + `_pad_light`, `layer_composite.wgsl` `adj_kind=4` `ToneCurve`); `app_shell::studio_state::{AdjustmentDraft::curve_points, StudioState::{impasto_light_angle_deg, impasto_light_elevation_deg, launcher_previews}}`; `app_shell::launcher_previews::{PreviewKind, LauncherPreviewCache, generate_project_preview_rgba}`.
 - **Note:** Studio Feature Pass locked contracts: `paint_core::MAX_PAPER_TOOTH` (`2.0`); `canvas_compose.wgsl` group-0 `bg_texture`/`bg_sampler` (bindings 1/2) height-map impasto solver in `fs_tile` + `CanvasUniforms::{desk_r, desk_gb}`; `brush_io::{export_brush_bytes, export_brush_file, export_brush_pack_bytes, export_brush_pack_file, export_procreate_brush_bytes, export_procreate_brushset_bytes, TipBitmap::encode_grayscale_png}`; `DialogKind::{SaveBrush, SaveBrushPack}` (`ALL_DIALOG_KINDS` len 24, Android SAF `KIND_SAVE_BRUSH = 22` / `KIND_SAVE_BRUSH_PACK = 23`); `Camera2D::fit_document_with_margin`; `app_shell::studio_state::{FitScreenMode, ThemePreset, StudioTheme, StudioPreferences, PreferencesTab}`.
 - **Note:** Batch 13 locked contracts: `scripts/release_common.sh` (`read_workspace_version`, `version_to_code`, `verify_or_sync_versions`, `copy_license_notices`), `packaging/licenses/{OFL-1.1.txt,UFL-1.0.txt,LICENSE-Hack.txt,LICENSE-egui-icons-MIT.txt,README-egui-icons.txt}`, `scripts/package_releases.sh` (`--targets`, `--ios-mode`, `SLOPPAINT_WIN_LIBS` hard-error, `sha256sum -c`), `scripts/build_android_apk.sh` (`--release` `ANDROID_KEYSTORE` guard, `-Wl,-z,max-page-size=16384`, `zipalign -P 16`).
 - **Note:** Batch 11 locked contracts: `layer_psd::{blend_clipped_pixel, apply_adjustment_to_buffer (internal)}`, `paint_core::CanvasBackground::sanitized`, `app_shell::ref_3d_gpu::Ref3dGpuPipeline::upload_mesh` (removed unused `_queue`), `crates/app_shell/shaders/layer_composite.wgsl` (`adj_kind=3` `HueSaturation`), `scripts/validate_shaders.sh` (`naga`).

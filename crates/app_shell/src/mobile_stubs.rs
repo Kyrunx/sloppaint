@@ -1438,6 +1438,8 @@ mod tests {
             DialogKind::SaveBrushPack,
             DialogKind::OpenRefPanel,
             DialogKind::SaveRefPanel,
+            DialogKind::SaveTimelapseMp4,
+            DialogKind::SaveTimelapseGif,
         ];
         for kind in all {
             let id = dialog_kind_to_android_id(kind);
@@ -1453,7 +1455,9 @@ mod tests {
         assert!(java_src.contains("KIND_SAVE_BRUSH_PACK = 23;"));
         assert!(java_src.contains("KIND_OPEN_REF_PANEL = 24;"));
         assert!(java_src.contains("KIND_SAVE_REF_PANEL = 25;"));
-        assert!(java_src.contains("MAX_DIALOG_KIND = KIND_SAVE_REF_PANEL;"));
+        assert!(java_src.contains("KIND_SAVE_TIMELAPSE_MP4 = 26;"));
+        assert!(java_src.contains("KIND_SAVE_TIMELAPSE_GIF = 27;"));
+        assert!(java_src.contains("MAX_DIALOG_KIND = KIND_SAVE_TIMELAPSE_GIF;"));
         assert!(java_src.contains("requestCode > REQUEST_BASE + MAX_DIALOG_KIND"));
         assert!(
             java_src.contains("case KIND_OPEN_FONT_FILE:\n                return name + \".ttf\";")

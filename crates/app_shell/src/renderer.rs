@@ -632,6 +632,10 @@ impl Renderer {
             self.editor.camera,
             [doc_w, doc_h],
             self.editor.studio.impasto_strength,
+            crate::paint_gpu::impasto_light_dir_from_angles(
+                self.editor.studio.impasto_light_angle_deg,
+                self.editor.studio.impasto_light_elevation_deg,
+            ),
         );
 
         let pixels_per_point = full_output.pixels_per_point;
