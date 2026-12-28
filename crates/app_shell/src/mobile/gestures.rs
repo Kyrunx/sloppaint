@@ -2,14 +2,12 @@
 
 use std::collections::HashMap;
 
-#[cfg(target_os = "android")]
-use winit::event::DeviceId;
 use winit::event::{Force, Touch, TouchPhase};
 
 #[cfg(target_os = "android")]
 use super::android_jni::{
     ANDROID_ORIENT_RAD_BITS, ANDROID_TILT_ACTIVE, ANDROID_TILT_RAD_BITS,
-    query_android_input_device_is_stylus,
+    parse_winit_android_device_id, query_android_input_device_is_stylus,
 };
 
 /// Unified normalized stylus telemetry extracted from Android `MotionEvent`, iOS `UITouch`,

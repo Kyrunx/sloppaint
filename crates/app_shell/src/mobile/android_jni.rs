@@ -454,7 +454,7 @@ pub(super) fn parse_android_device_id_str(s: &str) -> Option<i32> {
 }
 
 #[cfg(target_os = "android")]
-fn parse_winit_android_device_id(device_id: &DeviceId) -> Option<i32> {
+pub(super) fn parse_winit_android_device_id(device_id: &DeviceId) -> Option<i32> {
     let s = format!("{device_id:?}");
     parse_android_device_id_str(&s)
 }
