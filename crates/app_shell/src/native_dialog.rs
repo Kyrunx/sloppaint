@@ -622,7 +622,7 @@ fn run_native_dialog(kind: DialogKind, default_name: &str) -> Result<Option<Path
     }
     #[cfg(target_os = "android")]
     {
-        crate::mobile_stubs::run_android_native_dialog(kind, default_name)
+        crate::mobile::run_android_native_dialog(kind, default_name)
     }
     #[cfg(not(any(
         target_os = "linux",

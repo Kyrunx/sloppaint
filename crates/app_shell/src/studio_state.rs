@@ -2742,7 +2742,7 @@ impl StudioState {
 
     /// Opens the built-in file explorer/save dialog (used on Android/iOS or when desktop pickers are missing).
     pub fn open_inapp_file_browser(&mut self, kind: DialogKind, default_name: &str) {
-        let fallback_dir = crate::mobile_stubs::preferred_app_data_dir()
+        let fallback_dir = crate::mobile::preferred_app_data_dir()
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("/sdcard"));
         let p = PathBuf::from(default_name.trim());

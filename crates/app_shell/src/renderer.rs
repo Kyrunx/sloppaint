@@ -588,7 +588,7 @@ impl Renderer {
             });
             if wants_paste
                 && !has_paste
-                && let Some(text) = crate::mobile_stubs::get_system_clipboard_text()
+                && let Some(text) = crate::mobile::get_system_clipboard_text()
             {
                 raw_input.events.push(egui::Event::Paste(text));
             }
@@ -610,7 +610,7 @@ impl Renderer {
         #[cfg(target_os = "android")]
         for cmd in &full_output.platform_output.commands {
             if let egui::OutputCommand::CopyText(text) = cmd {
-                crate::mobile_stubs::set_system_clipboard_text(text);
+                crate::mobile::set_system_clipboard_text(text);
             }
         }
         egui_state.handle_platform_output(window, full_output.platform_output);

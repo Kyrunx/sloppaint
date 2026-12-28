@@ -2,8 +2,8 @@
 //! renderer + `egui` UI overlay.
 //!
 //! Desktop entry point: [`run_desktop`].
-//! Mobile entry points: [`mobile_stubs::android_main`] (Android) and
-//! [`mobile_stubs::run_ios`] (iOS).
+//! Mobile entry points: [`mobile::android_main`] (Android) and
+//! [`mobile::run_ios`] (iOS).
 
 pub mod app_icon;
 pub mod collab;
@@ -11,7 +11,7 @@ pub(crate) mod editor_state;
 pub(crate) mod gpu_shell;
 pub(crate) mod history;
 pub mod launcher_previews;
-pub mod mobile_stubs;
+pub mod mobile;
 pub mod native_dialog;
 pub mod paint_gpu;
 pub mod profiling;
@@ -32,7 +32,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
-use crate::mobile_stubs::{GestureOutput, TouchGestureRecognizer};
+use crate::mobile::{GestureOutput, TouchGestureRecognizer};
 use crate::renderer::Renderer;
 use crate::studio_state::ImeTracker;
 
