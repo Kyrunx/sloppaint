@@ -13,6 +13,7 @@
     <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-43aa8b?style=flat-square" alt="License" />
   </p>
   <p>
+    <a href="#showcase">Showcase</a> ·
     <a href="#features">Features</a> ·
     <a href="#architecture">Architecture</a> ·
     <a href="#building-from-source">Building</a> ·
@@ -21,6 +22,20 @@
     <a href="#license">License</a>
   </p>
 </div>
+
+---
+
+## Showcase
+
+| Kubelka-Munk Wet Mixing & Impasto Lighting | 3D Texture Painting & Reference Mannequin |
+| :---: | :---: |
+| ![Kubelka-Munk wet mixing and impasto lighting](docs/media/wet-paint-impasto.png) | ![3D texture painting and reference mannequin](docs/media/3d-texture-painting.png) |
+| *8-band spectral pigment mixing with real-time directional impasto relief* | *Paint directly onto `.obj`/`.fbx` meshes with FK/IK posing and AO* |
+
+| 2D Frame Animation & Pure-Rust Timelapse | Real-Time Multiplayer Collab & Admin WebUI |
+| :---: | :---: |
+| ![2D frame animation and timelapse](docs/media/animation-timelapse.gif) | ![Multiplayer collab and admin WebUI](docs/media/multiplayer-collab.png) |
+| *Timeline holds, onion skinning, and streaming pure-Rust MP4/GIF export* | *6-hex room codes, layer ownership, chunked sync, and authenticated admin UI* |
 
 ---
 

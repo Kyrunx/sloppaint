@@ -23,4 +23,4 @@ Thin SwiftPM wrapper around [`app_shell`](../crates/app_shell) calling `sloppain
    ```
 2. Open `ios/Package.swift` in Xcode or generate an Xcode wrapper pointing at `Frameworks/AppShellFFI.xcframework`, then build/run from Xcode or **SweetPad** inside VS Code/Cursor.
 
-> **Tracked static archives:** `ios/Frameworks/AppShellFFI.xcframework/*/libapp_shell.a` remain committed so `ios/Package.swift` resolves without pre-building Rust. Regenerate both slices via `./scripts/build_ios_ipa.sh --xcframework-only --with-sim` whenever Rust code changes.
+> **Prebuilt binaries are not committed:** `ios/Frameworks/AppShellFFI.xcframework/` is git-ignored. Generate both device and Simulator slices locally via `./scripts/build_ios_ipa.sh --xcframework-only --with-sim`, and attach release `.ipa` / `.xcframework` archives to GitHub Releases instead of committing them to Git.

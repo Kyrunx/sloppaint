@@ -14,3 +14,7 @@ desktop.ini
 ios/.bsp/
 ios/.build/
 ios/xtool/
+ios/Frameworks/AppShellFFI.xcframework/
+
+# Local editor / MCP config
+opencode.json
