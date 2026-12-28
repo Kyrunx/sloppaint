@@ -5,6 +5,7 @@ pub mod adjustments;
 pub mod blend;
 pub mod document;
 pub mod psd;
+pub mod text_spec;
 
 pub use adjustments::{ValueCorrection, apply_correction, apply_correction_to_grid};
 pub use blend::{BlendMode, blend_clipped_pixel, blend_pixel};
@@ -14,6 +15,4 @@ pub use document::{
 };
 pub use paint_core::CanvasBackground;
 pub use psd::{PsdError, export_psd, import_psd};
-/// Text-layer metadata types re-exported for project serializers and shells
-/// (defined in [`tools_engine`] so the pure-Rust rasterizer owns them).
-pub use tools_engine::{TextAlign, TextBoxSpec};
+pub use text_spec::{TextAlign, TextBoxSpec};

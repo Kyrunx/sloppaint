@@ -3,10 +3,10 @@
 
 use paint_core::{CanvasBackground, TILE_SIZE, TileGrid};
 use paint_pigment::LinearRgba;
-use tools_engine::TextBoxSpec;
 
 use crate::adjustments::{ValueCorrection, apply_correction};
 use crate::blend::{BlendMode, blend_clipped_pixel, blend_pixel};
+use crate::text_spec::TextBoxSpec;
 
 /// Unique identifier for a [`Layer`] inside a [`Document`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

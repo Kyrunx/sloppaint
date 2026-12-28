@@ -12,6 +12,7 @@ serde = { workspace = true }
 fontdue = { version = "0.9.5", default-features = false }
 paint_core = { path = "../paint_core" }
 paint_pigment = { path = "../paint_pigment" }
+layer_psd = { path = "../layer_psd" }
 
 [lints]
 workspace = true
