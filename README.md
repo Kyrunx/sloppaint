@@ -7,7 +7,7 @@
     2D animation & pure-Rust MP4 timelapse · 3D texture painting · Real-time multiplayer collab
   </p>
   <p>
-    <a href="https://github.com/Kyrunx/sloppaint/releases/latest"><img src="https://img.shields.io/badge/release-v1.2.1-8e6aff?style=flat-square" alt="Release v1.2.1" /></a>
+    <a href="https://github.com/Kyrunx/sloppaint/releases/latest"><img src="https://img.shields.io/badge/release-v1.2.2-8e6aff?style=flat-square" alt="Release v1.2.2" /></a>
     <img src="https://img.shields.io/badge/built%20with-Rust%20%2B%20wgpu-f08c3a?style=flat-square" alt="Built with Rust and wgpu" />
     <img src="https://img.shields.io/badge/platforms-Linux%20%7C%20Windows%20%7C%20Android%20%7C%20iOS-4ea8de?style=flat-square" alt="Platforms" />
     <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-43aa8b?style=flat-square" alt="License" />
