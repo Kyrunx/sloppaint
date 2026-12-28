@@ -3,13 +3,49 @@
 //! Uses lossless studio-range YUV420p `I_PCM` macroblocks for IDR keyframes and
 //! changed macroblocks, and `P_Skip` runs for unchanged macroblocks in P-slices.
 //! Zero external codec dependencies; produces broadly playable standard `.mp4` files.
+//!
+//! # Tradeoffs
+//! Because macroblocks are stored as uncompressed `I_PCM` rather than DCT/CAVLC
+//! residuals, exported files are substantially larger than DCT-compressed H.264.
+//! For smaller social-media uploads or strict hardware decoders, re-encode with:
+//! `ffmpeg -i in.mp4 -c:v libx264 -pix_fmt yuv420p out.mp4`.
 
-use std::path::Path;
+use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::binio::write_file_ensuring_parent;
 use crate::error::AnimError;
 
 const IDR_INTERVAL: u32 = 120;
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Removes a temporary file on drop unless it has already been deleted.
+struct TempFileGuard {
+    path: PathBuf,
+}
+
+impl TempFileGuard {
+    fn sibling_for(target: &Path) -> PathBuf {
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let file_name = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("timelapse");
+        let tmp_name = format!(".{file_name}.{pid}.{seq}.mdat.tmp");
+        match target.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+            _ => std::env::temp_dir().join(tmp_name),
+        }
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
 
 /// Encodes `frames_rgba8` (`width x height`, sRGB RGBA8) as a faststart H.264 Baseline `.mp4`.
 pub fn encode_mp4_h264(
@@ -130,7 +166,155 @@ pub fn encode_mp4_h264(
     Ok(out)
 }
 
-/// Encodes `frames_rgba8` as an H.264 `.mp4` and writes it to `path`, creating parent folders.
+/// Streams decoded sRGB RGBA8 frames one at a time directly to disk as a faststart
+/// H.264 Baseline `.mp4` (`ftyp` → `moov` → `mdat`).
+///
+/// Only one raw RGBA frame and at most two YUV420p macroblock buffers are kept in RAM.
+/// Encoded NAL samples are written to a sibling temporary file guarded against leaks
+/// on error, then copied after `ftyp` + `moov`.
+pub fn export_mp4_from_frames<I, T>(
+    frames: I,
+    width: u32,
+    height: u32,
+    fps: u32,
+    path: &Path,
+) -> Result<(), AnimError>
+where
+    I: IntoIterator<Item = Result<T, AnimError>>,
+    T: AsRef<[u8]>,
+{
+    if width == 0 || height == 0 || width > 4096 || height > 4096 {
+        return Err(AnimError::InvalidConfig(
+            "MP4 dimensions must be in 1..=4096",
+        ));
+    }
+    let expected = (width as usize) * (height as usize) * 4;
+    let fps = fps.clamp(1, 60);
+    let enc_w = (width + 1) & !1;
+    let enc_h = (height + 1) & !1;
+    let mb_w = enc_w.div_ceil(16);
+    let mb_h = enc_h.div_ceil(16);
+    let padded_w = mb_w * 16;
+    let padded_h = mb_h * 16;
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let tmp_guard = TempFileGuard {
+        path: TempFileGuard::sibling_for(path),
+    };
+    let mut mdat_writer = BufWriter::new(File::create(&tmp_guard.path)?);
+    let mut mdat_payload_len: u64 = 0;
+    let mut sample_sizes = Vec::new();
+    let mut sync_samples = Vec::new();
+    let mut prev_mbs: Option<Vec<[u8; 384]>> = None;
+    let mut idr_pic_id: u32 = 0;
+    let mut frame_count: usize = 0;
+
+    for frame_res in frames {
+        let frame = frame_res?;
+        let rgba = frame.as_ref();
+        if rgba.len() != expected {
+            return Err(AnimError::InvalidConfig(
+                "frame buffer size mismatch for MP4 export",
+            ));
+        }
+
+        let idx = frame_count;
+        let cur_mbs = rgba8_to_yuv420p_mbs(rgba, width, height, padded_w, padded_h);
+        let is_idr = idx == 0 || (idx as u32).is_multiple_of(IDR_INTERVAL);
+        let frame_num = (idx as u32) % IDR_INTERVAL;
+
+        let slice_nal = if is_idr {
+            let nal = encode_idr_i_slice(&cur_mbs, idr_pic_id);
+            idr_pic_id = idr_pic_id.wrapping_add(1) & 0xFFFF;
+            sync_samples.push((idx + 1) as u32);
+            nal
+        } else {
+            let prev = prev_mbs.as_deref().unwrap_or(&cur_mbs);
+            encode_p_slice(&cur_mbs, prev, frame_num)
+        };
+
+        let sample_len = 4u32
+            .checked_add(
+                u32::try_from(slice_nal.len())
+                    .map_err(|_| AnimError::Overflow("MP4 sample exceeds 4 GiB"))?,
+            )
+            .ok_or(AnimError::Overflow("MP4 sample size overflow"))?;
+
+        mdat_writer.write_all(&(slice_nal.len() as u32).to_be_bytes())?;
+        mdat_writer.write_all(&slice_nal)?;
+        mdat_payload_len = mdat_payload_len
+            .checked_add(u64::from(sample_len))
+            .ok_or(AnimError::Overflow("MP4 mdat payload overflow"))?;
+        sample_sizes.push(sample_len);
+        prev_mbs = Some(cur_mbs);
+        frame_count += 1;
+    }
+
+    if frame_count == 0 {
+        return Err(AnimError::InvalidConfig(
+            "no frames provided for MP4 export",
+        ));
+    }
+    mdat_writer.flush()?;
+    drop(mdat_writer);
+
+    let sps_rbsp = build_sps_rbsp(mb_w, mb_h, enc_w, enc_h);
+    let pps_rbsp = build_pps_rbsp();
+    let sps_nal = make_nal(0x67, &sps_rbsp);
+    let pps_nal = make_nal(0x68, &pps_rbsp);
+
+    let ftyp = build_ftyp();
+    let timescale = fps * 100;
+    let sample_delta = 100u32;
+    let total_duration = (frame_count as u64) * (sample_delta as u64);
+
+    let moov_placeholder = build_moov(
+        enc_w,
+        enc_h,
+        timescale,
+        total_duration,
+        sample_delta,
+        &sps_nal,
+        &pps_nal,
+        &sample_sizes,
+        &sync_samples,
+        0,
+    );
+    let mdat_data_offset = u32::try_from(ftyp.len() + moov_placeholder.len() + 8)
+        .map_err(|_| AnimError::Overflow("MP4 file exceeds 4 GiB offset limit"))?;
+    let moov = build_moov(
+        enc_w,
+        enc_h,
+        timescale,
+        total_duration,
+        sample_delta,
+        &sps_nal,
+        &pps_nal,
+        &sample_sizes,
+        &sync_samples,
+        mdat_data_offset,
+    );
+
+    let mdat_len = u32::try_from(8 + mdat_payload_len)
+        .map_err(|_| AnimError::Overflow("MP4 mdat box exceeds 4 GiB"))?;
+
+    let mut out = BufWriter::new(File::create(path)?);
+    out.write_all(&ftyp)?;
+    out.write_all(&moov)?;
+    out.write_all(&mdat_len.to_be_bytes())?;
+    out.write_all(b"mdat")?;
+    let mut mdat_reader = BufReader::new(File::open(&tmp_guard.path)?);
+    io::copy(&mut mdat_reader, &mut out)?;
+    out.flush()?;
+    Ok(())
+}
+
+/// Encodes `frames_rgba8` as an H.264 `.mp4` and streams it to `path`, creating parent folders.
 pub fn export_mp4_file(
     frames_rgba8: &[Vec<u8>],
     width: u32,
@@ -138,8 +322,7 @@ pub fn export_mp4_file(
     fps: u32,
     path: &Path,
 ) -> Result<(), AnimError> {
-    let bytes = encode_mp4_h264(frames_rgba8, width, height, fps)?;
-    write_file_ensuring_parent(path, &bytes)
+    export_mp4_from_frames(frames_rgba8.iter().map(Ok), width, height, fps, path)
 }
 
 /// Converts sRGB RGBA8 pixels into BT.601 studio-range YUV420p macroblocks (256 Y + 64 U + 64 V).
@@ -735,5 +918,58 @@ mod tests {
             "ffmpeg decode error: {}",
             String::from_utf8_lossy(&decode.stderr)
         );
+    }
+
+    #[test]
+    fn streaming_mp4_export_matches_in_memory_encoder_byte_for_byte_and_cleans_temp_files() {
+        let (w, h) = (100u32, 66u32);
+        let f0 = make_solid_frame(w, h, [230, 80, 60, 255]);
+        let f1 = f0.clone();
+        let mut f2 = f0.clone();
+        for y in 8..24u32 {
+            for x in 8..24u32 {
+                let off = ((y * w + x) * 4) as usize;
+                f2[off..off + 4].copy_from_slice(&[30, 140, 220, 255]);
+            }
+        }
+        let frames = vec![f0, f1, f2];
+        let expected = encode_mp4_h264(&frames, w, h, 12).unwrap();
+
+        let dir = std::env::temp_dir().join(format!("sloppaint_mp4_stream_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("export.mp4");
+        export_mp4_file(&frames, w, h, 12, &file_path).unwrap();
+        let from_file = fs::read(&file_path).unwrap();
+        assert_eq!(from_file, expected);
+
+        let iter_path = dir.join("iter.mp4");
+        export_mp4_from_frames(
+            frames.iter().map(|f| Ok::<&[u8], AnimError>(f.as_slice())),
+            w,
+            h,
+            12,
+            &iter_path,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&iter_path).unwrap(), expected);
+
+        // Mid-stream error must not leave any `.mdat.tmp` sibling file behind.
+        let err_path = dir.join("failed.mp4");
+        let err_iter = vec![
+            Ok(frames[0].clone()),
+            Err(AnimError::InvalidConfig("simulated read error")),
+        ];
+        assert!(export_mp4_from_frames(err_iter, w, h, 12, &err_path).is_err());
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".mdat.tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "expected no temp leftovers, found {leftovers:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

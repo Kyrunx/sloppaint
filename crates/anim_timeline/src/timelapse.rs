@@ -13,7 +13,7 @@ use paint_pigment::linear_to_srgb;
 use crate::binio::write_file_ensuring_parent;
 use crate::error::AnimError;
 use crate::gif::encode_animated_gif;
-use crate::mp4::export_mp4_file;
+use crate::mp4::export_mp4_from_frames;
 
 /// Runtime configuration for [`TimelapseRecorder`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,8 +141,15 @@ impl TimelapseRecorder {
     }
 
     pub fn export_mp4(&self, path: &Path) -> Result<(), AnimError> {
-        let frames = self.decode_all_frames()?;
-        export_mp4_file(&frames, self.width, self.height, self.config.fps, path)
+        if self.compressed_frames.is_empty() {
+            return Err(AnimError::InvalidConfig("no timelapse frames recorded"));
+        }
+        let expected = (self.width as usize) * (self.height as usize) * 4;
+        let frames = self
+            .compressed_frames
+            .iter()
+            .map(|deflated| inflate_bytes(deflated, expected));
+        export_mp4_from_frames(frames, self.width, self.height, self.config.fps, path)
     }
 
     pub fn export_gif(&self, path: &Path) -> Result<(), AnimError> {

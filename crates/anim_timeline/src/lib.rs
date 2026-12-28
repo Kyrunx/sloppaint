@@ -26,7 +26,7 @@ pub use export::{
     encode_rgba8_png, export_3d_png_sequence, export_3d_turntable_gif, export_layers_zip,
     export_png_sequence, render_per_frame_animation_frames,
 };
-pub use mp4::{encode_mp4_h264, export_mp4_file};
+pub use mp4::{encode_mp4_h264, export_mp4_file, export_mp4_from_frames};
 pub use onion_skin::{
     OnionSkinConfig, OnionSlice, OnionStepMode, compute_onion_slices, render_clean_frame_rgba,
     render_frame_with_onion_skin,

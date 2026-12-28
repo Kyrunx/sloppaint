@@ -53,7 +53,7 @@
 - **Built-in Timelapse Recorder**:
   - Automatically captures deduplicated, deflate-compressed frames on committed strokes, fills, text, transforms, undo/redo, and adjustments within bounded RAM (thinning interior frames while keeping the first and latest frames).
   - Top-bar **`● REC`** indicator, manual frame capture, configurable resolution (`480p`, `720p`, `1080p`), and FPS (`1–60`).
-  - **100% pure-Rust H.264 Baseline `.mp4` export** (`avc1`/`avcC`, faststart `ftyp`→`moov`→`mdat`, `I_PCM` keyframes + `P_Skip` static-frame compression) with zero external codec dependencies.
+  - **100% pure-Rust H.264 Baseline `.mp4` export** (`avc1`/`avcC`, faststart `ftyp`→`moov`→`mdat`, streaming `mdat` write to disk, lossless `I_PCM` keyframes + `P_Skip` static-frame compression) with zero external codec dependencies. *(Tradeoff: lossless `I_PCM` files are larger than DCT-compressed H.264; re-encode with `ffmpeg -i in.mp4 -c:v libx264 -pix_fmt yuv420p out.mp4` for strict hardware decoders or small social uploads.)*
   - **Pure-Rust looping GIF89a export** with adaptive 256-color median-cut palette quantization and LZW compression.
 
 ### 5. 3D Texture Painting & Reference Mannequin
