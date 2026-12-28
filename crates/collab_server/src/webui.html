@@ -407,12 +407,41 @@
     }
   };
 
+  const TOKEN_KEY = "sloppaint_ui_token";
+  function readInitialToken() {
+    const hash = window.location.hash || "";
+    const match = hash.match(/token=([A-Za-z0-9._-]+)/);
+    if (match) {
+      sessionStorage.setItem(TOKEN_KEY, match[1]);
+      history.replaceState(null, "", window.location.pathname + window.location.search);
+      return match[1];
+    }
+    return sessionStorage.getItem(TOKEN_KEY) || "";
+  }
+  let adminToken = readInitialToken();
+  function promptForToken() {
+    const entered = window.prompt("Enter SlopPaint Collab WebUI admin token:");
+    if (entered && entered.trim()) {
+      adminToken = entered.trim();
+      sessionStorage.setItem(TOKEN_KEY, adminToken);
+      return true;
+    }
+    return false;
+  }
+  if (!adminToken) promptForToken();
+
   async function postJson(url, body) {
     const res = await fetch(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${adminToken}`,
+      },
       body: JSON.stringify(body || {}),
     });
+    if (res.status === 401 && promptForToken()) {
+      return await postJson(url, body);
+    }
     return await res.json();
   }
 
@@ -427,7 +456,15 @@
 
   async function poll() {
     try {
-      const res = await fetch(`/api/state?since_log=${lastLogSeq}`, { cache: "no-store" });
+      const res = await fetch(`/api/state?since_log=${lastLogSeq}`, {
+        cache: "no-store",
+        headers: { "Authorization": `Bearer ${adminToken}` },
+      });
+      if (res.status === 401) {
+        $("statusBadge").className = "badge err";
+        $("statusText").textContent = "UNAUTHORIZED";
+        return;
+      }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const d = await res.json();
 

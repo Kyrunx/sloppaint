@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use collab_proto::{
@@ -9,12 +10,14 @@ use collab_proto::{
     HostCommand, LayerOwnershipMap, PeerId, PeerInfo, RoomCode, ServerMsg, alloc_peer_layer_id,
     peer_color_rgb,
 };
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{mpsc, watch};
 
 use crate::rate_limit::JoinRateLimiter;
 use crate::stats::{RoomSummary, ServerStats, ServerStatsSnapshot};
 
-pub type PeerTx = mpsc::UnboundedSender<ServerMsg>;
+pub const PEER_CHANNEL_CAPACITY: usize = 64;
+pub type PeerTx = mpsc::Sender<ServerMsg>;
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -42,6 +45,7 @@ impl Default for ServerConfig {
 struct ConnectedPeer {
     info: PeerInfo,
     tx: PeerTx,
+    disconnect_tx: Option<watch::Sender<bool>>,
 }
 
 struct Room {
@@ -70,18 +74,80 @@ impl Room {
         out
     }
 
-    fn broadcast(&self, msg: &ServerMsg, exclude: Option<PeerId>) {
+    fn disconnect_dropped_peers(&mut self, dropped: Vec<(PeerId, bool)>) {
+        if dropped.is_empty() {
+            return;
+        }
+        let mut left_ids = Vec::with_capacity(dropped.len());
+        for (pid, was_full) in dropped {
+            if let Some(removed) = self.peers.remove(&pid) {
+                if was_full {
+                    log::warn!(
+                        "Disconnecting slow peer {} in room {} (outbound queue full)",
+                        pid.0,
+                        self.code
+                    );
+                }
+                if let Some(sig) = removed.disconnect_tx {
+                    let _ = sig.send(true);
+                }
+                left_ids.push(pid);
+            }
+        }
+        for pid in left_ids {
+            let notice = ServerMsg::PeerLeft { peer_id: pid };
+            let mut cascade_dropped = Vec::new();
+            for (&other_id, peer) in &self.peers {
+                match peer.tx.try_send(notice.clone()) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(_)) => cascade_dropped.push((other_id, true)),
+                    Err(TrySendError::Closed(_)) => cascade_dropped.push((other_id, false)),
+                }
+            }
+            for (other_id, was_full) in cascade_dropped {
+                if let Some(removed) = self.peers.remove(&other_id) {
+                    if was_full {
+                        log::warn!(
+                            "Disconnecting slow peer {} in room {} (outbound queue full)",
+                            other_id.0,
+                            self.code
+                        );
+                    }
+                    if let Some(sig) = removed.disconnect_tx {
+                        let _ = sig.send(true);
+                    }
+                }
+            }
+        }
+    }
+
+    fn broadcast(&mut self, msg: &ServerMsg, exclude: Option<PeerId>) {
+        let mut dropped = Vec::new();
         for (&pid, peer) in &self.peers {
             if exclude == Some(pid) {
                 continue;
             }
-            let _ = peer.tx.send(msg.clone());
+            match peer.tx.try_send(msg.clone()) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => dropped.push((pid, true)),
+                Err(TrySendError::Closed(_)) => dropped.push((pid, false)),
+            }
         }
+        self.disconnect_dropped_peers(dropped);
     }
 
-    fn send_to(&self, pid: PeerId, msg: ServerMsg) {
-        if let Some(peer) = self.peers.get(&pid) {
-            let _ = peer.tx.send(msg);
+    fn send_to(&mut self, pid: PeerId, msg: ServerMsg) {
+        let drop_reason = if let Some(peer) = self.peers.get(&pid) {
+            match peer.tx.try_send(msg) {
+                Ok(()) => None,
+                Err(TrySendError::Full(_)) => Some(true),
+                Err(TrySendError::Closed(_)) => Some(false),
+            }
+        } else {
+            None
+        };
+        if let Some(was_full) = drop_reason {
+            self.disconnect_dropped_peers(vec![(pid, was_full)]);
         }
     }
 }
@@ -97,11 +163,16 @@ pub struct RoomRegistry {
     config: ServerConfig,
     rooms: HashMap<RoomCode, Room>,
     limiter: JoinRateLimiter,
-    stats: ServerStats,
+    stats: Arc<ServerStats>,
 }
 
 impl RoomRegistry {
+    #[cfg(test)]
     pub fn new(config: ServerConfig) -> Self {
+        Self::new_with_stats(config, Arc::new(ServerStats::new(Instant::now())))
+    }
+
+    pub fn new_with_stats(config: ServerConfig, stats: Arc<ServerStats>) -> Self {
         let limiter = JoinRateLimiter::new(
             Duration::from_secs(config.rate_limit_window_secs.max(5)),
             config.rate_limit_max_failures.max(1),
@@ -110,7 +181,19 @@ impl RoomRegistry {
             config,
             rooms: HashMap::new(),
             limiter,
-            stats: ServerStats::new(Instant::now()),
+            stats,
+        }
+    }
+
+    pub fn register_disconnect_signal(
+        &mut self,
+        membership: SessionMembership,
+        disconnect_tx: watch::Sender<bool>,
+    ) {
+        if let Some(room) = self.rooms.get_mut(&membership.code)
+            && let Some(peer) = room.peers.get_mut(&membership.peer_id)
+        {
+            peer.disconnect_tx = Some(disconnect_tx);
         }
     }
 
@@ -153,24 +236,27 @@ impl RoomRegistry {
         before.saturating_sub(self.rooms.len())
     }
 
-    pub fn on_connection_open(&mut self) {
-        self.stats.active_connections = self.stats.active_connections.saturating_add(1);
-        self.stats.total_connections = self.stats.total_connections.saturating_add(1);
+    #[cfg(test)]
+    pub fn on_connection_open(&self) {
+        self.stats.on_connection_open();
     }
 
-    pub fn on_connection_close(&mut self) {
-        self.stats.active_connections = self.stats.active_connections.saturating_sub(1);
+    #[cfg(test)]
+    pub fn on_connection_close(&self) {
+        self.stats.on_connection_close();
     }
 
-    pub fn record_bytes_in(&mut self, bytes: u64) {
-        self.stats.bytes_in = self.stats.bytes_in.saturating_add(bytes);
+    #[cfg(test)]
+    pub fn record_bytes_in(&self, bytes: u64) {
+        self.stats.record_bytes_in(bytes);
     }
 
-    pub fn record_bytes_out(&mut self, bytes: u64) {
-        self.stats.bytes_out = self.stats.bytes_out.saturating_add(bytes);
+    #[cfg(test)]
+    pub fn record_bytes_out(&self, bytes: u64) {
+        self.stats.record_bytes_out(bytes);
     }
 
-    pub fn snapshot_summaries(&mut self, now: Instant) -> (ServerStatsSnapshot, Vec<RoomSummary>) {
+    pub fn snapshot_summaries(&self, now: Instant) -> (ServerStatsSnapshot, Vec<RoomSummary>) {
         let stats = self.stats.snapshot(now);
         let mut rooms: Vec<RoomSummary> = self
             .rooms
@@ -203,9 +289,12 @@ impl RoomRegistry {
             return Err(format!("Peer {} not found in room {code}", peer_id.0));
         };
         let name = removed.info.name.clone();
-        let _ = removed.tx.send(ServerMsg::Kicked {
+        let _ = removed.tx.try_send(ServerMsg::Kicked {
             reason: "Removed by server admin".to_string(),
         });
+        if let Some(sig) = removed.disconnect_tx {
+            let _ = sig.send(true);
+        }
         room.broadcast(&ServerMsg::PeerLeft { peer_id }, None);
         let msg = format!("Kicked peer {} ({name}) from room {code}", peer_id.0);
         log::info!("{msg}");
@@ -225,9 +314,10 @@ impl RoomRegistry {
     }
 
     pub fn admin_close_room(&mut self, code: RoomCode) -> Result<String, String> {
-        let Some(room) = self.rooms.remove(&code) else {
+        let Some(mut room) = self.rooms.remove(&code) else {
             return Err(format!("Room {code} not found"));
         };
+        let count = room.peers.len();
         room.broadcast(
             &ServerMsg::Error {
                 code: CollabErrorCode::HostDisconnected,
@@ -235,10 +325,12 @@ impl RoomRegistry {
             },
             None,
         );
-        let msg = format!(
-            "Closed room {code} ({} peers disconnected)",
-            room.peers.len()
-        );
+        for peer in room.peers.values() {
+            if let Some(sig) = &peer.disconnect_tx {
+                let _ = sig.send(true);
+            }
+        }
+        let msg = format!("Closed room {code} ({count} peers disconnected)");
         log::info!("{msg}");
         Ok(msg)
     }
@@ -278,7 +370,7 @@ impl RoomRegistry {
     ) {
         match msg {
             ClientMsg::Ping(nonce) => {
-                let _ = tx.send(ServerMsg::Pong(nonce));
+                let _ = tx.try_send(ServerMsg::Pong(nonce));
             }
             ClientMsg::CreateRoom {
                 display_name,
@@ -288,7 +380,7 @@ impl RoomRegistry {
                 snapshot_bytes,
             } => {
                 if membership.is_some() {
-                    let _ = tx.send(ServerMsg::Error {
+                    let _ = tx.try_send(ServerMsg::Error {
                         code: CollabErrorCode::BadRequest,
                         message: "Already inside a room".to_string(),
                     });
@@ -296,14 +388,14 @@ impl RoomRegistry {
                 }
                 self.prune_idle(now);
                 if self.rooms.len() >= self.config.max_rooms {
-                    let _ = tx.send(ServerMsg::Error {
+                    let _ = tx.try_send(ServerMsg::Error {
                         code: CollabErrorCode::ServerFull,
                         message: "Server room limit reached".to_string(),
                     });
                     return;
                 }
                 let Some(code) = self.alloc_room_code() else {
-                    let _ = tx.send(ServerMsg::Error {
+                    let _ = tx.try_send(ServerMsg::Error {
                         code: CollabErrorCode::ServerFull,
                         message: "Could not allocate room code".to_string(),
                     });
@@ -327,6 +419,7 @@ impl RoomRegistry {
                             color_rgb,
                         },
                         tx: tx.clone(),
+                        disconnect_tx: None,
                     },
                 );
                 self.rooms.insert(
@@ -346,14 +439,14 @@ impl RoomRegistry {
                         peers,
                     },
                 );
-                self.stats.rooms_created = self.stats.rooms_created.saturating_add(1);
+                self.stats.record_room_created();
                 *membership = Some(SessionMembership {
                     code,
                     peer_id: host_id,
                     role: CollabRole::Host,
                 });
                 log::info!("Room {code} created by host ({peer_ip})");
-                let _ = tx.send(ServerMsg::RoomCreated {
+                let _ = tx.try_send(ServerMsg::RoomCreated {
                     code,
                     peer_id: host_id,
                     color_rgb,
@@ -361,15 +454,15 @@ impl RoomRegistry {
             }
             ClientMsg::JoinRoom { code, display_name } => {
                 if membership.is_some() {
-                    let _ = tx.send(ServerMsg::Error {
+                    let _ = tx.try_send(ServerMsg::Error {
                         code: CollabErrorCode::BadRequest,
                         message: "Already inside a room".to_string(),
                     });
                     return;
                 }
                 if self.limiter.is_limited(peer_ip, now) {
-                    self.stats.rate_limited_joins = self.stats.rate_limited_joins.saturating_add(1);
-                    let _ = tx.send(ServerMsg::Error {
+                    self.stats.record_rate_limited_join();
+                    let _ = tx.try_send(ServerMsg::Error {
                         code: CollabErrorCode::RateLimited,
                         message: "Too many failed join attempts; try again in a minute".to_string(),
                     });
@@ -378,21 +471,21 @@ impl RoomRegistry {
                 self.prune_idle(now);
                 let Some(room) = self.rooms.get_mut(&code) else {
                     self.limiter.record_failure(peer_ip, now);
-                    let _ = tx.send(ServerMsg::Error {
+                    let _ = tx.try_send(ServerMsg::Error {
                         code: CollabErrorCode::RoomNotFound,
                         message: format!("Room {code} not found"),
                     });
                     return;
                 };
                 if room.locked {
-                    let _ = tx.send(ServerMsg::Error {
+                    let _ = tx.try_send(ServerMsg::Error {
                         code: CollabErrorCode::RoomLocked,
                         message: "Room is locked by the host".to_string(),
                     });
                     return;
                 }
                 if room.peers.len() >= self.config.max_peers_per_room {
-                    let _ = tx.send(ServerMsg::Error {
+                    let _ = tx.try_send(ServerMsg::Error {
                         code: CollabErrorCode::RoomFull,
                         message: "Room is full".to_string(),
                     });
@@ -418,6 +511,7 @@ impl RoomRegistry {
                     ConnectedPeer {
                         info: info.clone(),
                         tx: tx.clone(),
+                        disconnect_tx: None,
                     },
                 );
                 let active_frame = room.active_frame;
@@ -454,7 +548,8 @@ impl RoomRegistry {
                 );
                 room.send_to(room.host_id(), ServerMsg::RequestSnapshot);
 
-                let _ = tx.send(ServerMsg::RoomJoined {
+                let mut slow_disconnect = false;
+                if let Err(TrySendError::Full(_)) = tx.try_send(ServerMsg::RoomJoined {
                     code: room.code,
                     peer_id: pid,
                     role: CollabRole::Guest,
@@ -465,13 +560,23 @@ impl RoomRegistry {
                     seq,
                     assigned_layer_id: Some(assigned_layer),
                     snapshot_bytes,
-                });
-                for (op_seq, sender, op) in pending_ops {
-                    let _ = tx.send(ServerMsg::OpBroadcast {
-                        seq: op_seq,
-                        sender,
-                        op,
-                    });
+                }) {
+                    slow_disconnect = true;
+                } else {
+                    for (op_seq, sender, op) in pending_ops {
+                        if let Err(TrySendError::Full(_)) = tx.try_send(ServerMsg::OpBroadcast {
+                            seq: op_seq,
+                            sender,
+                            op,
+                        }) {
+                            slow_disconnect = true;
+                            break;
+                        }
+                    }
+                }
+                if slow_disconnect {
+                    room.disconnect_dropped_peers(vec![(pid, true)]);
+                    return;
                 }
                 *membership = Some(SessionMembership {
                     code: room.code,
@@ -489,7 +594,7 @@ impl RoomRegistry {
                     return;
                 };
                 if !authorize_and_record_op(room, mem.peer_id, mem.role, &op) {
-                    let _ = tx.send(ServerMsg::Error {
+                    let _ = tx.try_send(ServerMsg::Error {
                         code: CollabErrorCode::PermissionDenied,
                         message: "You do not have permission to edit that layer".to_string(),
                     });
@@ -543,7 +648,7 @@ impl RoomRegistry {
                     return;
                 };
                 if mem.role != CollabRole::Host {
-                    let _ = tx.send(ServerMsg::Error {
+                    let _ = tx.try_send(ServerMsg::Error {
                         code: CollabErrorCode::PermissionDenied,
                         message: "Host permission required".to_string(),
                     });
@@ -559,9 +664,12 @@ impl RoomRegistry {
                         if target != mem.peer_id
                             && let Some(removed) = room.peers.remove(&target)
                         {
-                            let _ = removed.tx.send(ServerMsg::Kicked {
+                            let _ = removed.tx.try_send(ServerMsg::Kicked {
                                 reason: "Removed by host".to_string(),
                             });
+                            if let Some(sig) = removed.disconnect_tx {
+                                let _ = sig.send(true);
+                            }
                             room.broadcast(&ServerMsg::PeerLeft { peer_id: target }, None);
                         }
                     }
@@ -604,7 +712,7 @@ impl RoomRegistry {
             return;
         };
         if mem.role == CollabRole::Host {
-            if let Some(room) = self.rooms.remove(&mem.code) {
+            if let Some(mut room) = self.rooms.remove(&mem.code) {
                 log::info!("Host left room {}; closing room", mem.code);
                 room.broadcast(
                     &ServerMsg::Error {
@@ -613,6 +721,13 @@ impl RoomRegistry {
                     },
                     Some(mem.peer_id),
                 );
+                for (&pid, peer) in &room.peers {
+                    if pid != mem.peer_id
+                        && let Some(sig) = &peer.disconnect_tx
+                    {
+                        let _ = sig.send(true);
+                    }
+                }
             }
             return;
         }
@@ -706,8 +821,8 @@ mod tests {
     #[test]
     fn room_lifecycle_enforces_ownership_and_rate_limits() {
         let mut reg = RoomRegistry::new(ServerConfig::default());
-        let (host_tx, mut host_rx) = mpsc::unbounded_channel();
-        let (guest_tx, mut guest_rx) = mpsc::unbounded_channel();
+        let (host_tx, mut host_rx) = mpsc::channel(PEER_CHANNEL_CAPACITY);
+        let (guest_tx, mut guest_rx) = mpsc::channel(PEER_CHANNEL_CAPACITY);
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
         let now = Instant::now();
 
@@ -794,7 +909,7 @@ mod tests {
         ));
 
         // Late-joining guest receives pending ops recorded since the last snapshot.
-        let (late_tx, mut late_rx) = mpsc::unbounded_channel();
+        let (late_tx, mut late_rx) = mpsc::channel(PEER_CHANNEL_CAPACITY);
         let mut late_mem = None;
         reg.handle_message(
             ClientMsg::JoinRoom {
@@ -823,8 +938,8 @@ mod tests {
     #[test]
     fn stats_snapshot_and_admin_actions_work() {
         let mut reg = RoomRegistry::new(ServerConfig::default());
-        let (host_tx, mut host_rx) = mpsc::unbounded_channel();
-        let (guest_tx, mut guest_rx) = mpsc::unbounded_channel();
+        let (host_tx, mut host_rx) = mpsc::channel(PEER_CHANNEL_CAPACITY);
+        let (guest_tx, mut guest_rx) = mpsc::channel(PEER_CHANNEL_CAPACITY);
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
         let now = Instant::now();
 
@@ -939,7 +1054,7 @@ mod tests {
         let now = Instant::now();
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
 
-        let (host_tx, mut host_rx) = mpsc::unbounded_channel();
+        let (host_tx, mut host_rx) = mpsc::channel(PEER_CHANNEL_CAPACITY);
         let mut host_mem = None;
         reg.handle_message(
             ClientMsg::CreateRoom {
@@ -960,7 +1075,7 @@ mod tests {
         };
 
         // Guest A joins and paints on their assigned layer.
-        let (ga_tx, mut ga_rx) = mpsc::unbounded_channel();
+        let (ga_tx, mut ga_rx) = mpsc::channel(PEER_CHANNEL_CAPACITY);
         let mut ga_mem = None;
         reg.handle_message(
             ClientMsg::JoinRoom {
@@ -993,7 +1108,7 @@ mod tests {
         );
 
         // Guest B joins before host refreshes snapshot.
-        let (gb_tx, mut gb_rx) = mpsc::unbounded_channel();
+        let (gb_tx, mut gb_rx) = mpsc::channel(PEER_CHANNEL_CAPACITY);
         let mut gb_mem = None;
         reg.handle_message(
             ClientMsg::JoinRoom {
@@ -1032,6 +1147,82 @@ mod tests {
         assert!(
             saw_delta_after_add,
             "TileDelta must replay after AddRaster for prior guest layer"
+        );
+    }
+
+    #[test]
+    fn slow_consumer_is_disconnected_when_bounded_queue_fills() {
+        let mut reg = RoomRegistry::new(ServerConfig::default());
+        let now = Instant::now();
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+
+        let (host_tx, mut host_rx) = mpsc::channel(PEER_CHANNEL_CAPACITY);
+        let mut host_mem = None;
+        reg.handle_message(
+            ClientMsg::CreateRoom {
+                display_name: "Host".to_string(),
+                mode: CollabMode::Canvas2D,
+                active_frame: 0,
+                existing_layer_ids: vec![1],
+                snapshot_bytes: vec![1, 2, 3],
+            },
+            &mut host_mem,
+            &host_tx,
+            ip,
+            now,
+        );
+        let ServerMsg::RoomCreated { code, .. } = host_rx.try_recv().unwrap() else {
+            panic!("expected RoomCreated");
+        };
+
+        // Guest joins and never drains its receiver.
+        let (guest_tx, _guest_rx) = mpsc::channel(PEER_CHANNEL_CAPACITY);
+        let mut guest_mem = None;
+        reg.handle_message(
+            ClientMsg::JoinRoom {
+                code,
+                display_name: "SlowGuest".to_string(),
+            },
+            &mut guest_mem,
+            &guest_tx,
+            ip,
+            now,
+        );
+        let (disc_tx, disc_rx) = watch::channel(false);
+        reg.register_disconnect_signal(guest_mem.unwrap(), disc_tx);
+        while host_rx.try_recv().is_ok() {}
+
+        for _ in 0..(PEER_CHANNEL_CAPACITY + 5) {
+            reg.handle_message(
+                ClientMsg::SubmitOp {
+                    op: CollabOp::TileDelta {
+                        frame: 0,
+                        layer_id: 1,
+                        patches: Vec::new(),
+                    },
+                },
+                &mut host_mem,
+                &host_tx,
+                ip,
+                now,
+            );
+        }
+
+        let (_, rooms) = reg.snapshot_summaries(now);
+        assert_eq!(rooms[0].peer_count, 1, "slow guest must be removed");
+        assert!(
+            *disc_rx.borrow(),
+            "slow guest disconnect signal must be triggered"
+        );
+        let mut saw_peer_left = false;
+        while let Ok(msg) = host_rx.try_recv() {
+            if matches!(msg, ServerMsg::PeerLeft { peer_id } if peer_id == PeerId(2)) {
+                saw_peer_left = true;
+            }
+        }
+        assert!(
+            saw_peer_left,
+            "host must receive PeerLeft for disconnected slow guest"
         );
     }
 }

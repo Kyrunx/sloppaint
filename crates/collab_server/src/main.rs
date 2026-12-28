@@ -20,8 +20,8 @@ use tokio::sync::{Mutex, mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::lan_beacon::LanBeaconController;
-use crate::room::{RoomRegistry, ServerConfig};
-use crate::stats::{LogBuffer, ServerLogger};
+use crate::room::{PEER_CHANNEL_CAPACITY, RoomRegistry, ServerConfig};
+use crate::stats::{LogBuffer, ServerLogger, ServerStats};
 use crate::webui::WebUiContext;
 
 #[derive(Debug)]
@@ -29,10 +29,24 @@ struct CliArgs {
     bind: SocketAddr,
     public_url: Option<String>,
     ui_bind: SocketAddr,
+    ui_token: Option<String>,
     no_ui: bool,
     lan_beacon: bool,
     lan_port: u16,
     config: ServerConfig,
+}
+
+fn generate_ui_token() -> String {
+    let mut buf = [0u8; 32];
+    if let Err(err) = getrandom::fill(&mut buf) {
+        log::error!("Failed to generate random WebUI token: {err}");
+        return String::new();
+    }
+    let mut out = String::with_capacity(64);
+    for b in buf {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
 }
 
 fn parse_args() -> CliArgs {
@@ -43,6 +57,10 @@ fn parse_args() -> CliArgs {
     let mut ui_bind: SocketAddr = "127.0.0.1:8444"
         .parse()
         .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 8444)));
+    let mut ui_token: Option<String> = std::env::var("SLOPPAINT_UI_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let mut no_ui = false;
     let mut lan_beacon = false;
     let mut lan_port = collab_proto::DEFAULT_LAN_BEACON_PORT;
@@ -71,6 +89,15 @@ fn parse_args() -> CliArgs {
                     && let Ok(parsed) = val.parse::<SocketAddr>()
                 {
                     ui_bind = parsed;
+                    i += 1;
+                }
+            }
+            "--ui-token" => {
+                if let Some(val) = args.get(i + 1) {
+                    let trimmed = val.trim().to_string();
+                    if !trimmed.is_empty() {
+                        ui_token = Some(trimmed);
+                    }
                     i += 1;
                 }
             }
@@ -117,6 +144,7 @@ fn parse_args() -> CliArgs {
         bind,
         public_url,
         ui_bind,
+        ui_token,
         no_ui,
         lan_beacon,
         lan_port,
@@ -124,7 +152,12 @@ fn parse_args() -> CliArgs {
     }
 }
 
-async fn handle_client(stream: TcpStream, addr: SocketAddr, registry: Arc<Mutex<RoomRegistry>>) {
+async fn handle_client(
+    stream: TcpStream,
+    addr: SocketAddr,
+    registry: Arc<Mutex<RoomRegistry>>,
+    stats: Arc<ServerStats>,
+) {
     let mut ws_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
     ws_config.max_message_size = Some(collab_proto::MAX_SNAPSHOT_BYTES);
     ws_config.max_frame_size = Some(collab_proto::MAX_SNAPSHOT_BYTES);
@@ -135,11 +168,12 @@ async fn handle_client(stream: TcpStream, addr: SocketAddr, registry: Arc<Mutex<
             return;
         }
     };
-    registry.lock().await.on_connection_open();
+    stats.on_connection_open();
     let (mut ws_tx, mut ws_rx) = ws.split();
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, mut rx) = mpsc::channel(PEER_CHANNEL_CAPACITY);
+    let (disc_tx, mut disc_rx) = watch::channel(false);
 
-    let writer_reg = Arc::clone(&registry);
+    let writer_stats = Arc::clone(&stats);
     let writer = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
             let Ok(bytes) = encode_server_msg(&msg) else {
@@ -149,26 +183,42 @@ async fn handle_client(stream: TcpStream, addr: SocketAddr, registry: Arc<Mutex<
             if ws_tx.send(Message::Binary(bytes.into())).await.is_err() {
                 break;
             }
-            writer_reg.lock().await.record_bytes_out(len);
+            writer_stats.record_bytes_out(len);
         }
     });
 
     let mut membership = None;
     let peer_ip = addr.ip();
-    while let Some(frame_res) = ws_rx.next().await {
+    loop {
+        let frame_res = tokio::select! {
+            next = ws_rx.next() => match next {
+                Some(res) => res,
+                None => break,
+            },
+            _ = disc_rx.changed() => {
+                if *disc_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+        };
         let Ok(frame) = frame_res else {
             break;
         };
         match frame {
             Message::Binary(data) => {
                 let len = data.len() as u64;
+                stats.record_bytes_in(len);
                 let Ok(client_msg) = decode_client_msg(&data) else {
                     log::debug!("Dropped malformed packet from {addr}");
                     continue;
                 };
                 let mut reg = registry.lock().await;
-                reg.record_bytes_in(len);
+                let was_in_room = membership.is_some();
                 reg.handle_message(client_msg, &mut membership, &tx, peer_ip, Instant::now());
+                if !was_in_room && let Some(mem) = membership {
+                    reg.register_disconnect_signal(mem, disc_tx.clone());
+                }
             }
             Message::Close(_) => break,
             _ => {}
@@ -178,8 +228,8 @@ async fn handle_client(stream: TcpStream, addr: SocketAddr, registry: Arc<Mutex<
     {
         let mut reg = registry.lock().await;
         reg.handle_disconnect(&mut membership);
-        reg.on_connection_close();
     }
+    stats.on_connection_close();
     drop(tx);
     let _ = writer.await;
 }
@@ -221,7 +271,11 @@ async fn main() {
         beacon.lock().await.apply(true, cli.lan_port);
     }
 
-    let registry = Arc::new(Mutex::new(RoomRegistry::new(cli.config)));
+    let shared_stats = Arc::new(ServerStats::new(Instant::now()));
+    let registry = Arc::new(Mutex::new(RoomRegistry::new_with_stats(
+        cli.config,
+        Arc::clone(&shared_stats),
+    )));
     let prune_reg = Arc::clone(&registry);
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(60));
@@ -234,18 +288,24 @@ async fn main() {
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let (ws_rebind_tx, mut ws_rebind_rx) = mpsc::unbounded_channel::<(SocketAddr, TcpListener)>();
     if !cli.no_ui {
-        let ctx = WebUiContext {
-            registry: Arc::clone(&registry),
-            logs: Arc::clone(&shared_logs),
-            beacon: Arc::clone(&beacon),
-            ws_bind: Arc::new(Mutex::new(cli.bind)),
-            public_url: Arc::new(Mutex::new(initial_public_url)),
-            ws_rebind_tx,
-            ui_bind: cli.ui_bind,
-            shutdown_tx: shutdown_tx.clone(),
-        };
-        let ui_rx = shutdown_rx.clone();
-        tokio::spawn(webui::run_webui(ctx, ui_rx));
+        let ui_token = cli.ui_token.unwrap_or_else(generate_ui_token);
+        if ui_token.is_empty() {
+            log::error!("Refusing to start WebUI without a valid admin token");
+        } else {
+            let ctx = WebUiContext {
+                registry: Arc::clone(&registry),
+                logs: Arc::clone(&shared_logs),
+                beacon: Arc::clone(&beacon),
+                ws_bind: Arc::new(Mutex::new(cli.bind)),
+                public_url: Arc::new(Mutex::new(initial_public_url)),
+                ws_rebind_tx,
+                ui_bind: cli.ui_bind,
+                ui_token: Arc::new(ui_token),
+                shutdown_tx: shutdown_tx.clone(),
+            };
+            let ui_rx = shutdown_rx.clone();
+            tokio::spawn(webui::run_webui(ctx, ui_rx));
+        }
     }
 
     loop {
@@ -254,7 +314,8 @@ async fn main() {
                 match accepted {
                     Ok((stream, addr)) => {
                         let reg = Arc::clone(&registry);
-                        tokio::spawn(handle_client(stream, addr, reg));
+                        let stats = Arc::clone(&shared_stats);
+                        tokio::spawn(handle_client(stream, addr, reg, stats));
                     }
                     Err(err) => log::warn!("TCP accept error: {err}"),
                 }

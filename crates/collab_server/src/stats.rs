@@ -1,6 +1,7 @@
 //! Live server statistics and bounded in-memory log buffer for the WebUI.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -34,66 +35,101 @@ pub struct RoomSummary {
     pub snapshot_bytes: usize,
 }
 
+/// Lock-free atomic counters plus a bounded sliding window for ops/sec.
 pub struct ServerStats {
     started_at: Instant,
-    pub active_connections: usize,
-    pub total_connections: u64,
-    pub rooms_created: u64,
-    pub total_ops: u64,
-    pub bytes_in: u64,
-    pub bytes_out: u64,
-    pub rate_limited_joins: u64,
-    recent_ops: VecDeque<Instant>,
+    pub active_connections: AtomicUsize,
+    pub total_connections: AtomicU64,
+    pub rooms_created: AtomicU64,
+    pub total_ops: AtomicU64,
+    pub bytes_in: AtomicU64,
+    pub bytes_out: AtomicU64,
+    pub rate_limited_joins: AtomicU64,
+    recent_ops: Mutex<VecDeque<Instant>>,
 }
 
 impl ServerStats {
     pub fn new(started_at: Instant) -> Self {
         Self {
             started_at,
-            active_connections: 0,
-            total_connections: 0,
-            rooms_created: 0,
-            total_ops: 0,
-            bytes_in: 0,
-            bytes_out: 0,
-            rate_limited_joins: 0,
-            recent_ops: VecDeque::new(),
+            active_connections: AtomicUsize::new(0),
+            total_connections: AtomicU64::new(0),
+            rooms_created: AtomicU64::new(0),
+            total_ops: AtomicU64::new(0),
+            bytes_in: AtomicU64::new(0),
+            bytes_out: AtomicU64::new(0),
+            rate_limited_joins: AtomicU64::new(0),
+            recent_ops: Mutex::new(VecDeque::new()),
         }
     }
 
-    pub fn record_op(&mut self, now: Instant) {
-        self.total_ops = self.total_ops.saturating_add(1);
-        self.recent_ops.push_back(now);
-        self.prune_recent_ops(now);
+    pub fn on_connection_open(&self) {
+        self.active_connections.fetch_add(1, Ordering::Relaxed);
+        self.total_connections.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn ops_per_sec(&mut self, now: Instant) -> f64 {
-        self.prune_recent_ops(now);
-        self.recent_ops.len() as f64 / OPS_WINDOW.as_secs_f64()
+    pub fn on_connection_close(&self) {
+        let _ = self
+            .active_connections
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(1))
+            });
     }
 
-    pub fn snapshot(&mut self, now: Instant) -> ServerStatsSnapshot {
+    pub fn record_bytes_in(&self, bytes: u64) {
+        self.bytes_in.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub fn record_bytes_out(&self, bytes: u64) {
+        self.bytes_out.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub fn record_room_created(&self) {
+        self.rooms_created.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_rate_limited_join(&self) {
+        self.rate_limited_joins.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_op(&self, now: Instant) {
+        self.total_ops.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut ops) = self.recent_ops.lock() {
+            ops.push_back(now);
+            prune_recent_ops(&mut ops, now);
+        }
+    }
+
+    pub fn ops_per_sec(&self, now: Instant) -> f64 {
+        let Ok(mut ops) = self.recent_ops.lock() else {
+            return 0.0;
+        };
+        prune_recent_ops(&mut ops, now);
+        ops.len() as f64 / OPS_WINDOW.as_secs_f64()
+    }
+
+    pub fn snapshot(&self, now: Instant) -> ServerStatsSnapshot {
         let ops_per_sec = self.ops_per_sec(now);
         ServerStatsSnapshot {
             uptime: now.saturating_duration_since(self.started_at),
-            active_connections: self.active_connections,
-            total_connections: self.total_connections,
-            rooms_created: self.rooms_created,
-            total_ops: self.total_ops,
+            active_connections: self.active_connections.load(Ordering::Relaxed),
+            total_connections: self.total_connections.load(Ordering::Relaxed),
+            rooms_created: self.rooms_created.load(Ordering::Relaxed),
+            total_ops: self.total_ops.load(Ordering::Relaxed),
             ops_per_sec,
-            bytes_in: self.bytes_in,
-            bytes_out: self.bytes_out,
-            rate_limited_joins: self.rate_limited_joins,
+            bytes_in: self.bytes_in.load(Ordering::Relaxed),
+            bytes_out: self.bytes_out.load(Ordering::Relaxed),
+            rate_limited_joins: self.rate_limited_joins.load(Ordering::Relaxed),
         }
     }
+}
 
-    fn prune_recent_ops(&mut self, now: Instant) {
-        while let Some(&front) = self.recent_ops.front() {
-            if now.saturating_duration_since(front) > OPS_WINDOW {
-                let _ = self.recent_ops.pop_front();
-            } else {
-                break;
-            }
+fn prune_recent_ops(ops: &mut VecDeque<Instant>, now: Instant) {
+    while let Some(&front) = ops.front() {
+        if now.saturating_duration_since(front) > OPS_WINDOW {
+            let _ = ops.pop_front();
+        } else {
+            break;
         }
     }
 }
@@ -198,7 +234,7 @@ mod tests {
     #[test]
     fn stats_ops_per_sec_prunes_old_samples() {
         let start = Instant::now();
-        let mut stats = ServerStats::new(start);
+        let stats = ServerStats::new(start);
         stats.record_op(start);
         stats.record_op(start + Duration::from_secs(2));
         assert!((stats.ops_per_sec(start + Duration::from_secs(5)) - 0.2).abs() < 1e-6);

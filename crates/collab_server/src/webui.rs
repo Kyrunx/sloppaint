@@ -1,5 +1,6 @@
 //! Embedded HTML WebUI dashboard, live terminal, and runtime settings editor for `collab_server`.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -223,6 +224,7 @@ pub struct WebUiContext {
     pub public_url: Arc<Mutex<String>>,
     pub ws_rebind_tx: tokio::sync::mpsc::UnboundedSender<(SocketAddr, TcpListener)>,
     pub ui_bind: SocketAddr,
+    pub ui_token: Arc<String>,
     pub shutdown_tx: watch::Sender<bool>,
 }
 
@@ -275,6 +277,7 @@ pub struct ParsedHttpRequest {
     pub method: String,
     pub path: String,
     pub query: String,
+    pub headers: HashMap<String, String>,
     pub body: String,
 }
 
@@ -290,12 +293,98 @@ pub fn parse_http_request(raw: &[u8]) -> Option<ParsedHttpRequest> {
         Some((p, q)) => (p.to_string(), q.to_string()),
         None => (target.to_string(), String::new()),
     };
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        }
+    }
     Some(ParsedHttpRequest {
         method,
         path,
         query,
+        headers,
         body: body.to_string(),
     })
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        let ab = a.get(i).copied().unwrap_or(0);
+        let bb = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(ab ^ bb);
+    }
+    diff == 0
+}
+
+fn is_allowed_host(host: &str, ui_bind: SocketAddr) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    let port = ui_bind.port();
+    if h == ui_bind.to_string().to_ascii_lowercase() {
+        return true;
+    }
+    if ui_bind.ip().is_loopback() {
+        return h == format!("127.0.0.1:{port}")
+            || h == format!("localhost:{port}")
+            || h == format!("[::1]:{port}");
+    }
+    false
+}
+
+/// Validates Host, Origin, bearer token, and JSON Content-Type for `/api/*` endpoints.
+pub fn validate_api_request(
+    req: &ParsedHttpRequest,
+    ui_bind: SocketAddr,
+    expected_token: &str,
+) -> Result<(), (&'static str, &'static str)> {
+    let Some(host) = req.headers.get("host") else {
+        return Err(("403 Forbidden", "Missing Host header"));
+    };
+    if !is_allowed_host(host, ui_bind) {
+        return Err(("403 Forbidden", "Invalid Host header"));
+    }
+
+    if let Some(origin) = req.headers.get("origin") {
+        let authority = origin
+            .strip_prefix("http://")
+            .or_else(|| origin.strip_prefix("https://"))
+            .unwrap_or("");
+        if authority.is_empty() || !is_allowed_host(authority, ui_bind) {
+            return Err(("403 Forbidden", "Cross-origin request rejected"));
+        }
+    }
+
+    let provided = req
+        .headers
+        .get("authorization")
+        .and_then(|v| {
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+        })
+        .map(str::trim)
+        .unwrap_or("");
+    if expected_token.is_empty()
+        || !constant_time_eq(provided.as_bytes(), expected_token.as_bytes())
+    {
+        return Err(("401 Unauthorized", "Missing or invalid bearer token"));
+    }
+
+    if req.method == "POST" {
+        let content_type = req
+            .headers
+            .get("content-type")
+            .map(|v| v.split(';').next().unwrap_or("").trim())
+            .unwrap_or("");
+        if !content_type.eq_ignore_ascii_case("application/json") {
+            return Err((
+                "415 Unsupported Media Type",
+                "Content-Type must be application/json",
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 fn parse_content_length(header_bytes: &[u8]) -> usize {
@@ -345,7 +434,11 @@ pub async fn run_webui(ctx: WebUiContext, mut shutdown_rx: watch::Receiver<bool>
             return;
         }
     };
-    log::info!("SlopPaint Collab WebUI listening on http://{}", ctx.ui_bind);
+    log::info!(
+        "SlopPaint Collab WebUI listening on http://{}/#token={}",
+        ctx.ui_bind,
+        ctx.ui_token
+    );
 
     loop {
         tokio::select! {
@@ -429,6 +522,18 @@ async fn handle_http_conn(mut stream: TcpStream, ctx: WebUiContext) {
         return;
     };
 
+    if req.path.starts_with("/api/")
+        && let Err((status, msg)) = validate_api_request(&req, ctx.ui_bind, &ctx.ui_token)
+    {
+        write_json(
+            &mut stream,
+            status,
+            &serde_json::json!({ "ok": false, "error": msg }),
+        )
+        .await;
+        return;
+    }
+
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") | ("GET", "/index.html") => {
             write_response(
@@ -442,7 +547,7 @@ async fn handle_http_conn(mut stream: TcpStream, ctx: WebUiContext) {
         ("GET", "/api/state") => {
             let since_log = parse_query_u64(&req.query, "since_log");
             let (cfg, stats, rooms) = {
-                let mut reg = ctx.registry.lock().await;
+                let reg = ctx.registry.lock().await;
                 let cfg = reg.config();
                 let (stats, rooms) = reg.snapshot_summaries(Instant::now());
                 (cfg, stats, rooms)
@@ -725,7 +830,7 @@ async fn execute_command(line: &str, ctx: &WebUiContext) -> (bool, bool, String)
         }
         AdminCmd::Stats => {
             let (cfg, stats, rooms) = {
-                let mut reg = ctx.registry.lock().await;
+                let reg = ctx.registry.lock().await;
                 let cfg = reg.config();
                 let (s, r) = reg.snapshot_summaries(Instant::now());
                 (cfg, s, r)
@@ -750,7 +855,7 @@ async fn execute_command(line: &str, ctx: &WebUiContext) -> (bool, bool, String)
         }
         AdminCmd::Rooms => {
             let (cfg, rooms) = {
-                let mut reg = ctx.registry.lock().await;
+                let reg = ctx.registry.lock().await;
                 let cfg = reg.config();
                 let (_, r) = reg.snapshot_summaries(Instant::now());
                 (cfg, r)
@@ -1041,5 +1146,72 @@ mod tests {
             expected
         );
         assert!(parse_bind_addr("not-an-addr").is_err());
+    }
+
+    #[test]
+    fn api_request_validation_enforces_host_origin_bearer_and_content_type() {
+        let ui_bind: SocketAddr = "127.0.0.1:8444".parse().unwrap();
+        let token = "deadbeef0123456789";
+
+        // Missing token -> 401
+        let raw_no_auth = b"GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:8444\r\n\r\n";
+        let req = parse_http_request(raw_no_auth).unwrap();
+        assert_eq!(
+            validate_api_request(&req, ui_bind, token).unwrap_err().0,
+            "401 Unauthorized"
+        );
+
+        // Wrong token -> 401
+        let raw_bad_auth =
+            b"GET /api/state HTTP/1.1\r\nHost: localhost:8444\r\nAuthorization: Bearer wrong\r\n\r\n";
+        let req = parse_http_request(raw_bad_auth).unwrap();
+        assert_eq!(
+            validate_api_request(&req, ui_bind, token).unwrap_err().0,
+            "401 Unauthorized"
+        );
+
+        // Valid GET -> Ok
+        let raw_ok = format!(
+            "GET /api/state HTTP/1.1\r\nHost: localhost:8444\r\nAuthorization: Bearer {token}\r\n\r\n"
+        );
+        let req = parse_http_request(raw_ok.as_bytes()).unwrap();
+        assert!(validate_api_request(&req, ui_bind, token).is_ok());
+
+        // DNS rebinding Host -> 403
+        let raw_bad_host = format!(
+            "GET /api/state HTTP/1.1\r\nHost: evil.example:8444\r\nAuthorization: Bearer {token}\r\n\r\n"
+        );
+        let req = parse_http_request(raw_bad_host.as_bytes()).unwrap();
+        assert_eq!(
+            validate_api_request(&req, ui_bind, token).unwrap_err().0,
+            "403 Forbidden"
+        );
+
+        // Cross-origin POST -> 403
+        let raw_xorigin = format!(
+            "POST /api/prune HTTP/1.1\r\nHost: 127.0.0.1:8444\r\nOrigin: https://evil.example\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\n\r\n{{}}"
+        );
+        let req = parse_http_request(raw_xorigin.as_bytes()).unwrap();
+        assert_eq!(
+            validate_api_request(&req, ui_bind, token).unwrap_err().0,
+            "403 Forbidden"
+        );
+
+        // Non-JSON POST -> 415
+        let raw_plain = format!(
+            "POST /api/prune HTTP/1.1\r\nHost: 127.0.0.1:8444\r\nAuthorization: Bearer {token}\r\nContent-Type: text/plain\r\n\r\nhello"
+        );
+        let req = parse_http_request(raw_plain.as_bytes()).unwrap();
+        assert_eq!(
+            validate_api_request(&req, ui_bind, token).unwrap_err().0,
+            "415 Unsupported Media Type"
+        );
+
+        // Valid JSON POST -> Ok
+        let raw_post_ok = format!(
+            "POST /api/prune HTTP/1.1\r\nHost: 127.0.0.1:8444\r\nOrigin: http://127.0.0.1:8444\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json; charset=utf-8\r\n\r\n{{}}"
+        );
+        let req = parse_http_request(raw_post_ok.as_bytes()).unwrap();
+        assert!(validate_api_request(&req, ui_bind, token).is_ok());
     }
 }
